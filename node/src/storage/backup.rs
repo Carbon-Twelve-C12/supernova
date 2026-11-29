@@ -206,41 +206,49 @@ impl BackupManager {
             .await
             .map_err(StorageError::Io)?;
 
-        // Create backup filename with timestamp
-        let timestamp = SystemTime::now()
+        // Create backup filename with millisecond timestamp to prevent collisions
+        // on back-to-back backups within the same second.
+        let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs();
+            .as_millis();
 
-        let backup_filename = format!("supernova_backup_{}.db", timestamp);
+        let backup_filename = format!("supernova_backup_{}.db", timestamp_ms);
         let backup_path = self.backup_dir.join(backup_filename);
 
         // Flush database to ensure all writes are committed
         self.db.flush()?;
 
         // Get the source database directory
-        let db_path = self.db.path();
+        let db_path = self.db.path().to_path_buf();
 
-        // Create a snapshot using tokio's file operations
-        let mut src_entries = fs::read_dir(db_path).await.map_err(StorageError::Io)?;
-
-        // Create destination directory
+        // Create destination directory and recursively copy sled files & subdirs (e.g. `blobs/`)
         fs::create_dir_all(&backup_path)
             .await
             .map_err(StorageError::Io)?;
 
-        // Copy all database files
-        while let Some(entry) = src_entries.next_entry().await.map_err(StorageError::Io)? {
-            let src_path = entry.path();
-            let file_name = src_path
-                .file_name()
-                .ok_or_else(|| StorageError::DatabaseError("Invalid file name".to_string()))?;
+        let mut pending_dirs: Vec<(PathBuf, PathBuf)> = vec![(db_path, backup_path.clone())];
+        while let Some((src_dir, dst_dir)) = pending_dirs.pop() {
+            let mut entries = fs::read_dir(&src_dir).await.map_err(StorageError::Io)?;
+            while let Some(entry) = entries.next_entry().await.map_err(StorageError::Io)? {
+                let src_path = entry.path();
+                let file_name = src_path
+                    .file_name()
+                    .ok_or_else(|| StorageError::DatabaseError("Invalid file name".to_string()))?;
+                let dest_path = dst_dir.join(file_name);
+                let file_type = entry.file_type().await.map_err(StorageError::Io)?;
 
-            let dest_path = backup_path.join(file_name);
-
-            fs::copy(&src_path, &dest_path)
-                .await
-                .map_err(StorageError::Io)?;
+                if file_type.is_dir() {
+                    fs::create_dir_all(&dest_path)
+                        .await
+                        .map_err(StorageError::Io)?;
+                    pending_dirs.push((src_path, dest_path));
+                } else if file_type.is_file() {
+                    fs::copy(&src_path, &dest_path)
+                        .await
+                        .map_err(StorageError::Io)?;
+                }
+            }
         }
 
         // Verify the backup
@@ -271,17 +279,29 @@ impl BackupManager {
         let mut backups = vec![];
         let mut entries = fs::read_dir(&self.backup_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_file() {
+            let file_type = entry.file_type().await?;
+            let path = entry.path();
+            let is_backup_entry = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("supernova_backup_"))
+                .unwrap_or(false);
+            if is_backup_entry && (file_type.is_dir() || file_type.is_file()) {
                 if let Ok(metadata) = entry.metadata().await {
-                    backups.push((entry.path(), metadata.modified()?));
+                    backups.push((path, file_type.is_dir(), metadata.modified()?));
                 }
             }
         }
 
-        backups.sort_by(|a, b| b.1.cmp(&a.1));
+        // Sort newest first by modification time, breaking ties by filename
+        backups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
 
-        for (path, _) in backups.iter().skip(self.max_backups) {
-            fs::remove_file(path).await?;
+        for (path, is_dir, _) in backups.iter().skip(self.max_backups) {
+            if *is_dir {
+                fs::remove_dir_all(path).await?;
+            } else {
+                fs::remove_file(path).await?;
+            }
             info!("Removed old backup: {:?}", path);
         }
 

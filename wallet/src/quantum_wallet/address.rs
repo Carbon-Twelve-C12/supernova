@@ -71,6 +71,15 @@ impl Address {
     
     /// Parse address from string
     pub fn from_str(address: &str) -> Result<Self, AddressError> {
+        // Fast-fail with InvalidFormat when the Bech32 HRP prefix is wrong
+        if !address.starts_with("nova1") {
+            let prefix = address.split('1').next().unwrap_or("");
+            return Err(AddressError::InvalidFormat(format!(
+                "Invalid prefix: expected 'nova', got '{}'",
+                prefix
+            )));
+        }
+
         // Decode Bech32
         let (hrp, data, variant) = bech32::decode(address)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;

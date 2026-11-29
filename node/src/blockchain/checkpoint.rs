@@ -198,23 +198,22 @@ impl CheckpointManager {
             return Ok(());
         }
 
-        // Find the highest checkpoint below the fork point
-        if let Some(checkpoint) = self.get_nearest_checkpoint(fork_height) {
-            if fork_height <= checkpoint.height {
-                match self.enforcement {
-                    CheckpointEnforcement::Strict => {
-                        return Err(CheckpointError::ReorganizationBelowCheckpoint {
-                            checkpoint_height: checkpoint.height,
-                        });
-                    }
-                    CheckpointEnforcement::Warn => {
-                        tracing::warn!(
-                            "Reorganization below checkpoint at height {} (warn only)",
-                            checkpoint.height
-                        );
-                    }
-                    CheckpointEnforcement::Disabled => {}
+        // Any reorganization whose fork point is at or below the highest
+        // checkpoint would disconnect or alter a checkpointed block.
+        if self.max_checkpoint_height > 0 && fork_height <= self.max_checkpoint_height {
+            match self.enforcement {
+                CheckpointEnforcement::Strict => {
+                    return Err(CheckpointError::ReorganizationBelowCheckpoint {
+                        checkpoint_height: self.max_checkpoint_height,
+                    });
                 }
+                CheckpointEnforcement::Warn => {
+                    tracing::warn!(
+                        "Reorganization below checkpoint at height {} (warn only)",
+                        self.max_checkpoint_height
+                    );
+                }
+                CheckpointEnforcement::Disabled => {}
             }
         }
 
@@ -285,7 +284,9 @@ mod tests {
             0,
         );
         let tx = Transaction::new(2, vec![], vec![], 0);
-        Block::new(header, vec![tx])
+        let mut block = Block::new(header, vec![tx]);
+        block.set_height(height);
+        block
     }
 
     #[test]

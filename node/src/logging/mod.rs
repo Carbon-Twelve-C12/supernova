@@ -59,13 +59,13 @@ impl LogRedactor {
         Self {
             hex_key_pattern: Regex::new(r"(?i)(?:private[_\s]?key|secret[_\s]?key|privkey|sk)[\s:=]+([0-9a-f]{64,})")
                 .expect("hex_key_pattern is a valid regex literal"),
-            base58_pattern: Regex::new(r"(?i)(?:private[_\s]?key|secret[_\s]?key|privkey|sk)[\s:=]+([123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]{50,})")
+            base58_pattern: Regex::new(r"(?i)(?:private[_\s]?key|secret[_\s]?key|privkey|sk)[\s:=]+([A-Za-z0-9]{50,})")
                 .expect("base58_pattern is a valid regex literal"),
-            seed_phrase_pattern: Regex::new(r"(?i)(?:seed|mnemonic|phrase)[\s:=]+((?:[a-z]+\s+){11,23}[a-z]+)")
+            seed_phrase_pattern: Regex::new(r"(?i)(?:seed(?:\s+phrase)?|mnemonic|phrase)[\s:=]+((?:[a-z0-9]+\s+){11,23}[a-z0-9]+)")
                 .expect("seed_phrase_pattern is a valid regex literal"),
             password_pattern: Regex::new(r"(?i)(?:password|passwd|pwd)[\s:=]+([^\s]+)")
                 .expect("password_pattern is a valid regex literal"),
-            api_key_pattern: Regex::new(r"(?i)(?:api[_\s]?key|apikey|token)[\s:=]+([a-zA-Z0-9_\-]{20,})")
+            api_key_pattern: Regex::new(r"(?i)(?:api[_\s]?key|apikey|token)[\s:=]+([a-zA-Z0-9_\-]{16,})")
                 .expect("api_key_pattern is a valid regex literal"),
             redaction_level: RedactionLevel::Full,
         }
@@ -209,22 +209,15 @@ impl LogRedactor {
 
         HEX_PATTERN.replace_all(text, |caps: &regex::Captures| {
             let hex = &caps[1];
-            if hex.len() >= 128 {
-                // Very long hex strings are likely keys
-                if level == RedactionLevel::Partial {
-                    format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
-                } else {
-                    "[REDACTED]".to_string()
-                }
-            } else if hex.len() == 64 {
-                // Exactly 64 hex chars could be a private key
+            if hex.len() >= 64 {
+                // 64+ hex chars (256-bit+ key material) should be redacted
                 if level == RedactionLevel::Partial {
                     format!("{}...{}", &hex[..8], &hex[hex.len() - 8..])
                 } else {
                     "[REDACTED]".to_string()
                 }
             } else {
-                // Keep shorter hex strings as-is (likely hashes, addresses)
+                // Keep shorter hex strings as-is (likely short IDs or hashes)
                 hex.to_string()
             }
         }).to_string()

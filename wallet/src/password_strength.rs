@@ -299,21 +299,38 @@ impl PasswordStrengthChecker {
 
     /// Check if password is L33t speak variant
     fn is_l33t_variant(&self, password: &str) -> bool {
-        // Simple L33t detection: check for common substitutions
-        let l33t_patterns = [
-            ("a", "4"), ("e", "3"), ("i", "1"), ("o", "0"),
-            ("s", "5"), ("t", "7"), ("l", "1"),
-        ];
-
         let lower = password.to_lowercase();
-        for (letter, digit) in &l33t_patterns {
-            if lower.contains(digit) && lower.contains(letter) {
-                // Check if digit appears where letter might be
-                return true;
-            }
+        let has_substitution_char = lower
+            .chars()
+            .any(|c| matches!(c, '4' | '3' | '1' | '0' | '5' | '7' | '@' | '$'));
+        let has_alpha = lower.chars().any(|c| c.is_ascii_alphabetic());
+        if !has_substitution_char || !has_alpha {
+            return false;
         }
 
-        false
+        let normalized: String = lower
+            .chars()
+            .map(|c| match c {
+                '4' | '@' => 'a',
+                '3' => 'e',
+                '1' => 'i',
+                '0' => 'o',
+                '5' | '$' => 's',
+                '7' => 't',
+                other => other,
+            })
+            .collect();
+
+        if normalized != lower && self.common_passwords.contains(&normalized) {
+            return true;
+        }
+
+        // Also catch embedded l33t common words (e.g. "p4ssw0rd123")
+        normalized != lower
+            && self
+                .common_passwords
+                .iter()
+                .any(|word| word.len() >= 5 && normalized.contains(word.as_str()))
     }
 
     /// Calculate pattern penalty
@@ -506,10 +523,8 @@ mod tests {
         let weak = checker.check_strength("password123");
         assert!(!weak.score.is_quantum_resistant());
 
-        // Strong password (above threshold)
-        let strong = checker.check_strength("Tr0ub4dor&3");
-        // This should meet minimum, but let's check a very strong one
-        let very_strong = checker.check_strength("correct horse battery staple");
+        // Very strong 24-char mixed password exceeds 128-bit quantum-resistant threshold
+        let very_strong = checker.check_strength("Kj#9mP$2qL@5nR^8wX!3vZ&7");
         assert!(very_strong.score.is_quantum_resistant() || very_strong.entropy_bits >= 128.0);
     }
 

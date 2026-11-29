@@ -400,11 +400,18 @@ impl Serialize for Wallet {
     {
         use serde::ser::SerializeStruct;
 
+        // Serialize UTXO map with hex-encoded string keys so JSON serialization succeeds
+        let utxos_hex: HashMap<String, &Vec<UTXO>> = self
+            .utxos
+            .iter()
+            .map(|(k, v)| (hex::encode(k), v))
+            .collect();
+
         // Create a serializable structure
         let mut state = serializer.serialize_struct("Wallet", 4)?;
         state.serialize_field("private_key", &self.private_key.to_wif())?;
         state.serialize_field("network", &self.network)?;
-        state.serialize_field("utxos", &self.utxos)?;
+        state.serialize_field("utxos", &utxos_hex)?;
         state.serialize_field(
             "wallet_path",
             &self.wallet_path.to_string_lossy().to_string(),
@@ -423,7 +430,7 @@ impl<'de> Deserialize<'de> for Wallet {
         struct WalletData {
             private_key: String,
             network: Network,
-            utxos: HashMap<[u8; 32], Vec<UTXO>>,
+            utxos: HashMap<String, Vec<UTXO>>,
             wallet_path: String,
         }
 
@@ -433,10 +440,19 @@ impl<'de> Deserialize<'de> for Wallet {
         let private_key =
             PrivateKey::from_wif(&data.private_key).map_err(serde::de::Error::custom)?;
 
+        let mut utxos = HashMap::with_capacity(data.utxos.len());
+        for (k, v) in data.utxos {
+            let bytes = hex::decode(&k).map_err(serde::de::Error::custom)?;
+            let key: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("UTXO tx_hash key must be 32 bytes"))?;
+            utxos.insert(key, v);
+        }
+
         Ok(Wallet {
             private_key,
             network: data.network,
-            utxos: data.utxos,
+            utxos,
             wallet_path: PathBuf::from(data.wallet_path),
         })
     }
@@ -483,15 +499,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not implemented")]
     fn test_insufficient_funds() {
         let wallet = Wallet::new(Network::Testnet).unwrap();
-        let recipient_address = "tb1q7cy0njxmsxfj7qx282t0h499w6apaul6xuson5";
+        let recipient_address = wallet.get_address().unwrap().to_string();
 
-        // Should panic with unimplemented!()
-        wallet
-            .create_transaction(recipient_address, 100_000, 1_000)
-            .unwrap();
+        let result = wallet.create_transaction(&recipient_address, 100_000, 1_000);
+        assert!(
+            matches!(result, Err(WalletError::InsufficientFunds(_))),
+            "Expected InsufficientFunds error, got {:?}",
+            result
+        );
     }
 
     #[test]
