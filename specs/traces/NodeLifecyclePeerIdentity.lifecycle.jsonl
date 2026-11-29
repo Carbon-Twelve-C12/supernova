@@ -1,0 +1,11 @@
+{"state":{"collectorState":"Stopped","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":false,"idStatus":"Unverified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":false,"idStatus":"Unverified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Connected","peerBanned":false,"banExpired":false,"idStatus":"Unverified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Banned","peerBanned":true,"banExpired":false,"idStatus":"Unverified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Unverified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Challenged","challengeActive":true,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Failed","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Challenged","challengeActive":true,"lockInversion":false}}
+{"state":{"collectorState":"Running","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Verified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Stopping","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Verified","challengeActive":false,"lockInversion":false}}
+{"state":{"collectorState":"Stopped","collectorLockHeld":false,"peerState":"Disconnected","peerBanned":false,"banExpired":true,"idStatus":"Verified","challengeActive":false,"lockInversion":false}}

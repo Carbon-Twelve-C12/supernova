@@ -65,8 +65,8 @@ pub struct ApiConfig {
     pub rate_limit: Option<u32>,
     /// Enable authentication
     pub enable_auth: bool,
-    /// API keys (only used if enable_auth is true)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// API keys (only used if enable_auth is true; never serialized in responses)
+    #[serde(default, skip_serializing)]
     pub api_keys: Option<Vec<String>>,
     /// Detailed logging
     pub detailed_logging: bool,
@@ -288,6 +288,10 @@ impl ApiServer {
 
         let allowed_origins = config.cors_allowed_origins.clone();
         let enable_docs = config.enable_docs;
+        let max_json_payload_bytes = config
+            .max_json_payload_size
+            .max(1)
+            .saturating_mul(1024 * 1024);
 
         // Create OpenAPI documentation
         let openapi = ApiDoc::openapi();
@@ -305,6 +309,20 @@ impl ApiServer {
             }),
             self.port,
         );
+
+        // SECURITY: refuse to expose an unauthenticated API server on a
+        // non-loopback network interface.
+        if !config.enable_auth && !socket_addr.ip().is_loopback() {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to start unauthenticated API server on non-loopback address {}",
+                    socket_addr.ip()
+                ),
+            );
+            error!("SECURITY: {}", err);
+            return Err(err);
+        }
 
         info!("Starting API server on {}", socket_addr);
         if validated_keys.is_some() {
@@ -352,8 +370,8 @@ impl ApiServer {
                 .app_data(node_data.clone())
                 .app_data(metrics_data.clone())
                 .app_data(api_rate_limiter.clone())
-                // Configure JSON extractor limits
-                .app_data(web::JsonConfig::default().limit(4096))
+                // Configure JSON extractor limits from ApiConfig (supports PQC txs & submitblock)
+                .app_data(web::JsonConfig::default().limit(max_json_payload_bytes))
                 .wrap(middleware::Compress::default())
                 .wrap(
                     middleware::DefaultHeaders::new()
@@ -488,5 +506,18 @@ mod tests {
         // 64-char non-placeholder key.
         let k: String = (0..64).map(|i| ((b'a' + (i as u8 % 26)) as char)).collect();
         assert!(validate_api_keys(&[k]).is_ok());
+    }
+
+    #[test]
+    fn test_api_config_serialization_omits_api_keys() {
+        let mut config = ApiConfig::default();
+        let secret_key = "super_real_high_entropy_key_0123456789abcdef".to_string();
+        config.api_keys = Some(vec![secret_key.clone()]);
+        let serialized = serde_json::to_string(&config).expect("serialize ApiConfig");
+        assert!(
+            !serialized.contains(&secret_key) && !serialized.contains("api_keys"),
+            "ApiConfig serialization must never leak api_keys: {}",
+            serialized
+        );
     }
 }

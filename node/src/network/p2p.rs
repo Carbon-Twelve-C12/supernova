@@ -716,11 +716,13 @@ impl P2PNetwork {
                 .mesh_n_high(12)    // Maximum 12 peers per topic
                 .mesh_outbound_min(1) // Minimum outbound (must be <= mesh_n_low)
                 .heartbeat_interval(Duration::from_secs(1)) // Fast mesh formation & maintenance
+                // 4 MiB transmit limit so post-quantum blocks and transactions are never
+                // dropped by libp2p's 64 KiB default cap.
+                .max_transmit_size(4 * 1024 * 1024)
                 .message_id_fn(|msg| {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    msg.data.hash(&mut hasher);
-                    gossipsub::MessageId::from(hasher.finish().to_string())
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(&msg.data);
+                    gossipsub::MessageId::from(digest.to_vec())
                 })
                 .build()
                 .map_err(|e| format!("Failed to build gossipsub config: {}", e))?;

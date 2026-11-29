@@ -37,6 +37,7 @@ SPECS=(
   "MinerLifecycle"
   "GreenOracleRegistry"
   "NodeShutdownAndMEV"
+  "NodeLifecyclePeerIdentity"
 )
 
 # Mutation configs that MUST fail (exit 12 = invariant violation, 13 = liveness violation)
@@ -50,6 +51,7 @@ MUTATIONS=(
   "MinerLifecycle:MinerLifecyclePauseDeadlock.cfg:13"
   "GreenOracleRegistry:GreenOracleRegistryBroken.cfg:12"
   "NodeShutdownAndMEV:NodeShutdownAndMEVBroken.cfg:12"
+  "NodeLifecyclePeerIdentity:NodeLifecyclePeerIdentityBroken.cfg:12"
 )
 
 FAILURES=0

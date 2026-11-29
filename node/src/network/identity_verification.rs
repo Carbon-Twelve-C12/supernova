@@ -170,7 +170,7 @@ impl IdentityVerificationSystem {
         drop(challenges);
 
         if is_valid {
-            // Remove challenge and mark as verified
+            // Remove challenge and mark as verified (canonical lock order: challenges -> status -> times)
             self.challenges.write().await.remove(peer_id);
             self.verification_status
                 .write()
@@ -182,6 +182,8 @@ impl IdentityVerificationSystem {
                 .insert(*peer_id, Instant::now());
             info!("Peer {} successfully verified identity", peer_id);
         } else {
+            // Consume the failed challenge immediately so it cannot be brute-forced.
+            self.challenges.write().await.remove(peer_id);
             self.verification_status
                 .write()
                 .await
@@ -269,8 +271,10 @@ impl IdentityVerificationSystem {
 
     /// Get statistics about the verification system
     pub async fn get_stats(&self) -> VerificationStats {
-        let status = self.verification_status.read().await;
+        // Canonical lock order: challenges -> verification_status (matches cleanup_expired
+        // to prevent AB-BA async RwLock deadlock).
         let challenges = self.challenges.read().await;
+        let status = self.verification_status.read().await;
 
         let mut stats = VerificationStats::default();
 

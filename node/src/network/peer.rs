@@ -201,8 +201,11 @@ impl PeerManager {
         self.peers.get(peer_id).map(|p| p.clone())
     }
 
-    /// Update peer state
+    /// Update peer state (refuses to unban/reconnect an actively banned peer)
     pub fn update_peer_state(&self, peer_id: &PeerId, state: PeerState) -> bool {
+        if state != PeerState::Banned && self.is_peer_banned(peer_id) {
+            return false;
+        }
         if let Some(mut peer) = self.peers.get_mut(peer_id) {
             peer.state = state;
             peer.last_seen = Instant::now();
@@ -266,13 +269,18 @@ impl PeerManager {
 
     /// Update peer reputation score
     pub fn update_peer_reputation(&self, peer_id: &PeerId, delta: i32) {
-        if let Some(mut peer) = self.peers.get_mut(peer_id) {
-            peer.reputation = (peer.reputation + delta).clamp(-100, 100);
-
-            // Automatically ban peers with very low reputation
-            if peer.reputation <= -80 {
-                self.ban_peer(peer_id, self.default_ban_duration, BanReason::Misbehavior);
+        // Release DashMap write guard before calling ban_peer (prevents shard self-deadlock).
+        let should_ban = {
+            if let Some(mut peer) = self.peers.get_mut(peer_id) {
+                peer.reputation = peer.reputation.saturating_add(delta).clamp(-100, 100);
+                peer.reputation <= -80
+            } else {
+                false
             }
+        };
+
+        if should_ban {
+            self.ban_peer(peer_id, self.default_ban_duration, BanReason::Misbehavior);
         }
     }
 
@@ -317,54 +325,72 @@ impl PeerManager {
 
     /// Check if a peer is banned
     pub fn is_peer_banned(&self, peer_id: &PeerId) -> bool {
-        if let Some(entry) = self.banned_peers.get(peer_id) {
-            let (expiration, _, _) = entry.value();
-            if expiration.elapsed().as_secs() > 0 {
-                // Ban expired, remove it
-                self.banned_peers.remove(peer_id);
-                false
-            } else {
-                true
+        // Drop the DashMap read guard before removing an expired entry (prevents self-deadlock).
+        let ban_expired = match self.banned_peers.get(peer_id) {
+            Some(entry) => {
+                let (expiration, _, _) = entry.value();
+                Instant::now() >= *expiration
             }
-        } else {
+            None => return false,
+        };
+
+        if ban_expired {
+            self.banned_peers.remove(peer_id);
+            if let Some(mut peer) = self.peers.get_mut(peer_id) {
+                if peer.state == PeerState::Banned {
+                    peer.state = PeerState::Disconnected;
+                }
+            }
             false
+        } else {
+            true
         }
     }
 
     /// Check if a subnet is banned
     pub fn is_subnet_banned(&self, subnet: &IpSubnet) -> bool {
-        if let Some(entry) = self.banned_subnets.get(subnet) {
-            let (expiration, _) = entry.value();
-            if expiration.elapsed().as_secs() > 0 {
-                // Ban expired, remove it
-                self.banned_subnets.remove(subnet);
-                false
-            } else {
-                true
+        // Drop the DashMap read guard before removing an expired entry (prevents self-deadlock).
+        // `banned_subnets` stores `(banned_at, duration)`.
+        let ban_expired = match self.banned_subnets.get(subnet) {
+            Some(entry) => {
+                let (banned_at, duration) = entry.value();
+                banned_at.elapsed() >= *duration
             }
-        } else {
+            None => return false,
+        };
+
+        if ban_expired {
+            self.banned_subnets.remove(subnet);
             false
+        } else {
+            true
         }
     }
 
     /// Record a failed connection attempt
     pub fn record_failed_attempt(&self, peer_id: &PeerId) {
-        if let Some(mut peer) = self.peers.get_mut(peer_id) {
-            peer.failed_attempts += 1;
+        // Drop DashMap write guard before calling ban_peer (prevents shard self-deadlock).
+        let should_ban = {
+            if let Some(mut peer) = self.peers.get_mut(peer_id) {
+                peer.failed_attempts = peer.failed_attempts.saturating_add(1);
 
-            // If too many failures, reduce reputation
-            if peer.failed_attempts > 3 {
-                peer.reputation -= 5;
-            }
+                // If too many failures, reduce reputation
+                if peer.failed_attempts > 3 {
+                    peer.reputation = peer.reputation.saturating_sub(5).clamp(-100, 100);
+                }
 
-            // If more than 10 failures, ban temporarily
-            if peer.failed_attempts > 10 {
-                self.ban_peer(
-                    peer_id,
-                    Duration::from_secs(1800), // 30 minutes
-                    BanReason::Other("Too many failed connection attempts".to_string()),
-                );
+                peer.failed_attempts > 10
+            } else {
+                false
             }
+        };
+
+        if should_ban {
+            self.ban_peer(
+                peer_id,
+                Duration::from_secs(1800), // 30 minutes
+                BanReason::Other("Too many failed connection attempts".to_string()),
+            );
         }
     }
 

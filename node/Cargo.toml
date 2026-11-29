@@ -18,7 +18,9 @@ name = "mine_genesis"
 path = "src/bin/mine_genesis.rs"
 
 [features]
-default = ["testnet"]
+# Production-safe defaults: do NOT enable testnet RPC helpers (`addtestutxo`, `generate`)
+# by default. Testnet builds opt in explicitly with `--features testnet`.
+default = []
 lightning = ["supernova-core/lightning"]
 environmental = []
 testnet = []

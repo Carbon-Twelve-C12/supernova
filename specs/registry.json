@@ -15,7 +15,8 @@
       "green-verification": 4
     },
     "specs_verified": 8,
-    "broken_mutations_proven": 9
+    "broken_mutations_proven": 9,
+    "verified": 3
   },
   "state_machines": [
     {
@@ -29,8 +30,15 @@
       "status": "verified-and-hardened",
       "spec": "specs/OracleSlashing.tla",
       "verified_cfg": "specs/OracleSlashing.cfg",
-      "broken_cfgs": ["specs/OracleSlashingBroken.cfg"],
-      "invariants": ["SlashedAtMostOnce", "NeverSlashedBeforeGrace", "OverturnedNeverSlashes", "StakeAccountingConsistent"],
+      "broken_cfgs": [
+        "specs/OracleSlashingBroken.cfg"
+      ],
+      "invariants": [
+        "SlashedAtMostOnce",
+        "NeverSlashedBeforeGrace",
+        "OverturnedNeverSlashes",
+        "StakeAccountingConsistent"
+      ],
       "defect": "execute_slash() never checked proposal.executed (double-slash) and bypassed grace_period_ends when uncontested; contest_slash() allowed contesting executed proposals."
     },
     {
@@ -44,8 +52,15 @@
       "status": "verified-and-hardened",
       "spec": "specs/KeyRotation.tla",
       "verified_cfg": "specs/KeyRotation.cfg",
-      "broken_cfgs": ["specs/KeyRotationBroken.cfg"],
-      "invariants": ["OldKeyEntersGraceOnRotate", "RevokedNeverVerifies", "NoActiveInHistory", "ActiveHasNoGraceWindow"],
+      "broken_cfgs": [
+        "specs/KeyRotationBroken.cfg"
+      ],
+      "invariants": [
+        "OldKeyEntersGraceOnRotate",
+        "RevokedNeverVerifies",
+        "NoActiveInHistory",
+        "ActiveHasNoGraceWindow"
+      ],
       "defect": "rotate_key() left old key Active instead of GracePeriod and allowed rotating Revoked/Expired keys; verify_with_rotation() fallback accepted Revoked keys; complete_rotation() downgraded Revoked to Expired."
     },
     {
@@ -59,8 +74,15 @@
       "status": "verified-and-hardened",
       "spec": "specs/LightningChannel.tla",
       "verified_cfg": "specs/LightningChannel.cfg",
-      "broken_cfgs": ["specs/LightningChannelBroken.cfg"],
-      "invariants": ["FundsConserved", "NoSplitBrain", "HtlcOpsOnlyWhenActive", "ClosingNegotiationHasNoPendingHtlcs"],
+      "broken_cfgs": [
+        "specs/LightningChannelBroken.cfg"
+      ],
+      "invariants": [
+        "FundsConserved",
+        "NoSplitBrain",
+        "HtlcOpsOnlyWhenActive",
+        "ClosingNegotiationHasNoPendingHtlcs"
+      ],
       "defect": "settle_htlc/fail_htlc lacked Active check; ClosingNegotiation -> ForceClosed was blocked (trapping funds if peer disappears); pub state allows bypass."
     },
     {
@@ -74,8 +96,13 @@
       "status": "verified-and-hardened",
       "spec": "specs/LightningChannel.tla",
       "verified_cfg": "specs/LightningChannel.cfg",
-      "broken_cfgs": ["specs/LightningChannelBroken.cfg"],
-      "invariants": ["NoSplitBrain", "HtlcOpsOnlyWhenActive"],
+      "broken_cfgs": [
+        "specs/LightningChannelBroken.cfg"
+      ],
+      "invariants": [
+        "NoSplitBrain",
+        "HtlcOpsOnlyWhenActive"
+      ],
       "defect": "AtomicChannel::set_state() mutated mirror state without updating inner Channel.state; settle_htlc/fail_htlc skipped Active check."
     },
     {
@@ -111,8 +138,14 @@
       "status": "verified-and-hardened",
       "spec": "specs/AtomicSwapHTLC.tla",
       "verified_cfg": "specs/AtomicSwapHTLC.cfg",
-      "broken_cfgs": ["specs/AtomicSwapHTLCBroken.cfg"],
-      "invariants": ["MutualExclusionOutcome", "HtlcSyncedWithSwap", "ExpiredIsRefundable"],
+      "broken_cfgs": [
+        "specs/AtomicSwapHTLCBroken.cfg"
+      ],
+      "invariants": [
+        "MutualExclusionOutcome",
+        "HtlcSyncedWithSwap",
+        "ExpiredIsRefundable"
+      ],
       "defect": "HTLCState::Expired -> Refunded was rejected by update_state() and verify_refund() (dead-end trapping funds)."
     },
     {
@@ -126,8 +159,13 @@
       "status": "verified-and-hardened",
       "spec": "specs/AtomicSwapHTLC.tla",
       "verified_cfg": "specs/AtomicSwapHTLC.cfg",
-      "broken_cfgs": ["specs/AtomicSwapHTLCBroken.cfg"],
-      "invariants": ["MutualExclusionOutcome", "HtlcSyncedWithSwap"],
+      "broken_cfgs": [
+        "specs/AtomicSwapHTLCBroken.cfg"
+      ],
+      "invariants": [
+        "MutualExclusionOutcome",
+        "HtlcSyncedWithSwap"
+      ],
       "defect": "monitor.rs overwrote Claimed <-> Refunded without guards and never updated swap.nova_htlc.state; stop_tx was dropped immediately on construction."
     },
     {
@@ -350,8 +388,12 @@
       "status": "verified-and-hardened",
       "spec": "specs/NodeShutdownAndMEV.tla",
       "verified_cfg": "specs/NodeShutdownAndMEV.cfg",
-      "broken_cfgs": ["specs/NodeShutdownAndMEVBroken.cfg"],
-      "invariants": ["ShutdownPhaseMonotonic"],
+      "broken_cfgs": [
+        "specs/NodeShutdownAndMEVBroken.cfg"
+      ],
+      "invariants": [
+        "ShutdownPhaseMonotonic"
+      ],
       "defect": "Re-entrant shutdown() reset phase back to Preparing and cleared completed_components; hardened to reject re-entrant calls once started_at != 0."
     },
     {
@@ -365,8 +407,12 @@
       "status": "verified-and-hardened",
       "spec": "specs/NodeShutdownAndMEV.tla",
       "verified_cfg": "specs/NodeShutdownAndMEV.cfg",
-      "broken_cfgs": ["specs/NodeShutdownAndMEVBroken.cfg"],
-      "invariants": ["EarlyRevealPreservesCommitment"],
+      "broken_cfgs": [
+        "specs/NodeShutdownAndMEVBroken.cfg"
+      ],
+      "invariants": [
+        "EarlyRevealPreservesCommitment"
+      ],
       "defect": "reveal_transaction() removed commitment BEFORE checking elapsed < min_wait, permanently destroying early-revealed commitments; hardened to validate timing before removing."
     },
     {
@@ -377,8 +423,9 @@
       "lines": "55-66, 82-151",
       "category": "implicit-booleans",
       "severity": "P0",
-      "status": "cataloged",
-      "defect": "stop() holds std::sync::Mutex<bool> across .await while background task tries to lock it to exit -> guaranteed 5s deadlock."
+      "status": "verified",
+      "defect": "stop() holds std::sync::Mutex<bool> across .await while background task tries to lock it to exit -> guaranteed 5s deadlock.",
+      "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
       "id": "SM-NODE-04",
@@ -388,8 +435,9 @@
       "lines": "14-72, 126-367",
       "category": "unenforced-enum",
       "severity": "P0",
-      "status": "cataloged",
-      "defect": "DashMap self-deadlocks in is_peer_banned/update_peer_reputation/record_failed_attempt; expired bans leave PeerInfo.state == Banned forever; blind update_peer_state()."
+      "status": "verified",
+      "defect": "DashMap self-deadlocks in is_peer_banned/update_peer_reputation/record_failed_attempt; expired bans leave PeerInfo.state == Banned forever; blind update_peer_state().",
+      "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
       "id": "SM-NODE-05",
@@ -399,8 +447,9 @@
       "lines": "83-108, 128-273",
       "category": "unenforced-enum",
       "severity": "P0",
-      "status": "cataloged",
-      "defect": "Lock-order inversion between cleanup_expired() and get_stats(); failed challenge stays active for unlimited brute-force retries."
+      "status": "verified",
+      "defect": "Lock-order inversion between cleanup_expired() and get_stats(); failed challenge stays active for unlimited brute-force retries.",
+      "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
       "id": "SM-NODE-06",
@@ -754,8 +803,13 @@
       "status": "verified-and-hardened",
       "spec": "specs/WalletKeystoreUtxo.tla",
       "verified_cfg": "specs/WalletKeystoreUtxo.cfg",
-      "broken_cfgs": ["specs/WalletKeystoreUtxoBroken.cfg"],
-      "invariants": ["NoAuthBypassReinit", "UnlockedImpliesInit"],
+      "broken_cfgs": [
+        "specs/WalletKeystoreUtxoBroken.cfg"
+      ],
+      "invariants": [
+        "NoAuthBypassReinit",
+        "UnlockedImpliesInit"
+      ],
       "defect": "initialize() did not check passphrase_hash.is_none(), allowing re-initialization of a Locked keystore to overwrite passphrase and unlock it without authentication."
     },
     {
@@ -769,8 +823,14 @@
       "status": "verified-and-hardened",
       "spec": "specs/WalletKeystoreUtxo.tla",
       "verified_cfg": "specs/WalletKeystoreUtxo.cfg",
-      "broken_cfgs": ["specs/WalletKeystoreUtxoBroken.cfg"],
-      "invariants": ["NoDuplicateBalance", "DisjointUtxoStates", "SpentIsTerminal"],
+      "broken_cfgs": [
+        "specs/WalletKeystoreUtxoBroken.cfg"
+      ],
+      "invariants": [
+        "NoDuplicateBalance",
+        "DisjointUtxoStates",
+        "SpentIsTerminal"
+      ],
       "defect": "Outpoints could coexist in pending, confirmed, and spent simultaneously; duplicate add_utxo() double-counted balance; ABBA lock-order deadlock between mark_spent and recalculate_confirmations; AlreadySpent was unreachable."
     },
     {
@@ -850,8 +910,15 @@
       "status": "verified-and-hardened",
       "spec": "specs/MinerLifecycle.tla",
       "verified_cfg": "specs/MinerLifecycle.cfg",
-      "broken_cfgs": ["specs/MinerLifecycleBroken.cfg", "specs/MinerLifecyclePauseDeadlock.cfg"],
-      "invariants": ["SingleActiveSession", "NoStaleStopOnMining", "StoppingEventuallyExits"],
+      "broken_cfgs": [
+        "specs/MinerLifecycleBroken.cfg",
+        "specs/MinerLifecyclePauseDeadlock.cfg"
+      ],
+      "invariants": [
+        "SingleActiveSession",
+        "NoStaleStopOnMining",
+        "StoppingEventuallyExits"
+      ],
       "defect": "start_mining() allowed concurrent double-start, never reset stop_signal on restart, and leaked active_workers count on normal exit."
     },
     {
@@ -865,8 +932,12 @@
       "status": "verified-and-hardened",
       "spec": "specs/MinerLifecycle.tla",
       "verified_cfg": "specs/MinerLifecycle.cfg",
-      "broken_cfgs": ["specs/MinerLifecyclePauseDeadlock.cfg"],
-      "invariants": ["StoppingEventuallyExits"],
+      "broken_cfgs": [
+        "specs/MinerLifecyclePauseDeadlock.cfg"
+      ],
+      "invariants": [
+        "StoppingEventuallyExits"
+      ],
       "defect": "(stop_signal = true, pause_signal = true) caused an infinite deadlock in both mine_block() and mine_block_with_template()."
     },
     {
@@ -935,8 +1006,13 @@
       "status": "verified-and-hardened",
       "spec": "specs/GreenOracleRegistry.tla",
       "verified_cfg": "specs/GreenOracleRegistry.cfg",
-      "broken_cfgs": ["specs/GreenOracleRegistryBroken.cfg"],
-      "invariants": ["SlashHistoryMonotonic", "UnbondingImmutable"],
+      "broken_cfgs": [
+        "specs/GreenOracleRegistryBroken.cfg"
+      ],
+      "invariants": [
+        "SlashHistoryMonotonic",
+        "UnbondingImmutable"
+      ],
       "defect": "bond() silently overwrote existing unbonding/slashed oracles; begin_unbond() allowed overwriting unbonding_at to reset/backdate fraud-proof window."
     },
     {
@@ -950,8 +1026,12 @@
       "status": "verified-and-hardened",
       "spec": "specs/GreenOracleRegistry.tla",
       "verified_cfg": "specs/GreenOracleRegistry.cfg",
-      "broken_cfgs": ["specs/GreenOracleRegistryBroken.cfg"],
-      "invariants": ["EpochBoundAttestation"],
+      "broken_cfgs": [
+        "specs/GreenOracleRegistryBroken.cfg"
+      ],
+      "invariants": [
+        "EpochBoundAttestation"
+      ],
       "defect": "GreenAttestation::verify() never checked self.committee_epoch == committee.epoch (also schema version unchecked)."
     },
     {

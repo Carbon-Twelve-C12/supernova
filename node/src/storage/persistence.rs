@@ -209,8 +209,11 @@ impl ChainState {
 
     /// Initialize the chain state with a genesis block
     pub fn initialize_with_genesis(&mut self, genesis_block: Block) -> Result<(), StorageError> {
-        // Check if already initialized
-        if self.current_height > 0 {
+        // Check if already initialized (including at height 0 after genesis commit)
+        if self.current_height > 0
+            || self.best_block_hash != [0u8; 32]
+            || self.db.get_metadata(b"genesis_hash")?.is_some()
+        {
             return Err(StorageError::DatabaseError(
                 "Chain already initialized".to_string(),
             ));
@@ -876,8 +879,35 @@ impl ChainState {
             }
         }
 
+        let mut seen_txids: HashSet<[u8; 32]> =
+            HashSet::with_capacity(block.transactions().len());
+        let mut block_spent_outputs: HashSet<([u8; 32], u32)> = HashSet::new();
+        let mut intra_block_utxos: HashMap<([u8; 32], u32), TransactionOutput> = HashMap::new();
+
         for (i, tx) in block.transactions().iter().enumerate() {
-            if !self.validate_transaction(tx).await? {
+            let tx_hash = tx.hash();
+            if !seen_txids.insert(tx_hash) {
+                tracing::warn!(
+                    "Duplicate transaction {} detected in block {}",
+                    hex::encode(&tx_hash[..8]),
+                    hex::encode(&block_hash[..8])
+                );
+                self.invalid_block_tracker.mark_invalid(
+                    block_hash,
+                    InvalidationReason::TransactionValidation(format!(
+                        "Duplicate transaction at index {}",
+                        i
+                    )),
+                    Some(*block.prev_block_hash()),
+                    Some(block.height()),
+                ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+                return Ok(false);
+            }
+
+            if !self
+                .validate_transaction_in_block(tx, &mut block_spent_outputs, &intra_block_utxos)
+                .await?
+            {
                 tracing::warn!("Transaction {} failed validation in block {}", i, hex::encode(&block.hash()[..8]));
                 self.invalid_block_tracker.mark_invalid(
                     block_hash,
@@ -886,6 +916,14 @@ impl ChainState {
                     Some(block.height()),
                 ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
                 return Ok(false);
+            }
+
+            // Allow subsequent non-coinbase transactions in the same block to
+            // spend outputs created by earlier non-coinbase transactions.
+            if !tx.is_coinbase() {
+                for (vout, output) in tx.outputs().iter().enumerate() {
+                    intra_block_utxos.insert((tx_hash, vout as u32), output.clone());
+                }
             }
         }
 
@@ -924,17 +962,7 @@ impl ChainState {
         // hazard where a node wedges on an otherwise-valid block. Capture the
         // first real error and propagate it as `Err` (retryable) instead.
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
-        let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
-            match self.db.get_utxo(txid, vout) {
-                Ok(v) => v,
-                Err(e) => {
-                    if db_err.borrow().is_none() {
-                        *db_err.borrow_mut() = Some(e);
-                    }
-                    None
-                }
-            }
-        };
+        let mut intra_block_utxos: HashMap<([u8; 32], u32), TransactionOutput> = HashMap::new();
 
         let mut total_fees: u64 = 0;
         let mut coinbase_output: u64 = 0;
@@ -952,6 +980,20 @@ impl ChainState {
                 // calculate_fee = checked_sub(total_input, total_output); None on
                 // overflow or a value-creating tx (already rejected per-tx, but
                 // re-checked here so it can never poison the fee total).
+                let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
+                    if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                        return Some(out.clone());
+                    }
+                    match self.db.get_utxo(txid, vout) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if db_err.borrow().is_none() {
+                                *db_err.borrow_mut() = Some(e);
+                            }
+                            None
+                        }
+                    }
+                };
                 let fee = match tx.calculate_fee(&get_prevout) {
                     Some(v) => v,
                     None => {
@@ -968,6 +1010,11 @@ impl ChainState {
                     Some(v) => v,
                     None => return Ok(false),
                 };
+
+                let tx_hash = tx.hash();
+                for (vout, output) in tx.outputs().iter().enumerate() {
+                    intra_block_utxos.insert((tx_hash, vout as u32), output.clone());
+                }
             }
         }
 
@@ -998,11 +1045,9 @@ impl ChainState {
                 for input in tx.inputs() {
                     let prev_tx = input.prev_tx_hash();
                     let prev_vout = input.prev_output_index();
-                    
-                    // Remove the spent UTXO
-                    if let Err(e) = self.db.remove_utxo(&prev_tx, prev_vout) {
-                        tracing::warn!("Failed to remove spent UTXO: {}", e);
-                    }
+
+                    // Fail closed if a spent UTXO cannot be removed from storage.
+                    self.db.remove_utxo(&prev_tx, prev_vout)?;
                 }
             }
             
@@ -1019,24 +1064,40 @@ impl ChainState {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn validate_transaction(&self, tx: &Transaction) -> Result<bool, StorageError> {
+        let mut spent_outputs = HashSet::new();
+        let empty_overlay = HashMap::new();
+        self.validate_transaction_in_block(tx, &mut spent_outputs, &empty_overlay)
+            .await
+    }
+
+    async fn validate_transaction_in_block(
+        &self,
+        tx: &Transaction,
+        block_spent_outputs: &mut HashSet<([u8; 32], u32)>,
+        intra_block_utxos: &HashMap<([u8; 32], u32), TransactionOutput>,
+    ) -> Result<bool, StorageError> {
         // Skip UTXO validation for coinbase transactions
         if tx.is_coinbase() {
             return Ok(true);
         }
-        
-        let mut spent_outputs = HashSet::new();
+
         for (idx, input) in tx.inputs().iter().enumerate() {
             let outpoint = (input.prev_tx_hash(), input.prev_output_index());
-            if !spent_outputs.insert(outpoint) {
-                tracing::warn!("Double-spend detected in transaction: input {}", idx);
+            if !block_spent_outputs.insert(outpoint) {
+                tracing::warn!(
+                    "Double-spend detected in block/transaction: input {}",
+                    idx
+                );
                 return Ok(false);
             }
 
-            if self
-                .db
-                .get_utxo(&input.prev_tx_hash(), input.prev_output_index())?
-                .is_none()
+            if !intra_block_utxos.contains_key(&outpoint)
+                && self
+                    .db
+                    .get_utxo(&input.prev_tx_hash(), input.prev_output_index())?
+                    .is_none()
             {
                 tracing::warn!(
                     "UTXO not found for input {}: txid={}, vout={}",
@@ -1056,6 +1117,9 @@ impl ChainState {
         // builds disable overflow-checks and a silent wrap could mint coins.
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
         let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
+            if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                return Some(out.clone());
+            }
             match self.db.get_utxo(txid, vout) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1105,7 +1169,7 @@ impl ChainState {
         // Cryptographically verify every input is authorized to spend its UTXO
         // (audit Critical #1). Fail-closed: a missing, invalid, or unbound
         // signature rejects the transaction and therefore the block.
-        match self.verify_transaction_authorization(tx) {
+        match self.verify_transaction_authorization_with_overlay(tx, intra_block_utxos) {
             Ok(()) => {}
             // A genuine authorization failure (missing/invalid/unbound signature)
             // is a validity verdict -> reject. A transient DB read error is NOT a
@@ -1133,6 +1197,15 @@ impl ChainState {
     /// transactions carry no spendable inputs and pass. See
     /// [`supernova_core::types::transaction::Transaction::verify_authorization`].
     pub fn verify_transaction_authorization(&self, tx: &Transaction) -> Result<(), StorageError> {
+        let empty_overlay = HashMap::new();
+        self.verify_transaction_authorization_with_overlay(tx, &empty_overlay)
+    }
+
+    fn verify_transaction_authorization_with_overlay(
+        &self,
+        tx: &Transaction,
+        intra_block_utxos: &HashMap<([u8; 32], u32), TransactionOutput>,
+    ) -> Result<(), StorageError> {
         // Capture the first transient DB read error separately so it propagates
         // as `Err` (retryable) instead of surfacing as a spurious
         // `InvalidTransaction`, which callers treat as a permanent validity
@@ -1140,6 +1213,9 @@ impl ChainState {
         // yields `InvalidTransaction`, so the two cases are cleanly separable.
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
         let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
+            if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                return Some(out.clone());
+            }
             match self.db.get_utxo(txid, vout) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1205,9 +1281,13 @@ impl ChainState {
         let mut current = new_tip.clone();
         let mut main_chain = self.get_block_at_height(self.current_height)?;
 
-        while current.height() > 0 && main_chain.height() > 0 {
+        loop {
             if current.hash() == main_chain.hash() {
                 return Ok((current, blocks_to_apply, blocks_to_disconnect));
+            }
+
+            if current.height() == 0 && main_chain.height() == 0 {
+                return Err(StorageError::InvalidChainReorganization);
             }
 
             if current.height() > main_chain.height() {
@@ -1216,18 +1296,30 @@ impl ChainState {
                 current = self
                     .db
                     .get_block(&prev_hash)?
-                    .ok_or(StorageError::DatabaseError("Block not found".to_string()))?;
-            } else {
+                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
+            } else if main_chain.height() > current.height() {
                 blocks_to_disconnect.push(main_chain.clone());
                 let prev_hash = *main_chain.prev_block_hash();
                 main_chain = self
                     .db
                     .get_block(&prev_hash)?
-                    .ok_or(StorageError::DatabaseError("Block not found".to_string()))?;
+                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
+            } else {
+                blocks_to_apply.push(current.clone());
+                let prev_new = *current.prev_block_hash();
+                current = self
+                    .db
+                    .get_block(&prev_new)?
+                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
+
+                blocks_to_disconnect.push(main_chain.clone());
+                let prev_main = *main_chain.prev_block_hash();
+                main_chain = self
+                    .db
+                    .get_block(&prev_main)?
+                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
             }
         }
-
-        Err(StorageError::InvalidChainReorganization)
     }
 
     async fn handle_chain_reorganization(
@@ -1533,14 +1625,20 @@ impl ChainState {
 
     fn calculate_fork_distance(&self, block: &Block) -> Result<u64, StorageError> {
         let mut current = block.clone();
-        let mut distance = 0;
+        let mut distance: u64 = 0;
 
         while current.height() > 0 {
-            if self.db.get_block(current.prev_block_hash())?.is_some() {
+            let prev_hash = *current.prev_block_hash();
+            let prev_height = current.height().saturating_sub(1);
+            // Stop once we hit an ancestor on the active canonical chain
+            if self.db.get_block_hash_by_height(prev_height)? == Some(prev_hash) {
                 return Ok(distance);
             }
-            distance += 1;
-            if let Ok(Some(prev_block)) = self.db.get_block(current.prev_block_hash()) {
+            distance = distance.saturating_add(1);
+            if distance > MAX_FORK_DISTANCE {
+                return Ok(distance);
+            }
+            if let Some(prev_block) = self.db.get_block(&prev_hash)? {
                 current = prev_block;
             } else {
                 break;

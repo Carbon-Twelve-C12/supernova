@@ -46,6 +46,7 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
 | [`specs/MinerLifecycle.tla`](specs/MinerLifecycle.tla) | `miner/src/mining/{worker,coordinator}.rs` | `SingleActiveSession`, `NoStaleStopOnMining`, `StoppingEventuallyExits` (liveness) |
 | [`specs/GreenOracleRegistry.tla`](specs/GreenOracleRegistry.tla) | `green-verification/src/{oracle,attestation}.rs` | `SlashHistoryMonotonic`, `UnbondingImmutable`, `EpochBoundAttestation` |
 | [`specs/NodeShutdownAndMEV.tla`](specs/NodeShutdownAndMEV.tla) | `node/src/shutdown.rs`, `node/src/mempool/mev_protection.rs` | `ShutdownPhaseMonotonic`, `EarlyRevealPreservesCommitment` |
+| [`specs/NodeLifecyclePeerIdentity.tla`](specs/NodeLifecyclePeerIdentity.tla) | `node/src/metrics/collector.rs`, `node/src/network/{peer,identity_verification}.rs` | `NoMetricsStopDeadlock`, `BanStateConsistent`, `FailedChallengeConsumed`, `NoLockOrderInversion`, `CollectorStoppingExits` |
 
 ---
 
