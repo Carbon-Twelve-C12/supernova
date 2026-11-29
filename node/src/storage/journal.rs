@@ -115,6 +115,8 @@ pub enum WalError {
     FileCorrupted,
     #[error("WAL rotation failed")]
     RotationFailed,
+    #[error("Invalid WAL batch state: {0}")]
+    BatchStateError(String),
 }
 
 /// Write-ahead log implementation
@@ -207,14 +209,19 @@ impl WriteAheadLog {
         let data = bincode::serialize(&wal_entry)?;
         let size = (data.len() as u32).to_le_bytes();
 
-        // Write to file
+        // Write to file — fail explicitly rather than silently dropping entries
+        // if the WAL file handle is closed (SM-NODE-12).
         let mut file_guard = self.current_file.write().await;
-        if let Some(file) = file_guard.as_mut() {
-            // Write size prefix and data
-            file.write_all(&size)?;
-            file.write_all(&data)?;
-            file.flush()?;
-        }
+        let file = file_guard.as_mut().ok_or_else(|| {
+            WalError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "WAL file is not open",
+            ))
+        })?;
+        // Write size prefix and data
+        file.write_all(&size)?;
+        file.write_all(&data)?;
+        file.flush()?;
 
         // Add to pending entries if in recovery mode
         if *self.recovery_mode.read().await {
@@ -230,27 +237,48 @@ impl WriteAheadLog {
 
     /// Start a batch operation
     pub async fn start_batch(&self) -> Result<u64, WalError> {
-        let batch_id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
-        *self.current_batch.write().await = Some(batch_id);
-
-        self.write_entry(JournalEntry::BatchStart {
-            batch_id,
-            timestamp: SystemTime::now()
+        let batch_id = {
+            let mut current = self.current_batch.write().await;
+            if let Some(existing_id) = *current {
+                return Err(WalError::BatchStateError(format!(
+                    "Batch {} is already active",
+                    existing_id
+                )));
+            }
+            let id = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs(),
-        })
-        .await?;
+                .as_micros() as u64;
+            *current = Some(id);
+            id
+        };
+
+        if let Err(err) = self
+            .write_entry(JournalEntry::BatchStart {
+                batch_id,
+                timestamp: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            })
+            .await
+        {
+            *self.current_batch.write().await = None;
+            return Err(err);
+        }
 
         Ok(batch_id)
     }
 
     /// Commit a batch operation
     pub async fn commit_batch(&self, batch_id: u64) -> Result<(), WalError> {
+        let active = *self.current_batch.read().await;
+        if active != Some(batch_id) {
+            return Err(WalError::BatchStateError(format!(
+                "Cannot commit batch {}: active batch is {:?}",
+                batch_id, active
+            )));
+        }
         self.write_entry(JournalEntry::BatchCommit { batch_id })
             .await?;
         *self.current_batch.write().await = None;
@@ -259,6 +287,13 @@ impl WriteAheadLog {
 
     /// Rollback a batch operation
     pub async fn rollback_batch(&self, batch_id: u64) -> Result<(), WalError> {
+        let active = *self.current_batch.read().await;
+        if active != Some(batch_id) {
+            return Err(WalError::BatchStateError(format!(
+                "Cannot rollback batch {}: active batch is {:?}",
+                batch_id, active
+            )));
+        }
         self.write_entry(JournalEntry::BatchRollback { batch_id })
             .await?;
         *self.current_batch.write().await = None;
@@ -315,13 +350,15 @@ impl WriteAheadLog {
             file.sync_all()?;
         }
 
-        // Rename current WAL to archive
+        // Rename current WAL to archive using millisecond precision so
+        // rapid back-to-back rotations within the same second cannot clobber
+        // an earlier archive.
         let current_path = self.get_current_wal_path();
         let archive_path = self.get_archive_wal_path(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs(),
+                .as_millis() as u64,
         );
 
         tokio::fs::rename(&current_path, &archive_path).await?;
@@ -391,54 +428,59 @@ impl WriteAheadLog {
 
     /// Get all pending entries for recovery
     pub async fn get_pending_entries(&self) -> Result<Vec<JournalEntry>, WalError> {
-        // Set recovery mode
+        // Set recovery mode; always clear it before returning even if an
+        // archive or current WAL load fails (SM-NODE-12).
         *self.recovery_mode.write().await = true;
 
         // Clear pending entries
         self.pending_entries.write().await.clear();
 
-        // Load all WAL files
-        let mut entries = Vec::new();
+        let result: Result<Vec<JournalEntry>, WalError> = async {
+            let mut entries = Vec::new();
 
-        // Load archived WAL files first
-        let mut dir_entries = tokio::fs::read_dir(&self.wal_dir).await?;
-        let mut archive_files = Vec::new();
+            // Load archived WAL files first
+            let mut dir_entries = tokio::fs::read_dir(&self.wal_dir).await?;
+            let mut archive_files = Vec::new();
 
-        while let Some(entry) = dir_entries.next_entry().await? {
-            let path = entry.path();
-            if let Some(name) = path.file_name() {
-                if let Some(name_str) = name.to_str() {
-                    if name_str.starts_with("wal.") && name_str.ends_with(".archive") {
-                        archive_files.push(path);
+            while let Some(entry) = dir_entries.next_entry().await? {
+                let path = entry.path();
+                if let Some(name) = path.file_name() {
+                    if let Some(name_str) = name.to_str() {
+                        if name_str.starts_with("wal.") && name_str.ends_with(".archive") {
+                            archive_files.push(path);
+                        }
                     }
                 }
             }
+
+            // Sort archive files by timestamp
+            archive_files.sort();
+
+            // Load archive files
+            for archive_path in archive_files {
+                self.load_wal_file(&archive_path).await?;
+            }
+
+            // Load current WAL file
+            let current_path = self.get_current_wal_path();
+            if current_path.exists() {
+                self.load_wal_file(&current_path).await?;
+            }
+
+            // Extract entries from pending queue
+            let pending = self.pending_entries.read().await;
+            for wal_entry in pending.iter() {
+                entries.push(wal_entry.entry.clone());
+            }
+
+            Ok(entries)
         }
+        .await;
 
-        // Sort archive files by timestamp
-        archive_files.sort();
-
-        // Load archive files
-        for archive_path in archive_files {
-            self.load_wal_file(&archive_path).await?;
-        }
-
-        // Load current WAL file
-        let current_path = self.get_current_wal_path();
-        if current_path.exists() {
-            self.load_wal_file(&current_path).await?;
-        }
-
-        // Extract entries from pending queue
-        let pending = self.pending_entries.read().await;
-        for wal_entry in pending.iter() {
-            entries.push(wal_entry.entry.clone());
-        }
-
-        // Clear recovery mode
+        // Always clear recovery mode on both Ok and Err paths
         *self.recovery_mode.write().await = false;
 
-        Ok(entries)
+        result
     }
 
     /// Clear pending entries after recovery
@@ -618,5 +660,56 @@ mod tests {
         // multi-gigabyte allocation or hanging on a short read.
         let result = WriteAheadLog::new(wal_path).await;
         assert!(matches!(result, Err(WalError::CorruptedEntry { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_wal_batch_state_and_recovery_guards() {
+        let temp_dir = TempDir::new().unwrap();
+        let wal = WriteAheadLog::new(temp_dir.path()).await.unwrap();
+
+        // Commit / rollback without an active batch must be rejected.
+        assert!(matches!(
+            wal.commit_batch(123).await,
+            Err(WalError::BatchStateError(_))
+        ));
+        assert!(matches!(
+            wal.rollback_batch(123).await,
+            Err(WalError::BatchStateError(_))
+        ));
+
+        // Start a batch; overlapping start or mismatched commit/rollback must fail.
+        let batch_id = wal.start_batch().await.unwrap();
+        assert!(matches!(
+            wal.start_batch().await,
+            Err(WalError::BatchStateError(_))
+        ));
+        assert!(matches!(
+            wal.commit_batch(batch_id.wrapping_add(1)).await,
+            Err(WalError::BatchStateError(_))
+        ));
+        assert!(matches!(
+            wal.rollback_batch(batch_id.wrapping_add(1)).await,
+            Err(WalError::BatchStateError(_))
+        ));
+
+        // Proper rollback clears active batch so a new batch can start.
+        wal.rollback_batch(batch_id).await.unwrap();
+        let next_batch = wal.start_batch().await.unwrap();
+        wal.commit_batch(next_batch).await.unwrap();
+
+        // Recovery error must NOT leave `recovery_mode` stuck true.
+        let bad_archive = temp_dir.path().join("wal.1.archive");
+        let mut corrupt = Vec::new();
+        let bogus_size: u32 = (MAX_WAL_ENTRY_SIZE as u32).saturating_add(1);
+        corrupt.extend_from_slice(&bogus_size.to_le_bytes());
+        corrupt.extend_from_slice(&[0u8; 8]);
+        tokio::fs::write(&bad_archive, &corrupt).await.unwrap();
+
+        let err = wal.get_pending_entries().await;
+        assert!(matches!(err, Err(WalError::CorruptedEntry { .. })));
+        assert!(
+            !*wal.recovery_mode.read().await,
+            "recovery_mode must be cleared even when get_pending_entries fails"
+        );
     }
 }

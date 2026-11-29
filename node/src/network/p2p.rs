@@ -846,6 +846,7 @@ impl P2PNetwork {
         let rate_limiter = Arc::clone(&self.rate_limiter);
         let banned_peers = Arc::clone(&self.banned_peers);
         let running = Arc::clone(&self.running);
+        let network_id = self.network_id.clone();
 
         // Take ownership of the swarm
         let mut swarm = self
@@ -854,6 +855,12 @@ impl P2PNetwork {
             .await
             .take()
             .ok_or("Swarm not initialized")?;
+
+        let mut local_listen_addrs: Vec<String> =
+            swarm.listeners().map(|addr| addr.to_string()).collect();
+        if local_listen_addrs.is_empty() && !self.listen_address.is_empty() {
+            local_listen_addrs.push(self.listen_address.clone());
+        }
 
         // Spawn the swarm handler in a dedicated thread
         std::thread::spawn(move || {
@@ -1225,6 +1232,8 @@ impl P2PNetwork {
                             &stats,
                             &connected_peers,
                             &bandwidth_tracker,
+                            &swarm_cmd_tx,
+                            (&network_id, &local_listen_addrs, &running),
                         ).await;
                     }
 
@@ -1948,10 +1957,85 @@ impl P2PNetwork {
         stats: &Arc<RwLock<NetworkStats>>,
         connected_peers: &Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
         bandwidth_tracker: &Arc<Mutex<BandwidthTracker>>,
+        swarm_cmd_tx: &mpsc::Sender<SwarmCommand>,
+        local_meta: (&str, &[String], &Arc<RwLock<bool>>),
     ) {
         use crate::network::network_proxy::ProxyRequest;
-        
+
+        let (network_id, local_listen_addrs, running) = local_meta;
+
         match request {
+            ProxyRequest::GetNetworkInfo(tx) => {
+                let ((upload_rate, download_rate), bytes_sent, bytes_received) = bandwidth_tracker
+                    .lock()
+                    .map(|tracker| {
+                        (
+                            tracker.get_rates(60),
+                            tracker.bytes_sent,
+                            tracker.bytes_received,
+                        )
+                    })
+                    .unwrap_or(((0.0, 0.0), 0, 0));
+
+                let peers_guard = connected_peers.read().await;
+                let peer_count = peers_guard.len();
+                let inbound_count = peers_guard.values().filter(|peer| peer.is_inbound).count();
+                let outbound_count = peer_count.saturating_sub(inbound_count);
+
+                let ping_times: Vec<f64> = peers_guard
+                    .values()
+                    .filter_map(|peer| peer.ping_ms.map(|ms| ms as f64))
+                    .collect();
+                let avg_ping_time = if !ping_times.is_empty() {
+                    ping_times.iter().sum::<f64>() / ping_times.len() as f64
+                } else {
+                    0.0
+                };
+                drop(peers_guard);
+
+                let is_listening = *running.read().await;
+                let local_addresses = local_listen_addrs
+                    .iter()
+                    .map(|addr| crate::api::types::NetworkAddress {
+                        address: addr.clone(),
+                        port: 0,
+                        score: 0,
+                    })
+                    .collect();
+
+                let info = NetworkInfo {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    protocol_version: 1,
+                    connections: peer_count as u32,
+                    inbound_connections: inbound_count as u32,
+                    outbound_connections: outbound_count as u32,
+                    network: network_id.to_string(),
+                    is_listening,
+                    accepts_incoming: is_listening,
+                    local_addresses,
+                    external_ip: None,
+                    network_stats: crate::api::types::NetworkStats {
+                        total_bytes_sent: bytes_sent,
+                        total_bytes_received: bytes_received,
+                        upload_rate,
+                        download_rate,
+                        ping_time: avg_ping_time,
+                    },
+                };
+
+                let _ = tx.send(Ok(info));
+            }
+            ProxyRequest::GetConnectionCount(tx) => {
+                let peers_guard = connected_peers.read().await;
+                let total = peers_guard.len();
+                let inbound = peers_guard.values().filter(|peer| peer.is_inbound).count();
+                let outbound = total.saturating_sub(inbound);
+                let _ = tx.send(Ok(ConnectionCount {
+                    total: total as u32,
+                    inbound: inbound as u32,
+                    outbound: outbound as u32,
+                }));
+            }
             ProxyRequest::GetStats(tx) => {
                 let stats_copy = stats.read().await.clone();
                 let _ = tx.send(stats_copy);
@@ -1984,15 +2068,88 @@ impl P2PNetwork {
                         reputation_score: 1.0, // Default good reputation
                     })
                     .collect();
-                
+
                 let _ = tx.send(Ok(peers));
             }
+            ProxyRequest::GetPeer(peer_id_str, tx) => {
+                let found = connected_peers
+                    .read()
+                    .await
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (peer_id, _))| peer_id.to_string() == peer_id_str)
+                    .map(|(idx, (peer_id, info))| crate::api::types::PeerInfo {
+                        id: idx as u64,
+                        address: peer_id.to_string(),
+                        direction: if info.is_inbound {
+                            "inbound".to_string()
+                        } else {
+                            "outbound".to_string()
+                        },
+                        connected_time: info.last_seen.elapsed().as_secs(),
+                        last_send: info.last_sent.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+                        last_recv: info.last_seen.elapsed().as_secs(),
+                        bytes_sent: info.bytes_sent,
+                        bytes_received: info.bytes_received,
+                        ping_time: info.ping_ms.map(|ms| ms as f64),
+                        version: info.protocol_version.unwrap_or(0).to_string(),
+                        user_agent: info
+                            .user_agent
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        height: info.height.unwrap_or(0),
+                        services: "1".to_string(),
+                        banned: false,
+                        reputation_score: 1.0,
+                    });
+
+                let _ = tx.send(Ok(found));
+            }
+            ProxyRequest::AddPeer(address, _permanent, tx) => match address.parse::<Multiaddr>() {
+                Ok(addr) => match swarm_cmd_tx.send(SwarmCommand::Dial(addr)).await {
+                    Ok(()) => {
+                        let _ = tx.send(Ok(PeerAddResponse {
+                            success: true,
+                            peer_id: None,
+                            error: None,
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Ok(PeerAddResponse {
+                            success: false,
+                            peer_id: None,
+                            error: Some(format!("Failed to queue dial command: {}", e)),
+                        }));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(Ok(PeerAddResponse {
+                        success: false,
+                        peer_id: None,
+                        error: Some(format!("Invalid multiaddress '{}': {}", address, e)),
+                    }));
+                }
+            },
+            ProxyRequest::RemovePeer(peer_id_str, tx) => match peer_id_str.parse::<PeerId>() {
+                Ok(peer_id) => {
+                    let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
+                    let removed = connected_peers.write().await.remove(&peer_id).is_some();
+                    let _ = tx.send(Ok(removed));
+                }
+                Err(e) => {
+                    let err: Box<dyn Error + Send> = Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Invalid peer ID '{}': {}", peer_id_str, e),
+                    ));
+                    let _ = tx.send(Err(err));
+                }
+            },
             ProxyRequest::GetBandwidthUsage(_period, tx) => {
                 let (upload_rate, download_rate) = bandwidth_tracker
                     .lock()
                     .map(|tracker| tracker.get_rates(60))
                     .unwrap_or((0.0, 0.0));
-                
+
                 let usage = crate::api::types::BandwidthUsage {
                     total_sent: stats.read().await.bytes_sent,
                     total_received: stats.read().await.bytes_received,
@@ -2001,7 +2158,7 @@ impl P2PNetwork {
                     peak_upload_rate: upload_rate, // Simplified: use current as peak
                     peak_download_rate: download_rate,
                 };
-                
+
                 let _ = tx.send(Ok(usage));
             }
             ProxyRequest::UpdateStats(new_stats) => {
@@ -2010,10 +2167,6 @@ impl P2PNetwork {
             ProxyRequest::IsSyncing(tx) => {
                 // Simple implementation - could be enhanced with actual sync state
                 let _ = tx.send(false);
-            }
-            _ => {
-                // Other requests not yet fully implemented
-                debug!("Unhandled proxy request variant");
             }
         }
     }

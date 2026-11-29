@@ -529,7 +529,7 @@
       "lines": "121-134, 211-483",
       "category": "implicit-options",
       "severity": "P1",
-      "status": "cataloged",
+      "status": "hardened",
       "defect": "Unvalidated batch commit/rollback; sticky recovery_mode = true on error; silent writes when current_file is None."
     },
     {

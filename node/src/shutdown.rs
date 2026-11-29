@@ -852,16 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reentrant_shutdown_rejected_preserves_phase() {
-        let mut node_config = NodeConfig::default();
-        node_config.network.max_inbound_connections = node_config
-            .network
-            .max_peers
-            .min(node_config.network.max_inbound_connections);
-        let node = Arc::new(
-            Node::new(node_config)
-                .await
-                .expect("Failed to create test node"),
-        );
+        let node = create_test_node().await;
         let config = ShutdownConfig {
             max_shutdown_time: Duration::from_secs(10),
             component_timeout: Duration::from_secs(2),

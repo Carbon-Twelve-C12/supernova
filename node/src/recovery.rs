@@ -778,8 +778,10 @@ mod tests {
 
         let attempt_count = Arc::new(AtomicU32::new(0));
 
+        // Use "database" component which is configured with ExponentialBackoff retries
+        // ("network" intentionally uses single-attempt CircuitBreaker strategy).
         let result = recovery_manager
-            .recover("network", || {
+            .recover("database", || {
                 let count = Arc::clone(&attempt_count);
                 async move {
                     let current = count.fetch_add(1, Ordering::SeqCst);
