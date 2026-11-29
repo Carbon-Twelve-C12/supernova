@@ -95,7 +95,10 @@ impl WalletTui {
         )?;
         terminal.show_cursor()?;
 
-        res
+        match res {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+            other => other,
+        }
     }
 
     fn run_app<B: ratatui::backend::Backend>(
@@ -465,7 +468,7 @@ impl WalletTui {
                         Span::styled(status_text, Style::default().fg(status_color)),
                         Span::raw(" | "),
                         Span::styled(
-                            format!("Tx: {}...", &tx.hash[0..8]),
+                            format!("Tx: {}...", tx.hash.chars().take(8).collect::<String>()),
                             Style::default().fg(Color::DarkGray),
                         ),
                     ]),

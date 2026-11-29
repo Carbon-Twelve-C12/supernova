@@ -38,6 +38,7 @@ SPECS=(
   "GreenOracleRegistry"
   "NodeShutdownAndMEV"
   "NodeLifecyclePeerIdentity"
+  "NodeStorageIntegrity"
 )
 
 # Mutation configs that MUST fail (exit 12 = invariant violation, 13 = liveness violation)
@@ -52,6 +53,7 @@ MUTATIONS=(
   "GreenOracleRegistry:GreenOracleRegistryBroken.cfg:12"
   "NodeShutdownAndMEV:NodeShutdownAndMEVBroken.cfg:12"
   "NodeLifecyclePeerIdentity:NodeLifecyclePeerIdentityBroken.cfg:12"
+  "NodeStorageIntegrity:NodeStorageIntegrityBroken.cfg:12"
 )
 
 FAILURES=0

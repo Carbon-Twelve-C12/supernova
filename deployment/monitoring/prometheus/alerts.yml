@@ -24,19 +24,19 @@ groups:
         annotations:
           summary: "Supernova node {{ $labels.instance }} is down"
           description: "Node {{ $labels.instance }} has been unreachable for more than 1 minute. Check node health and connectivity."
-          runbook_url: "https://docs.supernova.io/runbooks/node-down"
+          runbook_url: "https://supernovanetwork.xyz/docs/node-operation"
           
-      # Block production stopped
+      # Block production stopped (15m window matches 150s PoW block target to avoid Poisson false positives)
       - alert: BlockProductionStopped
-        expr: increase(supernova_blocks_total[5m]) == 0
+        expr: increase(supernova_blocks_total[15m]) == 0
         for: 5m
         labels:
           severity: critical
           team: protocol
         annotations:
           summary: "Block production has stopped"
-          description: "No new blocks have been produced in the last 5 minutes. This could indicate a consensus failure or network issue."
-          runbook_url: "https://docs.supernova.io/runbooks/block-production-stopped"
+          description: "No new blocks have been produced in the last 15 minutes (6x target 150s block time). Check consensus and mining connectivity."
+          runbook_url: "https://supernovanetwork.xyz/docs/node-operation"
           
       # Insufficient peer count
       - alert: InsufficientPeers
@@ -48,7 +48,7 @@ groups:
         annotations:
           summary: "Node {{ $labels.instance }} has insufficient peers"
           description: "Node {{ $labels.instance }} has only {{ $value }} peers. Minimum required is 3 for safe operation."
-          runbook_url: "https://docs.supernova.io/runbooks/insufficient-peers"
+          runbook_url: "https://supernovanetwork.xyz/docs/node-operation"
           
       # Chain sync stalled
       - alert: SyncProgressStalled
@@ -60,7 +60,7 @@ groups:
         annotations:
           summary: "Chain sync has stalled on {{ $labels.instance }}"
           description: "Node {{ $labels.instance }} sync progress has not changed in 10 minutes. Current progress: {{ $value | humanizePercentage }}"
-          runbook_url: "https://docs.supernova.io/runbooks/sync-stalled"
+          runbook_url: "https://supernovanetwork.xyz/docs/node-operation"
 
   # ==========================================================================
   # Resource Alerts (Critical)

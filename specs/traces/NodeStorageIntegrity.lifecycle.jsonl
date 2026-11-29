@@ -1,0 +1,8 @@
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":false,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":true,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":true,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":true,"walRecovered":false,"walLostOnLoad":false}}
+{"state":{"cacheDirty":false,"lostDirty":false,"genesisCommitted":true,"genesisOverwritten":false,"walPending":false,"walRecovered":true,"walLostOnLoad":false}}

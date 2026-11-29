@@ -16,7 +16,7 @@
     },
     "specs_verified": 8,
     "broken_mutations_proven": 9,
-    "verified": 3
+    "verified": 6
   },
   "state_machines": [
     {
@@ -492,8 +492,9 @@
       "lines": "73-95, 195-210, 477-597",
       "category": "unenforced-enum",
       "severity": "P1",
-      "status": "cataloged",
-      "defect": "flush() marks Clean and drops tombstones BEFORE db.save()?; separate Option<UnspentOutput> + state allows impossible combos."
+      "status": "verified",
+      "defect": "flush() marks Clean and drops tombstones BEFORE db.save()?; separate Option<UnspentOutput> + state allows impossible combos.",
+      "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
       "id": "SM-NODE-10",
@@ -503,8 +504,9 @@
       "lines": "34-76, 211-250",
       "category": "implicit-sentinel",
       "severity": "P1",
-      "status": "cataloged",
-      "defect": "initialize_with_genesis() checks current_height > 0 while genesis height is 0, permitting genesis overwrite."
+      "status": "verified",
+      "defect": "initialize_with_genesis() checks current_height > 0 while genesis height is 0, permitting genesis overwrite.",
+      "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
       "id": "SM-NODE-11",
@@ -514,8 +516,9 @@
       "lines": "220-289",
       "category": "implicit-collections",
       "severity": "P1",
-      "status": "cataloged",
-      "defect": "load() replays WAL into self.utxos and immediately overwrites *utxos = loaded_utxos, discarding replayed entries."
+      "status": "verified",
+      "defect": "load() replays WAL into self.utxos and immediately overwrites *utxos = loaded_utxos, discarding replayed entries.",
+      "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
       "id": "SM-NODE-12",
