@@ -763,31 +763,33 @@ impl Node {
                     ..
                 } => {
                     const MAX_BLOCK_REQUEST_BATCH: usize = 128;
-                    let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
-                    let chain_guard = chain_state.read();
-                    for header in &headers {
-                        if !header.meets_target() {
-                            tracing::warn!(
-                                "Rejecting header batch from peer {:?}: header at height {} fails PoW",
-                                from_peer,
-                                header.height
-                            );
-                            needed_hashes.clear();
-                            break;
-                        }
-                        let hash = header.hash();
-                        let already_have = match &chain_guard {
-                            Ok(chain) => chain.get_block(&hash).is_some(),
-                            Err(_) => true,
-                        };
-                        if !already_have {
-                            needed_hashes.push(hash);
-                            if needed_hashes.len() >= MAX_BLOCK_REQUEST_BATCH {
+                    let needed_hashes: Vec<[u8; 32]> = {
+                        let mut hashes = Vec::new();
+                        let chain_guard = chain_state.read();
+                        for header in &headers {
+                            if !header.meets_target() {
+                                tracing::warn!(
+                                    "Rejecting header batch from peer {:?}: header at height {} fails PoW",
+                                    from_peer,
+                                    header.height
+                                );
+                                hashes.clear();
                                 break;
                             }
+                            let hash = header.hash();
+                            let already_have = match &chain_guard {
+                                Ok(chain) => chain.get_block(&hash).is_some(),
+                                Err(_) => true,
+                            };
+                            if !already_have {
+                                hashes.push(hash);
+                                if hashes.len() >= MAX_BLOCK_REQUEST_BATCH {
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    drop(chain_guard);
+                        hashes
+                    };
 
                     if !needed_hashes.is_empty() {
                         tracing::info!(
