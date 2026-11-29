@@ -929,6 +929,7 @@ mod tests {
 
         // Initialize the BlockchainDB with this path
         let db = Arc::new(BlockchainDB::new(db_path)?);
+        db.store_metadata(b"test_key", b"test_value")?;
 
         // Initialize chain state with default values that won't throw validation errors
         let utxo_set = Arc::new(UtxoSet::new_in_memory(1024));
@@ -973,6 +974,7 @@ mod tests {
 
         // Initialize the BlockchainDB with this path
         let db = Arc::new(BlockchainDB::new(db_path)?);
+        db.store_metadata(b"test_key", b"test_value")?;
 
         // Set some test data
         db.store_metadata("test_key".as_bytes(), "test_value".as_bytes())?;
@@ -1007,6 +1009,7 @@ mod tests {
 
         // Initialize the BlockchainDB with this path
         let db = Arc::new(BlockchainDB::new(db_path)?);
+        db.store_metadata(b"test_key", b"test_value")?;
 
         // Set some test data
         db.store_metadata("test_key".as_bytes(), "test_value".as_bytes())?;

@@ -236,3 +236,39 @@ async fn test_openapi_spec_endpoint() {
     assert!(json.get("paths").is_some());
     assert!(json.get("components").is_some());
 }
+
+#[actix_rt::test]
+async fn test_wallet_faucet_and_lightning_routes_extract_api_facade() {
+    let harness = TestApiHarness::new().await;
+
+    let app = test::init_service(
+        App::new()
+            .app_data(harness.app_data())
+            .configure(create_app),
+    )
+    .await;
+
+    // Wallet routes must succeed with 200 OK via ApiFacade
+    for path in ["/api/v1/wallet/info", "/api/v1/wallet/balance"] {
+        let req = test::TestRequest::get().uri(path).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(
+            resp.status().is_success(),
+            "wallet endpoint {} returned {}",
+            path,
+            resp.status()
+        );
+    }
+
+    // Faucet & Lightning routes must never return 500 (200 when enabled, 503 when disabled)
+    for path in ["/api/v1/faucet/status", "/api/v1/lightning/info"] {
+        let req = test::TestRequest::get().uri(path).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert!(
+            resp.status().is_success() || resp.status().as_u16() == 503,
+            "endpoint {} must extract ApiFacade cleanly (expected 200 or 503, got {})",
+            path,
+            resp.status()
+        );
+    }
+}

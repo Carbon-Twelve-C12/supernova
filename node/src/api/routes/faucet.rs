@@ -7,7 +7,7 @@ use tracing::debug;
 use utoipa::ToSchema;
 
 use crate::api::error::ApiError;
-use crate::node::Node;
+use crate::api_facade::ApiFacade;
 use supernova_core::testnet::faucet::FaucetError;
 
 /// Extract the peer IP for rate-limit attribution. Uses the TCP peer address
@@ -92,7 +92,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     tag = "faucet"
 )]
 pub async fn get_faucet_status(
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     debug!("Getting faucet status");
 
@@ -150,7 +150,7 @@ pub async fn get_faucet_status(
 )]
 pub async fn request_tokens(
     req: HttpRequest,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
     request: web::Json<FaucetRequest>,
 ) -> Result<HttpResponse, actix_web::Error> {
     counter!("faucet_requests_total", 1);
@@ -268,7 +268,7 @@ pub async fn request_tokens(
     tag = "faucet"
 )]
 pub async fn get_recent_transactions(
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     debug!("Getting recent faucet transactions");
 

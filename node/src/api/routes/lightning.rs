@@ -1,6 +1,6 @@
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::types::{CloseChannelRequest, InvoiceRequest, OpenChannelRequest, PaymentRequest};
-use crate::node::Node;
+use crate::api_facade::ApiFacade;
 use actix_web::{web, HttpResponse};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ async fn lightning_unavailable() -> ApiResult<HttpResponse> {
         (status = 500, description = "Internal server error", body = ApiError)
     )
 )]
-pub async fn get_lightning_info(node: web::Data<Arc<Node>>) -> ApiResult<HttpResponse> {
+pub async fn get_lightning_info(node: web::Data<Arc<ApiFacade>>) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
         .lightning()
@@ -87,7 +87,7 @@ pub struct GetChannelsParams {
 )]
 pub async fn get_channels(
     params: web::Query<GetChannelsParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -125,7 +125,7 @@ pub async fn get_channels(
 )]
 pub async fn get_channel(
     path: web::Path<String>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     let channel_id = path.into_inner();
 
@@ -161,7 +161,7 @@ pub async fn get_channel(
 )]
 pub async fn open_channel(
     request: web::Json<OpenChannelRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -202,7 +202,7 @@ pub async fn open_channel(
 )]
 pub async fn close_channel(
     request: web::Json<CloseChannelRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -261,7 +261,7 @@ pub struct GetPaymentsParams {
 )]
 pub async fn get_payments(
     params: web::Query<GetPaymentsParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -298,7 +298,7 @@ pub async fn get_payments(
 )]
 pub async fn send_payment(
     request: web::Json<PaymentRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -355,7 +355,7 @@ pub struct GetInvoicesParams {
 )]
 pub async fn get_invoices(
     params: web::Query<GetInvoicesParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -392,7 +392,7 @@ pub async fn get_invoices(
 )]
 pub async fn create_invoice(
     request: web::Json<InvoiceRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -439,7 +439,7 @@ pub struct GetNetworkNodesParams {
 )]
 pub async fn get_network_nodes(
     params: web::Query<GetNetworkNodesParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node
@@ -474,7 +474,7 @@ pub async fn get_network_nodes(
 )]
 pub async fn get_node_info(
     path: web::Path<String>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     let node_id = path.into_inner();
 
@@ -526,7 +526,7 @@ pub struct FindRouteParams {
 )]
 pub async fn find_route(
     params: web::Query<FindRouteParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
     // Check if Lightning Network is enabled
     let lightning_manager = node

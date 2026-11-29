@@ -562,14 +562,12 @@ impl P2PNetwork {
     
     /// Extract port number from listen address configuration
     fn extract_port_from_config(&self) -> Option<u16> {
-        // Handle formats: "0.0.0.0:8333", "/ip4/0.0.0.0/tcp/8333", "8333"
-        if let Some(port_str) = self.listen_address.split(':').last() {
+        // Handle formats: "/ip4/0.0.0.0/tcp/8333", "0.0.0.0:8333", "8333"
+        if let Some((_, after_tcp)) = self.listen_address.rsplit_once("/tcp/") {
+            let port_part = after_tcp.split('/').next().unwrap_or(after_tcp);
+            port_part.parse::<u16>().ok()
+        } else if let Some((_, port_str)) = self.listen_address.rsplit_once(':') {
             port_str.parse::<u16>().ok()
-        } else if self.listen_address.contains("/tcp/") {
-            self.listen_address
-                .split("/tcp/")
-                .last()
-                .and_then(|s| s.parse::<u16>().ok())
         } else {
             self.listen_address.parse::<u16>().ok()
         }

@@ -391,6 +391,27 @@ mod tests {
             "Spending immature coinbase should fail: {:?}",
             result
         );
+
+        // Regression: coinbase maturity must ALSO be enforced at heights < 100
+        let early_context = ValidationContext {
+            previous_headers: vec![],
+            get_utxo: Box::new(|hash, index| {
+                if hash == &[99; 32] && index == 0 {
+                    Some(TransactionOutput::new(50_000_000_000, vec![9, 10, 11, 12]))
+                } else {
+                    None
+                }
+            }),
+            height: 50,
+            current_time: None,
+            is_coinbase_mature: Some(Box::new(|hash, _index, _maturity| hash != &[99; 32])),
+        };
+        let early_result = validator.validate_block_secure(&block, Some(&early_context));
+        assert!(
+            matches!(early_result, Err(UnifiedValidationError::InvalidTransaction(_))),
+            "Spending immature coinbase at height < 100 must also fail: {:?}",
+            early_result
+        );
     }
 
     /// Integration test: Full validation with all security checks

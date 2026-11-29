@@ -687,11 +687,13 @@ impl NetworkRateLimiter {
 
             // Ban if too many violations
             if limit.violations >= self.config.violations_before_ban {
-                limit.banned_until = Some(Instant::now() + self.config.ban_duration);
+                let banned_until = Instant::now() + self.config.ban_duration;
+                limit.banned_until = Some(banned_until);
                 if let Ok(mut metrics) = self.metrics.write() {
                     metrics.banned_ips += 1;
                 }
                 warn!("Banned IP {} for repeated rate limit violations", ip);
+                return Err(RateLimitError::IpBanned(ip, banned_until));
             }
 
             return Err(RateLimitError::RateLimitExceeded(

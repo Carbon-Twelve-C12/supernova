@@ -947,7 +947,12 @@ impl ChainState {
             }
 
             if !self
-                .validate_transaction_in_block(tx, &mut block_spent_outputs, &intra_block_utxos)
+                .validate_transaction_in_block(
+                    tx,
+                    block.height(),
+                    &mut block_spent_outputs,
+                    &intra_block_utxos,
+                )
                 .await?
             {
                 tracing::warn!("Transaction {} failed validation in block {}", i, hex::encode(&block.hash()[..8]));
@@ -1077,8 +1082,19 @@ impl ChainState {
         Ok(true)
     }
 
+    /// Required confirmations before a coinbase output may be spent.
+    /// Mainnet and testnet enforce 100 blocks; regtest (`0x207fffff`) uses 1 block.
+    fn required_coinbase_maturity(&self) -> u64 {
+        if self.retarget_params.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
+            1
+        } else {
+            100
+        }
+    }
+
     /// Process transactions in a block to update UTXO set
     fn process_block_transactions(&mut self, block: &Block) -> Result<(), StorageError> {
+        let block_height = block.height();
         for tx in block.transactions() {
             let tx_hash = tx.hash();
             
@@ -1091,6 +1107,8 @@ impl ChainState {
                     // Fail closed if a spent UTXO cannot be removed from storage.
                     self.db.remove_utxo(&prev_tx, prev_vout)?;
                 }
+            } else {
+                self.db.record_coinbase_height(&tx_hash, block_height)?;
             }
             
             // Add new UTXOs from outputs
@@ -1110,13 +1128,19 @@ impl ChainState {
     async fn validate_transaction(&self, tx: &Transaction) -> Result<bool, StorageError> {
         let mut spent_outputs = HashSet::new();
         let empty_overlay = HashMap::new();
-        self.validate_transaction_in_block(tx, &mut spent_outputs, &empty_overlay)
-            .await
+        self.validate_transaction_in_block(
+            tx,
+            self.current_height.saturating_add(1),
+            &mut spent_outputs,
+            &empty_overlay,
+        )
+        .await
     }
 
     async fn validate_transaction_in_block(
         &self,
         tx: &Transaction,
+        spending_height: u64,
         block_spent_outputs: &mut HashSet<([u8; 32], u32)>,
         intra_block_utxos: &HashMap<([u8; 32], u32), TransactionOutput>,
     ) -> Result<bool, StorageError> {
@@ -1125,6 +1149,7 @@ impl ChainState {
             return Ok(true);
         }
 
+        let coinbase_maturity = self.required_coinbase_maturity();
         for (idx, input) in tx.inputs().iter().enumerate() {
             let outpoint = (input.prev_tx_hash(), input.prev_output_index());
             if !block_spent_outputs.insert(outpoint) {
@@ -1148,6 +1173,20 @@ impl ChainState {
                     input.prev_output_index()
                 );
                 return Ok(false);
+            }
+
+            // Enforce coinbase maturity (100 blocks on mainnet/testnet)
+            if let Some(cb_height) = self.db.get_coinbase_height(&input.prev_tx_hash())? {
+                if spending_height < cb_height.saturating_add(coinbase_maturity) {
+                    tracing::warn!(
+                        "Immature coinbase spend rejected for input {}: created at {}, spent at {}, requires {} confirmations",
+                        idx,
+                        cb_height,
+                        spending_height,
+                        coinbase_maturity
+                    );
+                    return Ok(false);
+                }
             }
         }
 
@@ -1484,6 +1523,19 @@ impl ChainState {
         }
         for block in blocks_to_disconnect.iter() {
             self.chain_work.remove(&block.hash());
+            for tx in block.transactions() {
+                if tx.is_coinbase() {
+                    let _ = self.db.remove_coinbase_height(&tx.hash());
+                }
+            }
+        }
+        for block in blocks_to_connect.iter() {
+            let height = block.height();
+            for tx in block.transactions() {
+                if tx.is_coinbase() {
+                    let _ = self.db.record_coinbase_height(&tx.hash(), height);
+                }
+            }
         }
 
         // Update fork points
@@ -1689,7 +1741,8 @@ impl ChainState {
             let prev_height = current.height().saturating_sub(1);
             // Stop once we hit an ancestor on the active canonical chain
             if self.db.get_block_hash_by_height(prev_height)? == Some(prev_hash) {
-                return Ok(distance);
+                let reorg_depth = self.current_height.saturating_sub(prev_height);
+                return Ok(reorg_depth.max(distance));
             }
             distance = distance.saturating_add(1);
             if distance > MAX_FORK_DISTANCE {
@@ -2864,5 +2917,66 @@ mod tests {
             cs.fork_points.contains(&fresh_hash),
             "a recent fork point must be retained"
         );
+    }
+
+    #[tokio::test]
+    async fn coinbase_maturity_enforced_on_non_regtest_chain() -> Result<(), StorageError> {
+        use sha3::{Digest, Sha3_512};
+        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+        use supernova_core::types::transaction::{
+            SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
+            TransactionSignatureData,
+        };
+
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let mut cs = ChainState::with_params(db.clone(), RetargetParams::mainnet())?;
+
+        let owner = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 2,
+        })
+        .expect("keypair");
+        let mut hasher = Sha3_512::new();
+        hasher.update(&owner.public_key);
+        let owner_script = hasher.finalize()[..32].to_vec();
+
+        let cb_txid = [0x42u8; 32];
+        db.store_utxo(
+            &cb_txid,
+            0,
+            &bincode::serialize(&TransactionOutput::new(5_000_000_000, owner_script)).unwrap(),
+        )?;
+        db.record_coinbase_height(&cb_txid, 10)?;
+
+        let mut spend = Transaction::new(
+            2,
+            vec![TransactionInput::new(cb_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_999_000_000, vec![0xaa; 32])],
+            0,
+        );
+        let sig = owner.sign(&spend.signature_hash()).expect("sign");
+        spend.set_signature_data(TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: owner.parameters.security_level,
+            data: sig,
+            public_key: owner.public_key.clone(),
+        });
+
+        // At current_height = 108 -> spending height = 109 (99 confirmations < 100): MUST reject
+        cs.current_height = 108;
+        assert!(
+            !cs.validate_transaction(&spend).await?,
+            "coinbase with 99 confirmations must be rejected on mainnet"
+        );
+
+        // At current_height = 109 -> spending height = 110 (100 confirmations): MUST accept
+        cs.current_height = 109;
+        assert!(
+            cs.validate_transaction(&spend).await?,
+            "coinbase with 100 confirmations must be accepted on mainnet"
+        );
+
+        Ok(())
     }
 }

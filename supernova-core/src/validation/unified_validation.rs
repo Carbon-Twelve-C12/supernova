@@ -336,10 +336,9 @@ impl UnifiedBlockValidator {
                 });
             }
 
-            // Check coinbase maturity for any spent coinbase outputs
-            if ctx.height >= COINBASE_MATURITY {
-                self.validate_coinbase_maturity(block, ctx, COINBASE_MATURITY)?;
-            }
+            // Check coinbase maturity for any spent coinbase outputs at ALL heights
+            // (including heights < 100 so early-chain coinbases cannot be spent immaturely).
+            self.validate_coinbase_maturity(block, ctx, COINBASE_MATURITY)?;
         }
 
         Ok(())

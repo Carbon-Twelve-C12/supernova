@@ -273,30 +273,43 @@ async fn test_reorg_prevents_double_spend() -> Result<(), Box<dyn std::error::Er
     let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
     let a1_cb_hash = a1.transactions()[0].hash();
 
-    // Chain A: Block a2 spends a1's coinbase -> 4_999_000_000
-    let spend_a = create_signed_spend(a1_cb_hash, 0, 4_999_000_000);
-    let spend_a_hash = spend_a.hash();
-    let a2 = mined_block(a1.hash(), vec![unique_coinbase(901), spend_a]);
+    // Chain A height 2: coinbase-only block a2 (a1's coinbase still unspent)
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(900)]);
     chain_state.add_block(&a2).await?;
-    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
-    assert!(db.get_utxo(&spend_a_hash, 0)?.is_some());
 
-    // Competing Chain B: b2 spends the SAME a1 coinbase -> 4_800_000_000, followed by b3 to win
+    // Competing Chain B height 2: b2 spends a1's coinbase -> 4_800_000_000 (equal work, stored as fork)
     let spend_b = create_signed_spend(a1_cb_hash, 0, 4_800_000_000);
     let spend_b_hash = spend_b.hash();
     let b2 = mined_block(a1.hash(), vec![unique_coinbase(902), spend_b]);
-    let b3 = mined_block(b2.hash(), vec![unique_coinbase(903)]);
     chain_state.add_block(&b2).await?;
-    chain_state.add_block(&b3).await?;
 
-    assert_eq!(chain_state.get_height(), 3);
-    assert_eq!(chain_state.get_best_block_hash(), b3.hash());
+    // Chain A height 3: a3 spends the SAME a1 coinbase -> 4_999_000_000 on main chain
+    let spend_a = create_signed_spend(a1_cb_hash, 0, 4_999_000_000);
+    let spend_a_hash = spend_a.hash();
+    let a3 = mined_block(a2.hash(), vec![unique_coinbase(901), spend_a]);
+    chain_state.add_block(&a3).await?;
+    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
+    assert!(db.get_utxo(&spend_a_hash, 0)?.is_some());
+
+    // Chain B extends to height 4 (b3 -> b4), winning the reorg and unwinding a3/spend_a
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(903)]);
+    let b4 = mined_block(b3.hash(), vec![unique_coinbase(904)]);
+    chain_state.add_block(&b3).await?;
+    chain_state.add_block(&b4).await?;
+
+    assert_eq!(chain_state.get_height(), 4);
+    assert_eq!(chain_state.get_best_block_hash(), b4.hash());
 
     // Verify only spend_b exists; a1_cb remains spent and spend_a is unwound
     assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
     assert!(db.get_utxo(&spend_a_hash, 0)?.is_none());
     let b_out = db.get_utxo(&spend_b_hash, 0)?.expect("spend_b output present");
     assert_eq!(b_out.value(), 4_800_000_000);
+
+    // Attempting to double-spend a1_cb again on the winning branch must fail
+    let double_spend = create_signed_spend(a1_cb_hash, 0, 4_700_000_000);
+    let b5_evil = mined_block(b4.hash(), vec![unique_coinbase(905), double_spend]);
+    assert!(chain_state.add_block(&b5_evil).await.is_err());
 
     Ok(())
 }

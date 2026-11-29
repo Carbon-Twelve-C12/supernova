@@ -37,6 +37,8 @@ pub struct ApiFacade {
     wallet_manager: Arc<StdRwLock<WalletManager>>,
     /// Environmental monitor providing real energy/carbon telemetry
     environmental: Arc<EnvironmentalMonitor>,
+    /// Testnet manager / faucet (if testnet mode is enabled)
+    testnet_manager: Option<Arc<crate::testnet::NodeTestnetManager>>,
 }
 
 // Ensure ApiFacade is Send + Sync. If this fails to compile, a newly added
@@ -99,6 +101,7 @@ impl ApiFacade {
             lightning_manager: node.lightning(),
             wallet_manager,
             environmental: Arc::new(EnvironmentalMonitor::new()),
+            testnet_manager: node.testnet_manager(),
         })
     }
 
@@ -135,6 +138,16 @@ impl ApiFacade {
     /// Get environmental monitor (real energy/carbon telemetry)
     pub fn environmental(&self) -> Arc<EnvironmentalMonitor> {
         Arc::clone(&self.environmental)
+    }
+
+    /// Get Lightning manager (if Lightning Network is enabled)
+    pub fn lightning(&self) -> Option<Arc<StdRwLock<supernova_core::lightning::LightningManager>>> {
+        self.lightning_manager.clone()
+    }
+
+    /// Get testnet faucet manager (if testnet mode is enabled)
+    pub fn get_faucet(&self) -> Result<Option<Arc<crate::testnet::NodeTestnetManager>>, NodeError> {
+        Ok(self.testnet_manager.clone())
     }
 
     /// Get node info

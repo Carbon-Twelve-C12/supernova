@@ -1366,6 +1366,45 @@ impl BlockchainDB {
         Ok(())
     }
 
+    /// Record the block height at which a coinbase transaction was mined
+    /// (used to enforce 100-block coinbase maturity before spending).
+    pub fn record_coinbase_height(
+        &self,
+        tx_hash: &[u8; 32],
+        height: u64,
+    ) -> Result<(), StorageError> {
+        let mut key = Vec::with_capacity(10 + 32);
+        key.extend_from_slice(b"cb_height:");
+        key.extend_from_slice(tx_hash);
+        self.metadata.insert(key, &height.to_be_bytes())?;
+        Ok(())
+    }
+
+    /// Look up the creation height of a coinbase transaction, if `tx_hash` is a
+    /// recorded coinbase transaction.
+    pub fn get_coinbase_height(&self, tx_hash: &[u8; 32]) -> Result<Option<u64>, StorageError> {
+        let mut key = Vec::with_capacity(10 + 32);
+        key.extend_from_slice(b"cb_height:");
+        key.extend_from_slice(tx_hash);
+        match self.metadata.get(key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&bytes);
+                Ok(Some(u64::from_be_bytes(arr)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Remove a coinbase creation-height record (when its block is disconnected in a reorg).
+    pub fn remove_coinbase_height(&self, tx_hash: &[u8; 32]) -> Result<(), StorageError> {
+        let mut key = Vec::with_capacity(10 + 32);
+        key.extend_from_slice(b"cb_height:");
+        key.extend_from_slice(tx_hash);
+        self.metadata.remove(key)?;
+        Ok(())
+    }
+
     /// Get UTXO from the database
     pub fn get_utxo(
         &self,

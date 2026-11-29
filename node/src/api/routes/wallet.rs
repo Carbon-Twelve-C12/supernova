@@ -1,6 +1,6 @@
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::types::{ApiResponse, BackupResponse, BalanceInfo, WalletInfo};
-use crate::node::Node;
+use crate::api_facade::ApiFacade;
 use actix_web::{web, HttpResponse, Responder};
 use hex;
 use serde::Deserialize;
@@ -26,14 +26,39 @@ fn unconfirmed_remainder(total: u64, confirmed: u64) -> u64 {
     total.saturating_sub(confirmed)
 }
 
-/// Compute a SHA-256 checksum, hex-encoded, over the actual bytes of a backup
-/// file on disk.
-///
-/// This binds the reported checksum to the real backup payload (so callers can
-/// verify integrity) rather than to an opaque identifier.
+/// Compute a deterministic SHA-256 checksum, hex-encoded, over a backup file or
+/// sled backup directory on disk.
 fn backup_file_checksum(path: &str) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(hex::encode(sha2::Sha256::digest(&bytes)))
+    let root = std::path::Path::new(path);
+    if root.is_file() {
+        let bytes = std::fs::read(root)?;
+        return Ok(hex::encode(sha2::Sha256::digest(&bytes)));
+    }
+
+    // Sled backups are directories: hash every file in deterministic sorted path order.
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                stack.push(entry_path);
+            } else if entry_path.is_file() {
+                files.push(entry_path);
+            }
+        }
+    }
+    files.sort();
+
+    let mut hasher = sha2::Sha256::new();
+    for file in files {
+        if let Ok(rel) = file.strip_prefix(root) {
+            hasher.update(rel.to_string_lossy().as_bytes());
+        }
+        hasher.update(std::fs::read(&file)?);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Parameters for wallet info request
@@ -60,15 +85,13 @@ pub struct WalletInfoParams {
     )
 )]
 pub async fn get_wallet_info(
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
     query: web::Query<WalletInfoParams>,
 ) -> ApiResult<impl Responder> {
     debug!("Get wallet info: {:?}", query);
 
     // Query the real wallet manager rather than returning fabricated data.
-    let wallet_manager = node
-        .get_wallet_manager()
-        .ok_or_else(|| ApiError::service_unavailable("Wallet is not configured on this node"))?;
+    let wallet_manager = node.wallet_manager();
     let wallet = wallet_manager
         .read()
         .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
@@ -137,7 +160,7 @@ pub struct BalanceParams {
     )
 )]
 pub async fn get_wallet_balance(
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
     query: web::Query<BalanceParams>,
 ) -> ApiResult<impl Responder> {
     debug!("Get wallet balance: {:?}", query);
@@ -146,9 +169,7 @@ pub async fn get_wallet_balance(
     let _include_watchonly = query.include_watchonly.unwrap_or(false);
 
     // Calculate actual balances from the wallet's UTXO index.
-    let wallet_manager = node
-        .get_wallet_manager()
-        .ok_or_else(|| ApiError::service_unavailable("Wallet is not configured on this node"))?;
+    let wallet_manager = node.wallet_manager();
     let wallet = wallet_manager
         .read()
         .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
@@ -186,7 +207,7 @@ pub async fn get_wallet_balance(
         ("api_key" = [])
     )
 )]
-pub async fn create_backup(node: web::Data<Arc<Node>>) -> ApiResult<impl Responder> {
+pub async fn create_backup(node: web::Data<Arc<ApiFacade>>) -> ApiResult<impl Responder> {
     debug!("Create wallet backup");
 
     // Use the node's backup functionality
