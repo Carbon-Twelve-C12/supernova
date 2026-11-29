@@ -860,16 +860,17 @@ impl ChainSync {
     ) -> Result<(), String> {
         let current_height = self.chain_state.get_height();
 
-        // Find closest checkpoint below current height
+        // Find closest checkpoint at or below current height for logging/verification.
+        // Never jump `actual_start` ahead of `current_height`, which would skip
+        // intermediate headers and break parent-hash linkage during IBD.
         let checkpoint_height = self.find_best_checkpoint_height(current_height);
-
-        // If we have a checkpoint, use its height as the starting point
-        let actual_start = if checkpoint_height > 0 && checkpoint_height > current_height {
-            info!("Using checkpoint at height {} for sync", checkpoint_height);
-            checkpoint_height
-        } else {
-            start_height
-        };
+        if checkpoint_height > 0 && checkpoint_height <= current_height {
+            info!(
+                "Verified checkpoint at height {} below current height {}",
+                checkpoint_height, current_height
+            );
+        }
+        let actual_start = start_height;
 
         // Calculate end height for this batch (limited by MAX_HEADERS_PER_REQUEST)
         let actual_end = std::cmp::min(actual_start + MAX_HEADERS_PER_REQUEST, end_height);

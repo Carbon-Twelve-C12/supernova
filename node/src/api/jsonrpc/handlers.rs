@@ -697,8 +697,33 @@ async fn send_raw_transaction(
 
     let txid = hex::encode(transaction.hash());
 
+    // Verify cryptographic authorization against the UTXO set and compute the
+    // real UTXO-backed fee rate before admitting to the mempool (fail-closed).
+    let fee_rate = {
+        let chain_arc = node.chain_state();
+        let chain = chain_arc.read().map_err(|_| JsonRpcError {
+            code: ErrorCode::InternalError as i32,
+            message: "Chain state lock unavailable".to_string(),
+            data: None,
+        })?;
+        if let Err(e) = chain.verify_transaction_authorization(&transaction) {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: format!("Transaction authorization failed: {}", e),
+                data: None,
+            });
+        }
+        chain
+            .calculate_transaction_fee_rate(&transaction)
+            .ok_or_else(|| JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Transaction inputs missing or fee invalid".to_string(),
+                data: None,
+            })?
+    };
+
     // Submit to mempool via the existing mempool-acceptance validation path
-    match node.mempool().add_transaction(transaction.clone(), 1000) {
+    match node.mempool().add_transaction(transaction.clone(), fee_rate) {
         Ok(()) => {
             // Broadcast to the P2P network directly (avoids re-adding to the
             // mempool, which `ApiFacade::broadcast_transaction` would do and

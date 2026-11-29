@@ -128,14 +128,65 @@ impl WalletStorage {
         
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes[..32]);
-        
-        // Create cipher
-        self.cipher = Some(Aes256Gcm::new_from_slice(&key)
-            .map_err(|e| StorageError::EncryptionError(e.to_string()))?);
-        
+
+        // Create candidate cipher and zeroize raw key material immediately.
+        let candidate_cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| StorageError::EncryptionError(e.to_string()))?;
         key.zeroize();
-        
+
+        // Passphrase verification canary (SM-WALLET-05):
+        // Prevent wrong passphrases from silently unlocking the wallet and
+        // encrypting subsequent keypairs under a mismatched key.
+        const CANARY_KEY: &[u8] = b"__canary__";
+        const CANARY_PLAINTEXT: &[u8] = b"SUPERNOVA_WALLET_CANARY_V1";
+
+        if let Some(canary_bytes) = self
+            .db
+            .get(CANARY_KEY)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        {
+            let encrypted: EncryptedData = bincode::deserialize(&canary_bytes)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            if encrypted.nonce.len() != 12 {
+                return Err(StorageError::DecryptionError(
+                    "Invalid wallet canary nonce length".to_string(),
+                ));
+            }
+            let nonce = Nonce::from_slice(&encrypted.nonce);
+            let plaintext = candidate_cipher
+                .decrypt(nonce, encrypted.ciphertext.as_ref())
+                .map_err(|_| {
+                    StorageError::DecryptionError("Invalid wallet passphrase".to_string())
+                })?;
+            if plaintext.as_slice() != CANARY_PLAINTEXT {
+                return Err(StorageError::DecryptionError(
+                    "Wallet passphrase verification failed".to_string(),
+                ));
+            }
+            self.cipher = Some(candidate_cipher);
+        } else {
+            // First unlock of a new wallet DB: persist encrypted canary.
+            self.cipher = Some(candidate_cipher);
+            let encrypted_canary = self.encrypt_data(CANARY_PLAINTEXT)?;
+            let serialized = bincode::serialize(&encrypted_canary)
+                .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+            if let Err(e) = self.db.insert(CANARY_KEY, serialized) {
+                self.cipher = None;
+                return Err(StorageError::DatabaseError(e.to_string()));
+            }
+        }
+
         Ok(())
+    }
+
+    /// Lock the wallet and drop the active in-memory AES cipher.
+    pub fn lock(&mut self) {
+        self.cipher = None;
+    }
+
+    /// Returns true if the wallet storage is currently unlocked.
+    pub fn is_unlocked(&self) -> bool {
+        self.cipher.is_some()
     }
     
     /// Store keypair securely
@@ -541,6 +592,32 @@ mod tests {
         let enc = storage.encrypt_data(plaintext).unwrap();
         let dec = storage.decrypt_data(&enc).unwrap();
         assert_eq!(dec, plaintext);
+    }
+
+    /// SM-WALLET-05: unlocking an existing wallet with a wrong passphrase must
+    /// fail immediately via the encrypted canary and leave the wallet locked.
+    #[test]
+    fn unlock_rejects_wrong_passphrase_and_supports_lock() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("wallet.db");
+
+        {
+            let mut storage = WalletStorage::open(&db_path).unwrap();
+            assert!(!storage.is_unlocked());
+            storage.unlock("correct_passphrase").unwrap();
+            assert!(storage.is_unlocked());
+            storage.lock();
+            assert!(!storage.is_unlocked());
+            storage.flush().unwrap();
+        }
+
+        let mut reopened = WalletStorage::open(&db_path).unwrap();
+        let err = reopened.unlock("wrong_passphrase");
+        assert!(matches!(err, Err(StorageError::DecryptionError(_))));
+        assert!(!reopened.is_unlocked());
+
+        reopened.unlock("correct_passphrase").unwrap();
+        assert!(reopened.is_unlocked());
     }
 }
 

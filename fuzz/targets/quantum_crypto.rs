@@ -38,23 +38,22 @@ fn main() {
         };
 
         let body = &data[1..];
-        if body.len() < 3 {
+        if body.len() < 4 {
             return;
         }
 
-        // Pick split points from the next two bytes.
-        let split_a = usize::from(body[0]) % body.len().max(1);
-        let body = &body[1..];
+        // Pick split points from two u16 little-endian lengths so the fuzzer can
+        // generate full ML-DSA Level 2/3/5 public keys (1312..2592 B) and
+        // signatures (2420..4627 B) instead of being capped at 255 bytes.
+        let raw_a = usize::from(u16::from_le_bytes([body[0], body[1]]));
+        let raw_b = usize::from(u16::from_le_bytes([body[2], body[3]]));
+        let body = &body[4..];
         if body.is_empty() {
             return;
         }
-        let split_b = usize::from(body[0]) % body.len().max(1);
-        let body = &body[1..];
-        if body.len() < split_a + split_b {
-            return;
-        }
-
+        let split_a = raw_a % (body.len() + 1);
         let (pk_bytes, rest) = body.split_at(split_a);
+        let split_b = raw_b % (rest.len() + 1);
         let (sig_bytes, message) = rest.split_at(split_b);
 
         let pk = MLDSAPublicKey {

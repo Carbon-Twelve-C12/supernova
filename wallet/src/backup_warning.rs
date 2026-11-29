@@ -237,8 +237,9 @@ impl SeedPhraseVerifier {
 
             if input_word != expected_word {
                 return Err(format!(
-                    "Verification failed: Word #{} incorrect. Expected '{}', got '{}'",
-                    i + 1, words[pos], input_word
+                    "Verification failed: Word #{} (position {}) did not match your backup. Please check your written seed phrase and try again.",
+                    i + 1,
+                    pos + 1
                 ));
             }
         }
