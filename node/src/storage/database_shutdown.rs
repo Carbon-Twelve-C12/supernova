@@ -174,11 +174,9 @@ impl DatabaseShutdownHandler {
 
         let db = self.db.read().await;
 
-        // Get current state
+        // Get current state (allow clean shutdown before genesis block is indexed at height 0)
         let height = db.get_height()?;
-        let best_hash = db
-            .get_block_hash_by_height(height)?
-            .ok_or(StorageError::KeyNotFound("Best block hash".to_string()))?;
+        let best_hash = db.get_block_hash_by_height(height)?.unwrap_or([0u8; 32]);
 
         // Store shutdown checkpoint metadata
         let checkpoint_data = serde_json::json!({
@@ -502,12 +500,19 @@ mod tests {
         let wal = WriteAheadLog::new(&wal_path).await.unwrap();
         let wal = Arc::new(RwLock::new(wal));
 
-        // Create shutdown handler
-        let shutdown_handler =
-            DatabaseShutdownHandler::new(db.clone(), wal.clone(), ShutdownConfig::default());
+        // Create shutdown handler with short grace period for unit testing
+        let config = ShutdownConfig {
+            grace_period: Duration::from_millis(50),
+            ..ShutdownConfig::default()
+        };
+        let shutdown_handler = DatabaseShutdownHandler::new(db.clone(), wal.clone(), config);
 
         // Perform shutdown
         shutdown_handler.shutdown().await.unwrap();
+
+        // Release database handle so sled releases the file lock before reopening
+        drop(shutdown_handler);
+        drop(db);
 
         // Create new database and check if it was cleanly shut down
         let db2 = BlockchainDB::new(&db_path).unwrap();

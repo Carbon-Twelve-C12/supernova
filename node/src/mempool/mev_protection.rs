@@ -6,7 +6,7 @@
 use crate::mempool::error::{MempoolError, MempoolResult};
 use bincode;
 use supernova_core::hash::Hash256;
-use supernova_core::types::transaction::Transaction;
+use supernova_core::types::transaction::{Transaction, TransactionOutput};
 use rand::{thread_rng, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,6 +85,9 @@ pub struct MEVProtection {
 
     /// Last batch assembly time
     last_batch_time: Arc<RwLock<Instant>>,
+
+    /// Optional UTXO lookup callback for calculating real transaction fees
+    utxo_lookup: Option<Arc<dyn Fn(&[u8; 32], u32) -> Option<TransactionOutput> + Send + Sync>>,
 }
 
 impl MEVProtection {
@@ -97,7 +100,17 @@ impl MEVProtection {
             encrypted_pool: Arc::new(RwLock::new(HashMap::new())),
             current_batch: Arc::new(RwLock::new(Vec::new())),
             last_batch_time: Arc::new(RwLock::new(Instant::now())),
+            utxo_lookup: None,
         }
+    }
+
+    /// Attach a UTXO lookup function for real input-minus-output fee calculation
+    pub fn with_utxo_lookup(
+        mut self,
+        lookup: Arc<dyn Fn(&[u8; 32], u32) -> Option<TransactionOutput> + Send + Sync>,
+    ) -> Self {
+        self.utxo_lookup = Some(lookup);
+        self
     }
 
     /// Submit a transaction commitment (phase 1 of commit-reveal)
@@ -220,9 +233,12 @@ impl MEVProtection {
 
     /// Calculate transaction fee
     fn calculate_transaction_fee(&self, tx: &Transaction) -> MempoolResult<u64> {
-        // Calculate fee using a placeholder output getter
-        // In production, this would use the actual UTXO set
-        tx.calculate_fee(|_tx_hash, _index| None)
+        let lookup = |tx_hash: &[u8; 32], index: u32| -> Option<TransactionOutput> {
+            self.utxo_lookup
+                .as_ref()
+                .and_then(|f| f(tx_hash, index))
+        };
+        tx.calculate_fee(lookup)
             .ok_or_else(|| MempoolError::FeeOverflow("fee calculation failed".to_string()))
     }
 
@@ -257,9 +273,7 @@ impl MEVProtection {
         let mut fee_tiers: HashMap<u64, Vec<Transaction>> = HashMap::new();
 
         for tx in transactions.drain(..) {
-            let fee = tx
-                .calculate_fee(|_tx_hash, _index| None)
-                .unwrap_or(0);
+            let fee = self.calculate_transaction_fee(&tx).unwrap_or(0);
             let fee_tier = (fee / 1000) * 1000; // Round to nearest 1000
             fee_tiers.entry(fee_tier).or_default().push(tx);
         }
@@ -326,10 +340,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_reveal_flow() {
-        let config = MEVProtectionConfig::default();
-        let mev_protection = MEVProtection::new(config);
+        let config = MEVProtectionConfig {
+            commit_phase_duration: 1,
+            reveal_phase_duration: 5,
+            ..MEVProtectionConfig::default()
+        };
+        // Provide a UTXO of 101_000 for input ([0u8; 32], 0) so actual fee = 1_000
+        let utxo_lookup = Arc::new(|tx_hash: &[u8; 32], vout: u32| {
+            if *tx_hash == [0u8; 32] && vout == 0 {
+                Some(TransactionOutput::new(101_000, vec![]))
+            } else {
+                None
+            }
+        });
+        let mev_protection = MEVProtection::new(config).with_utxo_lookup(utxo_lookup);
 
-        // Create a mock transaction
+        // Create a transaction spending 101_000 -> 100_000 (fee = 1_000)
         let tx = create_test_transaction();
         let tx_hash = [1u8; 32];
         let nonce = vec![42; 16];
@@ -345,7 +371,7 @@ mod tests {
             .unwrap();
 
         // Wait for commit phase
-        tokio::time::sleep(Duration::from_secs(11)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
 
         // Phase 2: Reveal
         mev_protection.reveal_transaction(tx, nonce).await.unwrap();
@@ -359,40 +385,39 @@ mod tests {
     #[test]
     fn test_fair_ordering() {
         let config = MEVProtectionConfig::default();
-        let mev_protection = MEVProtection::new(config);
-
-        // Create transactions with different fees
-        let mut txs = vec![
-            create_test_tx_with_fee(5000),
-            create_test_tx_with_fee(5100),
-            create_test_tx_with_fee(5200),
-            create_test_tx_with_fee(3000),
-            create_test_tx_with_fee(3100),
-        ];
+        // Each test tx spends input ([tag; 32], 0) backed by a 100_000 + fee UTXO
+        let mut utxos: HashMap<([u8; 32], u32), TransactionOutput> = HashMap::new();
+        let fees = [5000u64, 5100, 5200, 3000, 3100];
+        let mut txs = Vec::new();
+        for (idx, &fee) in fees.iter().enumerate() {
+            let prev = [idx as u8 + 1; 32];
+            utxos.insert((prev, 0), TransactionOutput::new(100_000 + fee, vec![]));
+            txs.push(create_test_tx_with_input(prev));
+        }
+        let utxos = Arc::new(utxos);
+        let lookup_clone = Arc::clone(&utxos);
+        let mev_protection = MEVProtection::new(config).with_utxo_lookup(Arc::new(
+            move |tx_hash: &[u8; 32], vout: u32| lookup_clone.get(&(*tx_hash, vout)).cloned(),
+        ));
 
         mev_protection.apply_fair_ordering(&mut txs);
 
-        // Verify high fee tier comes first
-        let fee0 = txs[0].calculate_fee(|_, _| None).unwrap_or(0);
-        let fee1 = txs[1].calculate_fee(|_, _| None).unwrap_or(0);
-        let fee2 = txs[2].calculate_fee(|_, _| None).unwrap_or(0);
+        // Verify high fee tier (>= 5000) comes first
+        let fee0 = mev_protection.calculate_transaction_fee(&txs[0]).unwrap_or(0);
+        let fee1 = mev_protection.calculate_transaction_fee(&txs[1]).unwrap_or(0);
+        let fee2 = mev_protection.calculate_transaction_fee(&txs[2]).unwrap_or(0);
         assert!(fee0 >= 5000);
         assert!(fee1 >= 5000);
         assert!(fee2 >= 5000);
-
-        // But order within tier should be randomized (not always the same)
-        // This is probabilistic, so we just verify the grouping
     }
 
-    fn create_test_tx_with_fee(_fee: u64) -> Transaction {
-        // Mock transaction with specific fee
+    fn create_test_tx_with_input(prev_hash: [u8; 32]) -> Transaction {
         Transaction::new(
             1, // version
-            vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionInput::new(prev_hash, 0, vec![], 0xffffffff)],
             vec![TransactionOutput::new(100_000, vec![])],
             0, // lock_time
         )
-        // In real implementation, set fee properly through input/output values
     }
 
     #[tokio::test]

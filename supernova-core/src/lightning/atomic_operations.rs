@@ -563,8 +563,9 @@ impl AtomicChannel {
         })?;
 
         // Ensure balances are synchronized
-        channel.local_balance_novas = self.state.local_balance.load(Ordering::SeqCst);
-        channel.remote_balance_novas = self.state.remote_balance.load(Ordering::SeqCst);
+        let (local_balance, remote_balance) = self.state.get_balances();
+        channel.local_balance_novas = local_balance;
+        channel.remote_balance_novas = remote_balance;
 
         // Create commitment transaction
         channel

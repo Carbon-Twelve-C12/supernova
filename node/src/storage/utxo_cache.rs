@@ -663,18 +663,30 @@ impl UtxoCache {
         }
     }
 
-    /// Check if we should auto-flush based on dirty count or time
+    /// Check if we should auto-flush based on dirty count, time, or memory pressure
     fn maybe_auto_flush(&self) {
         let dirty_count = self.dirty_count();
         let last_flush = *self.last_flush.lock();
         let elapsed = last_flush.elapsed();
+        let over_memory = self.memory_usage() > self.config.max_memory_bytes;
 
         let should_flush = dirty_count >= self.config.flush_threshold
-            || elapsed.as_secs() >= self.config.max_flush_interval_secs;
+            || elapsed.as_secs() >= self.config.max_flush_interval_secs
+            || (over_memory && dirty_count > 0);
 
         if should_flush && self.config.write_back {
-            if let Err(e) = self.flush() {
-                error!("Auto-flush failed: {}", e);
+            match self.flush() {
+                Ok(_) => {
+                    // Now that dirty entries are persisted and clean, evict LRU
+                    // entries back within `max_memory_bytes` to prevent unbounded growth.
+                    if self.memory_usage() > self.config.max_memory_bytes {
+                        let mut cache = self.cache.lock();
+                        self.maybe_evict(&mut cache, 0);
+                    }
+                }
+                Err(e) => {
+                    error!("Auto-flush failed: {}", e);
+                }
             }
         }
     }

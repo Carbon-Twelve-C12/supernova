@@ -212,6 +212,8 @@ pub struct MempoolManager {
     max_memory_bytes: usize,
     /// Transaction expiration time (default 14 days)
     expiration_time: Duration,
+    /// Optional blockchain UTXO confirmation checker `(tx_hash, vout) -> exists`
+    utxo_checker: Option<Arc<dyn Fn(&[u8; 32], u32) -> bool + Send + Sync>>,
 }
 
 impl MempoolManager {
@@ -233,7 +235,17 @@ impl MempoolManager {
             memory_usage: Arc::new(RwLock::new(0)),
             max_memory_bytes: 100 * 1024 * 1024, // 100 MB default
             expiration_time: Duration::from_secs(14 * 24 * 3600), // 14 days
+            utxo_checker: None,
         }
+    }
+
+    /// Attach a blockchain UTXO lookup callback so confirmed inputs are recognized
+    pub fn with_utxo_checker(
+        mut self,
+        checker: Arc<dyn Fn(&[u8; 32], u32) -> bool + Send + Sync>,
+    ) -> Self {
+        self.utxo_checker = Some(checker);
+        self
     }
 
     /// Add a transaction to the mempool
@@ -362,10 +374,17 @@ impl MempoolManager {
                 output_index: input.prev_output_index(),
             };
 
-            // Check if input exists in mempool or blockchain
+            // Check if input exists in mempool or confirmed blockchain UTXO set
             if !self.transactions.contains_key(&input_ref.tx_hash) {
-                // TODO: Check blockchain UTXO set
-                missing.push(input_ref);
+                let confirmed = match &self.utxo_checker {
+                    Some(check) => check(&input_ref.tx_hash, input_ref.output_index),
+                    // Without an attached UTXO set, treat the zero-hash coinbase/base
+                    // sentinel as confirmed so standalone mempool packages can root on it.
+                    None => input_ref.tx_hash == [0u8; 32],
+                };
+                if !confirmed {
+                    missing.push(input_ref);
+                }
             }
         }
 
@@ -768,11 +787,12 @@ mod tests {
         let config = MempoolConfig::default();
         let manager = MempoolManager::new(config);
 
-        // Create child transaction (orphan)
-        let parent_hash = [1u8; 32];
+        // Create parent and child transactions (child spends parent's output)
+        let parent_tx = create_test_transaction([0u8; 32], 100_000_000);
+        let parent_hash = parent_tx.hash();
         let child_tx = create_test_transaction(parent_hash, 50_000_000);
 
-        // Add orphan - should succeed
+        // Add child first (orphan) - should succeed
         assert!(manager
             .add_transaction(child_tx.clone(), 10, 50, false)
             .await
@@ -782,7 +802,6 @@ mod tests {
         assert_eq!(stats.orphan_count, 1);
 
         // Add parent - should reconnect orphan
-        let parent_tx = create_test_transaction([0u8; 32], 100_000_000);
         assert!(manager
             .add_transaction(parent_tx.clone(), 10, 50, false)
             .await

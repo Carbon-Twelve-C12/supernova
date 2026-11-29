@@ -1,6 +1,6 @@
 use crate::api::error::ApiError;
 use crate::api::types::MempoolTransactionSubmissionResponse;
-use crate::node::Node;
+use crate::api_facade::ApiFacade;
 use actix_web::{web, HttpResponse};
 use bincode;
 use serde::Deserialize;
@@ -49,7 +49,7 @@ pub struct ValidateTransactionRequest {
     )
 )]
 pub async fn get_mempool_info(
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     let info = node.mempool().get_info();
     Ok(HttpResponse::Ok().json(info))
@@ -87,7 +87,7 @@ pub struct GetMempoolTransactionsParams {
 )]
 pub async fn get_mempool_transactions(
     params: web::Query<GetMempoolTransactionsParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     let limit = params.limit.unwrap_or(100) as usize;
     let offset = params.offset.unwrap_or(0) as usize;
@@ -121,7 +121,7 @@ pub async fn get_mempool_transactions(
 )]
 pub async fn get_mempool_transaction(
     path: web::Path<String>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     let txid = path.into_inner();
 
@@ -155,7 +155,7 @@ pub async fn get_mempool_transaction(
 )]
 pub async fn submit_transaction(
     request: web::Json<SubmitTxRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     // Parse the raw transaction
     let tx_data = match hex::decode(&request.raw_tx) {
@@ -227,7 +227,7 @@ pub async fn submit_transaction(
 )]
 pub async fn validate_transaction(
     request: web::Json<SubmitTxRequest>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     // Parse the raw transaction
     let tx_data = match hex::decode(&request.raw_tx) {
@@ -283,7 +283,7 @@ pub struct GetFeeEstimatesParams {
 )]
 pub async fn get_fee_estimates(
     params: web::Query<GetFeeEstimatesParams>,
-    node: web::Data<Arc<Node>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
     let target_blocks = params.target_blocks.unwrap_or(6);
 

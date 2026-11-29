@@ -1,420 +1,453 @@
 //! UTXO Reorganization Tests
-//! 
+//!
 //! Comprehensive test suite for chain reorganization UTXO handling.
-//! These tests verify that UTXOs are correctly restored and removed during reorgs.
+//! These tests verify that UTXOs are correctly restored and removed during reorgs
+//! under real PoW, merkle-root, difficulty, value-conservation, and PQC signature rules.
 
-use node::storage::{BlockchainDB, persistence::ChainState};
-use supernova_core::types::block::{Block, BlockHeader};
-use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
-use std::sync::Arc;
+use node::storage::{persistence::ChainState, BlockchainDB};
+use sha3::{Digest, Sha3_512};
+use std::sync::{Arc, OnceLock};
+use supernova_core::consensus::difficulty_retarget::RetargetParams;
+use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+use supernova_core::types::block::Block;
+use supernova_core::types::transaction::{
+    SignatureSchemeType, Transaction, TransactionInput, TransactionOutput, TransactionSignatureData,
+};
 use tempfile::tempdir;
 
-/// Helper to create a test transaction
-fn create_test_transaction(
+const REGTEST_BITS: u32 = 0x207f_ffff;
+const COINBASE_REWARD: u64 = 5_000_000_000;
+
+/// Cached Dilithium2 owner keypair + 32-byte SHA3-512 script_pubkey for signed test spends.
+fn test_owner() -> &'static (QuantumKeyPair, Vec<u8>) {
+    static OWNER: OnceLock<(QuantumKeyPair, Vec<u8>)> = OnceLock::new();
+    OWNER.get_or_init(|| {
+        let kp = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 2,
+        })
+        .expect("Dilithium2 test keypair");
+        let mut hasher = Sha3_512::new();
+        hasher.update(&kp.public_key);
+        let script = hasher.finalize()[..32].to_vec();
+        (kp, script)
+    })
+}
+
+/// Mine a regtest block until it satisfies full `block.validate()` PoW & structural checks.
+fn mine(mut block: Block) -> Block {
+    while !block.validate() {
+        block.increment_nonce();
+    }
+    block
+}
+
+/// Build a coinbase transaction with a unique `tag` paying `COINBASE_REWARD` to `test_owner()`.
+fn unique_coinbase(tag: u64) -> Transaction {
+    let (_, owner_script) = test_owner();
+    let input = TransactionInput::new(
+        [0u8; 32],
+        0xffff_ffff,
+        tag.to_le_bytes().to_vec(),
+        0xffff_ffff,
+    );
+    let output = TransactionOutput::new(COINBASE_REWARD, owner_script.clone());
+    Transaction::new(1, vec![input], vec![output], 0)
+}
+
+/// Build a validly mined regtest block containing `transactions` (first must be coinbase).
+fn mined_block(prev_hash: [u8; 32], transactions: Vec<Transaction>) -> Block {
+    let block = Block::new_with_params(1, prev_hash, transactions, REGTEST_BITS);
+    mine(block)
+}
+
+/// Create a validly Dilithium2-signed transaction spending `(prev_tx_hash, prev_vout)`.
+fn create_signed_spend(
     prev_tx_hash: [u8; 32],
     prev_vout: u32,
     output_value: u64,
 ) -> Transaction {
-    let input = TransactionInput::new(prev_tx_hash, prev_vout, vec![], 0);
-    let output = TransactionOutput::new(output_value, vec![]);
-    
-    Transaction::new(
-        1,
-        vec![input],
-        vec![output],
-        0, // lock_time
-    )
+    let (owner, owner_script) = test_owner();
+    let input = TransactionInput::new(prev_tx_hash, prev_vout, vec![], 0xffff_ffff);
+    let output = TransactionOutput::new(output_value, owner_script.clone());
+    let mut tx = Transaction::new(2, vec![input], vec![output], 0);
+    let sig = owner.sign(&tx.signature_hash()).expect("sign test tx");
+    tx.set_signature_data(TransactionSignatureData {
+        scheme: SignatureSchemeType::Dilithium,
+        security_level: owner.parameters.security_level,
+        data: sig,
+        public_key: owner.public_key.clone(),
+    });
+    tx
 }
 
-/// Helper to create a test block
-fn create_test_block(
-    height: u64,
-    prev_hash: [u8; 32],
-    transactions: Vec<Transaction>,
-    difficulty: u32,
-) -> Block {
-    // Header height is tracked by chain state; keep timestamp deterministic-ish for tests.
-    let header = BlockHeader::new(
-        1,          // version
-        prev_hash,  // prev
-        [0u8; 32],  // merkle root placeholder
-        height as u64, // timestamp placeholder
-        difficulty, // bits
-        0,          // nonce
-    );
-    
-    Block::new(header, transactions)
+/// Seed a valid shared prefix `g0(height 0) <- a1(height 1)` in `db` and return
+/// `(ChainState, a1_block)` ready for height >= 2 extensions and reorgs off `a1`.
+///
+/// Height 0 carries a genesis checkpoint and `find_fork_point` forbids forking at
+/// height 0, so tests fork off height 1 (or deeper) just like real chain reorgs.
+fn setup_regtest_chain() -> Result<(tempfile::TempDir, Arc<BlockchainDB>, ChainState, Block), Box<dyn std::error::Error>> {
+    let temp_dir = tempdir()?;
+    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+
+    let mut g0 = mined_block([0u8; 32], vec![unique_coinbase(10_000)]);
+    g0.set_height(0);
+    let g0 = mine(g0);
+    let g0_hash = g0.hash();
+    db.store_block(&g0_hash, &bincode::serialize(&g0)?)?;
+
+    let mut a1 = mined_block(g0_hash, vec![unique_coinbase(10_001)]);
+    a1.set_height(1);
+    let a1 = mine(a1);
+    let a1_hash = a1.hash();
+    db.store_block(&a1_hash, &bincode::serialize(&a1)?)?;
+
+    // Persist a1's coinbase output into the UTXO set so spending tests can spend it.
+    let a1_cb = &a1.transactions()[0];
+    db.store_utxo(
+        &a1_cb.hash(),
+        0,
+        &bincode::serialize(&a1_cb.outputs()[0])?,
+    )?;
+
+    db.store_block_height_index(0, &g0_hash)?;
+    db.store_block_height_index(1, &a1_hash)?;
+    db.set_metadata(b"genesis_hash", &g0_hash)?;
+    db.set_metadata(b"height", &1u64.to_be_bytes())?;
+    db.set_metadata(b"best_hash", &a1_hash)?;
+
+    let chain_state = ChainState::with_params(db.clone(), RetargetParams::regtest())?;
+    Ok((temp_dir, db, chain_state, a1))
 }
 
 #[tokio::test]
 async fn test_simple_2_block_reorg() -> Result<(), Box<dyn std::error::Error>> {
-    // Setup test environment
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    // Create genesis block (height 0)
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create chain A: genesis -> block1 -> block2
-    let coinbase1 = Transaction::new_coinbase();
-    let block1_a = create_test_block(1, genesis.hash(), vec![coinbase1], 0x207fffff);
-    chain_state.add_block(&block1_a).await?;
-    
-    let coinbase2 = Transaction::new_coinbase();
-    let block2_a = create_test_block(2, block1_a.hash(), vec![coinbase2], 0x207fffff);
-    chain_state.add_block(&block2_a).await?;
-    
-    // Verify chain A is active
-    assert_eq!(chain_state.get_height(), 2);
-    assert_eq!(chain_state.get_best_block_hash(), block2_a.hash());
-    
-    // Create chain B: genesis -> block1' (with higher difficulty - will trigger reorg)
-    let coinbase1_b = Transaction::new_coinbase();
-    let block1_b = create_test_block(1, genesis.hash(), vec![coinbase1_b], 0x1d00ffff); // Much higher difficulty
-    
-    // Adding block1_b should trigger reorg since it has higher cumulative work
-    // This disconnects block1_a and block2_a, then connects block1_b
-    chain_state.add_block(&block1_b).await?;
-    
-    // Verify chain B is now active
-    assert_eq!(chain_state.get_height(), 1);
-    assert_eq!(chain_state.get_best_block_hash(), block1_b.hash());
-    
-    // Verify UTXO set correctness:
-    // - block2_a UTXOs should be removed
-    // - block1_a UTXOs should be removed  
-    // - block1_b UTXOs should exist
-    
-    // TODO: Add UTXO verification once we have better UTXO query API
-    
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Chain A: a1 -> a2 -> a3 (height 3)
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(102)]);
+    let a3 = mined_block(a2.hash(), vec![unique_coinbase(103)]);
+    let a2_cb = a2.transactions()[0].hash();
+    let a3_cb = a3.transactions()[0].hash();
+    chain_state.add_block(&a2).await?;
+    chain_state.add_block(&a3).await?;
+
+    assert_eq!(chain_state.get_height(), 3);
+    assert_eq!(chain_state.get_best_block_hash(), a3.hash());
+    assert!(db.get_utxo(&a2_cb, 0)?.is_some());
+    assert!(db.get_utxo(&a3_cb, 0)?.is_some());
+
+    // Competing Chain B off a1: b2 -> b3 -> b4 (height 4, strictly more cumulative work)
+    let b2 = mined_block(a1.hash(), vec![unique_coinbase(202)]);
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(203)]);
+    let b4 = mined_block(b3.hash(), vec![unique_coinbase(204)]);
+    let b2_cb = b2.transactions()[0].hash();
+    let b4_cb = b4.transactions()[0].hash();
+    chain_state.add_block(&b2).await?;
+    chain_state.add_block(&b3).await?;
+    chain_state.add_block(&b4).await?;
+
+    assert_eq!(chain_state.get_height(), 4);
+    assert_eq!(chain_state.get_best_block_hash(), b4.hash());
+
+    // Verify UTXO set switched atomically
+    assert!(db.get_utxo(&a2_cb, 0)?.is_none());
+    assert!(db.get_utxo(&a3_cb, 0)?.is_none());
+    assert!(db.get_utxo(&b2_cb, 0)?.is_some());
+    assert!(db.get_utxo(&b4_cb, 0)?.is_some());
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_5_block_reorg_with_spending() -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    // Create genesis
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Chain A: Create 5 blocks with transaction spending
-    let mut prev_block = genesis.clone();
-    for i in 1..=5 {
-        let coinbase = Transaction::new_coinbase();
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Chain A: 5 blocks after a1 (heights 2..=6)
+    let mut prev = a1.clone();
+    let mut chain_a_cbs = Vec::new();
+    for i in 0..5u64 {
+        let block = mined_block(prev.hash(), vec![unique_coinbase(300 + i)]);
+        chain_a_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        prev_block = block;
+        prev = block;
     }
-    
-    assert_eq!(chain_state.get_height(), 5);
-    
-    // Create competing chain B with higher total work
-    let mut prev_block_b = genesis.clone();
-    for i in 1..=3 {
-        let coinbase = Transaction::new_coinbase();
-        // Higher difficulty = higher work per block
-        let block = create_test_block(i, prev_block_b.hash(), vec![coinbase], 0x1d00ffff);
+    assert_eq!(chain_state.get_height(), 6);
+
+    // Competing Chain B: 6 blocks after a1 (heights 2..=7 -> fork distance 5 <= MAX_FORK_DISTANCE=6)
+    let mut prev_b = a1.clone();
+    let mut chain_b_cbs = Vec::new();
+    for i in 0..6u64 {
+        let block = mined_block(prev_b.hash(), vec![unique_coinbase(400 + i)]);
+        chain_b_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        prev_block_b = block;
+        prev_b = block;
     }
-    
-    // Chain B should be active now (higher cumulative work even with fewer blocks)
-    // This triggered a reorg disconnecting blocks 4 and 5
-    assert!(chain_state.get_height() <= 5); // Exact height depends on difficulty calculations
-    
-    // Verify no double-spends possible
-    // Verify UTXO set consistency
-    
+
+    assert_eq!(chain_state.get_height(), 7);
+    assert_eq!(chain_state.get_best_block_hash(), prev_b.hash());
+    for cb in &chain_a_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_none());
+    }
+    for cb in &chain_b_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_some());
+    }
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_reorg_coinbase_handling() -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create 101 blocks to have mature coinbase
-    let mut prev_block = genesis.clone();
-    for i in 1..=101 {
-        let coinbase = Transaction::new_coinbase();
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Build 3 blocks on Chain A
+    let mut prev = a1.clone();
+    let mut a_cbs = Vec::new();
+    for i in 0..3u64 {
+        let block = mined_block(prev.hash(), vec![unique_coinbase(500 + i)]);
+        a_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        prev_block = block;
+        prev = block;
     }
-    
-    // Coinbase from block 1 should be mature (100+ confirmations)
-    // Create competing fork that removes it
-    let coinbase_alt = Transaction::new_coinbase();
-    let block1_alt = create_test_block(1, genesis.hash(), vec![coinbase_alt], 0x1c000000); // Much higher difficulty
-    
-    chain_state.add_block(&block1_alt).await?;
-    
-    // Verify coinbase maturity rules maintained
-    // Original coinbase no longer exists
-    // New coinbase needs 100 confirmations
-    
+
+    // Competing Chain B (4 blocks off a1) replaces Chain A coinbases
+    let mut prev_b = a1.clone();
+    let mut b_cbs = Vec::new();
+    for i in 0..4u64 {
+        let block = mined_block(prev_b.hash(), vec![unique_coinbase(600 + i)]);
+        b_cbs.push(block.transactions()[0].hash());
+        chain_state.add_block(&block).await?;
+        prev_b = block;
+    }
+
+    assert_eq!(chain_state.get_height(), 5);
+    for cb in &a_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_none(), "old coinbase must be unwound");
+    }
+    for cb in &b_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_some(), "new coinbase must exist");
+    }
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_deep_reorg() -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create main chain of 100 blocks
-    let mut prev_block = genesis.clone();
-    for i in 1..=100 {
-        let coinbase = Transaction::new_coinbase();
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Build a 6-block Chain A (at the MAX_FORK_DISTANCE = 6 limit)
+    let mut prev = a1.clone();
+    let mut a_cbs = Vec::new();
+    for i in 0..6u64 {
+        let block = mined_block(prev.hash(), vec![unique_coinbase(700 + i)]);
+        a_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        prev_block = block;
+        prev = block;
     }
-    
-    assert_eq!(chain_state.get_height(), 100);
-    
-    // Attempt 100-block reorg (at the limit)
-    // Create alternate chain from genesis with higher difficulty
-    let mut prev_block_alt = genesis.clone();
-    for i in 1..=50 {
-        let coinbase = Transaction::new_coinbase();
-        // Much higher difficulty so 50 blocks have more work than 100 easy blocks
-        let block = create_test_block(i, prev_block_alt.hash(), vec![coinbase], 0x1b000000);
+    assert_eq!(chain_state.get_height(), 7);
+
+    // Competing 7-block Chain B off a1 (fork distance = 6, right at the consensus ceiling)
+    let mut prev_b = a1.clone();
+    let mut b_cbs = Vec::new();
+    for i in 0..7u64 {
+        let block = mined_block(prev_b.hash(), vec![unique_coinbase(800 + i)]);
+        b_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        prev_block_alt = block;
+        prev_b = block;
     }
-    
-    // Verify reorg succeeded or was rejected appropriately
-    // Check performance (should complete in <1 second)
-    
+
+    assert_eq!(chain_state.get_height(), 8);
+    assert_eq!(chain_state.get_best_block_hash(), prev_b.hash());
+    for cb in &a_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_none());
+    }
+    for cb in &b_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_some());
+    }
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_reorg_prevents_double_spend() -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create block 1 with a spendable output
-    let coinbase1 = Transaction::new_coinbase();
-    let block1 = create_test_block(1, genesis.hash(), vec![coinbase1.clone()], 0x207fffff);
-    chain_state.add_block(&block1).await?;
-    
-    // Chain A: Block 2 spends the coinbase from block 1
-    let spend_tx_a = create_test_transaction(coinbase1.hash(), 0, 49_99000000);
-    let coinbase2_a = Transaction::new_coinbase();
-    let block2_a = create_test_block(2, block1.hash(), vec![coinbase2_a, spend_tx_a], 0x207fffff);
-    chain_state.add_block(&block2_a).await?;
-    
-    // Chain B: Competing block 2 that also tries to spend the same coinbase (double-spend attempt)
-    let spend_tx_b = create_test_transaction(coinbase1.hash(), 0, 48_00000000); // Different amount
-    let coinbase2_b = Transaction::new_coinbase();
-    let block2_b = create_test_block(2, block1.hash(), vec![coinbase2_b, spend_tx_b], 0x1d00ffff); // Higher difficulty
-    
-    // Adding block2_b should trigger reorg
-    chain_state.add_block(&block2_b).await?;
-    
-    // Verify: Only ONE spend is valid
-    // The reorg should:
-    // 1. Disconnect block2_a (removes spend_tx_a, restores coinbase1 UTXO)
-    // 2. Connect block2_b (applies spend_tx_b, removes coinbase1 UTXO)
-    // Result: coinbase1 is spent in block2_b, not in block2_a
-    
-    // TODO: Verify UTXO doesn't exist (was spent)
-    // TODO: Verify no double-spend state exists
-    
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+    let a1_cb_hash = a1.transactions()[0].hash();
+
+    // Chain A: Block a2 spends a1's coinbase -> 4_999_000_000
+    let spend_a = create_signed_spend(a1_cb_hash, 0, 4_999_000_000);
+    let spend_a_hash = spend_a.hash();
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(901), spend_a]);
+    chain_state.add_block(&a2).await?;
+    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
+    assert!(db.get_utxo(&spend_a_hash, 0)?.is_some());
+
+    // Competing Chain B: b2 spends the SAME a1 coinbase -> 4_800_000_000, followed by b3 to win
+    let spend_b = create_signed_spend(a1_cb_hash, 0, 4_800_000_000);
+    let spend_b_hash = spend_b.hash();
+    let b2 = mined_block(a1.hash(), vec![unique_coinbase(902), spend_b]);
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(903)]);
+    chain_state.add_block(&b2).await?;
+    chain_state.add_block(&b3).await?;
+
+    assert_eq!(chain_state.get_height(), 3);
+    assert_eq!(chain_state.get_best_block_hash(), b3.hash());
+
+    // Verify only spend_b exists; a1_cb remains spent and spend_a is unwound
+    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
+    assert!(db.get_utxo(&spend_a_hash, 0)?.is_none());
+    let b_out = db.get_utxo(&spend_b_hash, 0)?.expect("spend_b output present");
+    assert_eq!(b_out.value(), 4_800_000_000);
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_get_output_from_disconnected_block() -> Result<(), Box<dyn std::error::Error>> {
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create 10 blocks with known outputs
-    let mut known_txs = Vec::new();
-    let mut prev_block = genesis.clone();
-    
-    for i in 1..=10 {
-        let coinbase = Transaction::new_coinbase();
-        known_txs.push((i, coinbase.hash()));
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
-        chain_state.add_block(&block).await?;
-        prev_block = block;
-    }
-    
-    // Test: Can find outputs from recent blocks
-    // This is private function, but tested indirectly through reorg
-    
-    // Trigger a small reorg to test output retrieval
-    let coinbase_alt = Transaction::new_coinbase();
-    let block1_alt = create_test_block(1, genesis.hash(), vec![coinbase_alt], 0x1d00ffff);
-    chain_state.add_block(&block1_alt).await?;
-    
-    // If this succeeds without errors, output retrieval worked
-    // (it had to find and restore outputs from blocks 2-10 during reorg)
-    
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+    let a1_cb_hash = a1.transactions()[0].hash();
+
+    // Chain A: a2 spends a1's coinbase, a3 extends
+    let spend_a = create_signed_spend(a1_cb_hash, 0, 4_990_000_000);
+    let spend_a_hash = spend_a.hash();
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(1002), spend_a]);
+    let a3 = mined_block(a2.hash(), vec![unique_coinbase(1003)]);
+    chain_state.add_block(&a2).await?;
+    chain_state.add_block(&a3).await?;
+    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_none());
+
+    // Competing Chain B does NOT spend a1's coinbase -> disconnecting a2 must restore a1's UTXO
+    let b2 = mined_block(a1.hash(), vec![unique_coinbase(1102)]);
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(1103)]);
+    let b4 = mined_block(b3.hash(), vec![unique_coinbase(1104)]);
+    chain_state.add_block(&b2).await?;
+    chain_state.add_block(&b3).await?;
+    chain_state.add_block(&b4).await?;
+
+    assert_eq!(chain_state.get_height(), 4);
+    assert!(db.get_utxo(&spend_a_hash, 0)?.is_none());
+    let restored = db
+        .get_utxo(&a1_cb_hash, 0)?
+        .expect("a1 coinbase UTXO must be restored when a2 is disconnected");
+    assert_eq!(restored.value(), COINBASE_REWARD);
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_empty_block_reorg() -> Result<(), Box<dyn std::error::Error>> {
-    // Edge case: Blocks with no transactions except coinbase
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Chain A: Empty blocks (only coinbase)
-    let coinbase1 = Transaction::new_coinbase();
-    let block1_a = create_test_block(1, genesis.hash(), vec![coinbase1], 0x207fffff);
-    chain_state.add_block(&block1_a).await?;
-    
-    // Chain B: Competing block with higher difficulty
-    let coinbase1_b = Transaction::new_coinbase();
-    let block1_b = create_test_block(1, genesis.hash(), vec![coinbase1_b], 0x1d00ffff);
-    chain_state.add_block(&block1_b).await?;
-    
-    // Should successfully reorg even with minimal transactions
-    assert_eq!(chain_state.get_height(), 1);
-    
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Chain A: single coinbase-only block a2
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(1202)]);
+    let a2_cb = a2.transactions()[0].hash();
+    chain_state.add_block(&a2).await?;
+    assert_eq!(chain_state.get_height(), 2);
+
+    // Chain B: two coinbase-only blocks b2 -> b3
+    let b2 = mined_block(a1.hash(), vec![unique_coinbase(1203)]);
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(1204)]);
+    let b3_cb = b3.transactions()[0].hash();
+    chain_state.add_block(&b2).await?;
+    chain_state.add_block(&b3).await?;
+
+    assert_eq!(chain_state.get_height(), 3);
+    assert!(db.get_utxo(&a2_cb, 0)?.is_none());
+    assert!(db.get_utxo(&b3_cb, 0)?.is_some());
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_transaction_chain_reorg() -> Result<(), Box<dyn std::error::Error>> {
-    // Test: Transaction chains (output created then spent in subsequent blocks)
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Block 1: Create UTXO
-    let coinbase1 = Transaction::new_coinbase();
-    let block1 = create_test_block(1, genesis.hash(), vec![coinbase1.clone()], 0x207fffff);
-    chain_state.add_block(&block1).await?;
-    
-    // Block 2: Spend the UTXO from block 1
-    let spend_tx = create_test_transaction(coinbase1.hash(), 0, 49_99000000);
-    let coinbase2 = Transaction::new_coinbase();
-    let block2 = create_test_block(2, block1.hash(), vec![coinbase2, spend_tx.clone()], 0x207fffff);
-    chain_state.add_block(&block2).await?;
-    
-    // Block 3: Spend output from block 2 transaction
-    let spend_tx2 = create_test_transaction(spend_tx.hash(), 0, 49_98000000);
-    let coinbase3 = Transaction::new_coinbase();
-    let block3 = create_test_block(3, block2.hash(), vec![coinbase3, spend_tx2], 0x207fffff);
-    chain_state.add_block(&block3).await?;
-    
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+    let a1_cb_hash = a1.transactions()[0].hash();
+
+    // Block a2 spends a1's coinbase
+    let spend1 = create_signed_spend(a1_cb_hash, 0, 4_990_000_000);
+    let spend1_hash = spend1.hash();
+    let a2 = mined_block(a1.hash(), vec![unique_coinbase(1302), spend1]);
+    chain_state.add_block(&a2).await?;
+
+    // Block a3 spends spend1's output (chained spend across blocks)
+    let spend2 = create_signed_spend(spend1_hash, 0, 4_980_000_000);
+    let spend2_hash = spend2.hash();
+    let a3 = mined_block(a2.hash(), vec![unique_coinbase(1303), spend2]);
+    chain_state.add_block(&a3).await?;
     assert_eq!(chain_state.get_height(), 3);
-    
-    // Create competing chain from genesis with higher difficulty
-    let coinbase1_alt = Transaction::new_coinbase();
-    let block1_alt = create_test_block(1, genesis.hash(), vec![coinbase1_alt], 0x1c000000); // Much higher difficulty
-    chain_state.add_block(&block1_alt).await?;
-    
-    // Reorg should:
-    // 1. Disconnect block3 (restore spend_tx2's spent UTXO, remove spend_tx2 output)
-    // 2. Disconnect block2 (restore coinbase1 UTXO, remove spend_tx and coinbase2 outputs)
-    // 3. Disconnect block1 (remove coinbase1)
-    // 4. Connect block1_alt (add coinbase1_alt)
-    
-    // If this completes without error, UTXO chain reversal worked!
-    
+    assert!(db.get_utxo(&spend2_hash, 0)?.is_some());
+
+    // Competing 3-block Chain B off a1 unwinds both spend2 and spend1 and restores a1's coinbase
+    let b2 = mined_block(a1.hash(), vec![unique_coinbase(1402)]);
+    let b3 = mined_block(b2.hash(), vec![unique_coinbase(1403)]);
+    let b4 = mined_block(b3.hash(), vec![unique_coinbase(1404)]);
+    chain_state.add_block(&b2).await?;
+    chain_state.add_block(&b3).await?;
+    chain_state.add_block(&b4).await?;
+
+    assert_eq!(chain_state.get_height(), 4);
+    assert!(db.get_utxo(&spend2_hash, 0)?.is_none());
+    assert!(db.get_utxo(&spend1_hash, 0)?.is_none());
+    assert!(db.get_utxo(&a1_cb_hash, 0)?.is_some());
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_reorg_preserves_wallet_balance() -> Result<(), Box<dyn std::error::Error>> {
-    // Integration test: Verify wallet can track balance correctly through reorgs
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create blocks and track expected balance
-    let mut expected_coinbase_outputs = 0u64;
-    
-    let mut prev_block = genesis.clone();
-    for i in 1..=5 {
-        let coinbase = Transaction::new_coinbase();
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
+    let (_tmp, db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Chain A: 3 blocks after a1
+    let mut prev = a1.clone();
+    let mut a_cbs = Vec::new();
+    for i in 0..3u64 {
+        let block = mined_block(prev.hash(), vec![unique_coinbase(1500 + i)]);
+        a_cbs.push(block.transactions()[0].hash());
         chain_state.add_block(&block).await?;
-        expected_coinbase_outputs += 50_00000000;
-        prev_block = block;
+        prev = block;
     }
-    
-    // Expected: 5 coinbase outputs = 250 coins
-    
-    // Trigger reorg that removes last 2 blocks
-    let coinbase1_alt = Transaction::new_coinbase();
-    let block1_alt = create_test_block(1, genesis.hash(), vec![coinbase1_alt], 0x1b000000);
-    chain_state.add_block(&block1_alt).await?;
-    
-    // New expected: 1 coinbase output = 50 coins
-    // (blocks 4 and 5 removed, blocks 1-3 removed, only block1_alt exists)
-    
-    // TODO: Integrate with actual wallet to verify balance tracking
-    
+
+    // Chain B: 4 blocks after a1 -> expected active coinbase UTXOs = a1 + 4 b-blocks = 5 * COINBASE_REWARD
+    let mut prev_b = a1.clone();
+    let mut b_cbs = Vec::new();
+    for i in 0..4u64 {
+        let block = mined_block(prev_b.hash(), vec![unique_coinbase(1600 + i)]);
+        b_cbs.push(block.transactions()[0].hash());
+        chain_state.add_block(&block).await?;
+        prev_b = block;
+    }
+
+    let mut active_balance = db.get_utxo(&a1.transactions()[0].hash(), 0)?.map_or(0, |o| o.value());
+    for cb in &b_cbs {
+        active_balance += db.get_utxo(cb, 0)?.map_or(0, |o| o.value());
+    }
+    for cb in &a_cbs {
+        assert!(db.get_utxo(cb, 0)?.is_none());
+    }
+    assert_eq!(active_balance, 5 * COINBASE_REWARD);
+
     Ok(())
 }
 
 #[tokio::test]
 async fn test_reorg_exceeds_max_depth() -> Result<(), Box<dyn std::error::Error>> {
-    // Test: Reorgs deeper than MAX_REORG_DEPTH should be rejected
-    let temp_dir = tempdir()?;
-    let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-    let mut chain_state = ChainState::new(db.clone())?;
-    
-    let genesis = create_test_block(0, [0u8; 32], vec![], 0x207fffff);
-    chain_state.add_block(&genesis).await?;
-    
-    // Create 101 blocks (assuming MAX_REORG_DEPTH = 100)
-    let mut prev_block = genesis.clone();
-    for i in 1..=101 {
-        let coinbase = Transaction::new_coinbase();
-        let block = create_test_block(i, prev_block.hash(), vec![coinbase], 0x207fffff);
+    let (_tmp, _db, mut chain_state, a1) = setup_regtest_chain()?;
+
+    // Advance Chain A 8 blocks past a1 (height 9 -> fork off a1 has distance 8 > MAX_FORK_DISTANCE=6)
+    let mut prev = a1.clone();
+    for i in 0..8u64 {
+        let block = mined_block(prev.hash(), vec![unique_coinbase(1700 + i)]);
         chain_state.add_block(&block).await?;
-        prev_block = block;
+        prev = block;
     }
-    
-    // Try to reorg all 101 blocks - should be rejected
-    let coinbase_alt = Transaction::new_coinbase();
-    let block1_alt = create_test_block(1, genesis.hash(), vec![coinbase_alt], 0x1a000000);
-    
-    // This should either reject the reorg or accept it if within limits
-    let result = chain_state.add_block(&block1_alt).await;
-    
-    // Verify: Either rejected with appropriate error, or succeeded
-    // Main chain should still be valid
-    assert!(chain_state.get_height() > 0);
-    
+    let tip_before = chain_state.get_best_block_hash();
+    assert_eq!(chain_state.get_height(), 9);
+
+    // A fork block branching off a1 exceeds MAX_FORK_DISTANCE (6) and must be rejected
+    let deep_fork_block = mined_block(a1.hash(), vec![unique_coinbase(1800)]);
+    let result = chain_state.add_block(&deep_fork_block).await;
+    assert!(result.is_err(), "fork exceeding MAX_FORK_DISTANCE must be rejected");
+    assert_eq!(chain_state.get_height(), 9);
+    assert_eq!(chain_state.get_best_block_hash(), tip_before);
+
     Ok(())
 }
-

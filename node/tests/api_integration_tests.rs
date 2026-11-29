@@ -1,242 +1,236 @@
 use actix_web::{test, web, App};
 use serde_json::Value;
 use std::sync::Arc;
+use tempfile::TempDir;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 // Import our API modules
+use node::api::docs::ApiDoc;
 use node::api::routes::configure as create_app;
 use node::api::types::{BlockchainInfo, MempoolInfo, NetworkInfo};
+use node::api_facade::ApiFacade;
+use node::config::{NetworkEnvironment, NodeConfig};
+use node::node::Node;
 
-/// Mock dependency injection for testing
-struct MockDependencies {
-    // Add mock dependencies as needed
+/// Real isolated test node harness providing `web::Data<Arc<ApiFacade>>`.
+struct TestApiHarness {
+    _temp_dir: TempDir,
+    _node: Arc<Node>,
+    facade: web::Data<Arc<ApiFacade>>,
 }
 
-impl MockDependencies {
-    fn new() -> Self {
-        Self {}
+impl TestApiHarness {
+    async fn new() -> Self {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let mut config = NodeConfig::default();
+        config.node.environment = NetworkEnvironment::Development;
+        config.storage.db_path = temp_dir.path().join("db");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("Failed to bind ephemeral test port");
+        let port = listener
+            .local_addr()
+            .expect("Failed to read ephemeral test port")
+            .port();
+        drop(listener);
+        config.network.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", port);
+
+        let node = Arc::new(Node::new(config).await.expect("Failed to create test node"));
+        let facade = Arc::new(ApiFacade::new(&node).expect("Failed to create ApiFacade"));
+
+        Self {
+            _temp_dir: temp_dir,
+            _node: node,
+            facade: web::Data::new(facade),
+        }
     }
 
-    fn inject_into_app_data() -> web::Data<Arc<MockDependencies>> {
-        web::Data::new(Arc::new(Self::new()))
+    fn app_data(&self) -> web::Data<Arc<ApiFacade>> {
+        self.facade.clone()
     }
 }
 
 #[actix_rt::test]
 async fn test_health_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request
     let req = test::TestRequest::get().uri("/health").to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 
-    // Parse response body
     let body = test::read_body(resp).await;
     let json: Value = serde_json::from_slice(&body).unwrap();
 
-    // Verify response structure
     assert!(json.get("status").is_some());
     assert!(json.get("version").is_some());
     assert!(json.get("name").is_some());
-
-    // Verify status value
     assert_eq!(json["status"], "ok");
 }
 
 #[actix_rt::test]
 async fn test_blockchain_info_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request
     let req = test::TestRequest::get()
         .uri("/api/v1/blockchain/info")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 
-    // Parse response body and verify it's a valid BlockchainInfo
     let body = test::read_body(resp).await;
     let _blockchain_info: BlockchainInfo = serde_json::from_slice(&body).unwrap();
 }
 
 #[actix_rt::test]
 async fn test_mempool_info_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request
     let req = test::TestRequest::get()
         .uri("/api/v1/mempool/info")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 
-    // Parse response body and verify it's a valid MempoolInfo
     let body = test::read_body(resp).await;
     let _mempool_info: MempoolInfo = serde_json::from_slice(&body).unwrap();
 }
 
 #[actix_rt::test]
 async fn test_network_info_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request
     let req = test::TestRequest::get()
         .uri("/api/v1/network/info")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 
-    // Parse response body and verify it's a valid NetworkInfo
     let body = test::read_body(resp).await;
     let _network_info: NetworkInfo = serde_json::from_slice(&body).unwrap();
 }
 
 #[actix_rt::test]
 async fn test_block_by_height_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request (get genesis block)
+    // Fetch genesis block at height 0 via canonical route `/api/v1/blockchain/block/{height}`
     let req = test::TestRequest::get()
-        .uri("/api/v1/blockchain/block/height/0")
+        .uri("/api/v1/blockchain/block/0")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 }
 
 #[actix_rt::test]
 async fn test_invalid_block_height_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Send request for an invalid block height (extremely high)
     let req = test::TestRequest::get()
-        .uri("/api/v1/blockchain/block/height/999999999")
+        .uri("/api/v1/blockchain/block/999999999")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert 404 Not Found response for non-existent block height
     assert_eq!(resp.status().as_u16(), 404);
 }
 
 #[actix_rt::test]
 async fn test_submit_invalid_transaction() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app),
     )
     .await;
 
-    // Invalid transaction data
     let invalid_tx_data = r#"{"raw_tx": "invalid_hex_data"}"#;
 
-    // Send request
     let req = test::TestRequest::post()
-        .uri("/api/v1/blockchain/transaction")
+        .uri("/api/v1/blockchain/submit")
         .set_payload(invalid_tx_data)
         .insert_header(("content-type", "application/json"))
         .to_request();
 
     let resp = test::call_service(&app, req).await;
 
-    // Assert 400 Bad Request for invalid transaction data
     assert_eq!(resp.status().as_u16(), 400);
 }
 
 #[actix_rt::test]
 async fn test_openapi_spec_endpoint() {
-    // Initialize mock dependencies
-    let dependencies = MockDependencies::inject_into_app_data();
+    let harness = TestApiHarness::new().await;
+    let openapi = ApiDoc::openapi();
 
-    // Create test app
     let app = test::init_service(
         App::new()
-            .app_data(dependencies.clone())
-            .configure(|cfg| create_app(cfg)),
+            .app_data(harness.app_data())
+            .configure(create_app)
+            .service(
+                SwaggerUi::new("/swagger-ui/{_:.*}")
+                    .url("/api-docs/openapi.json", openapi),
+            ),
     )
     .await;
 
-    // Send request
     let req = test::TestRequest::get()
         .uri("/api-docs/openapi.json")
         .to_request();
     let resp = test::call_service(&app, req).await;
 
-    // Assert response
     assert!(resp.status().is_success());
 
-    // Verify we get a valid OpenAPI JSON document
     let body = test::read_body(resp).await;
     let json: Value = serde_json::from_slice(&body).unwrap();
 
-    // Check for basic OpenAPI structure
     assert!(json.get("openapi").is_some());
     assert!(json.get("info").is_some());
     assert!(json.get("paths").is_some());

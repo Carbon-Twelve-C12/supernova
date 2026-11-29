@@ -547,6 +547,9 @@ mod tests {
     use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
 
     fn create_test_transaction() -> Transaction {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TX_COUNTER: AtomicU32 = AtomicU32::new(1);
+        let id = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
         let inputs = vec![TransactionInput::new(
             [0u8; 32],
             0,
@@ -554,7 +557,7 @@ mod tests {
             0xffffffff,
         )];
         let outputs = vec![TransactionOutput::new(1000, vec![1, 2, 3])];
-        Transaction::new(1, inputs, outputs, 0)
+        Transaction::new(1, inputs, outputs, id)
     }
 
     #[test]

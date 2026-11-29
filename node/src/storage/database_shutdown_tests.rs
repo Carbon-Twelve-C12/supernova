@@ -7,8 +7,26 @@
 mod tests {
     use super::super::database::{BlockchainDB, StorageError};
     use std::sync::Arc;
+    use supernova_core::types::block::{Block, BlockHeader};
+    use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
     use tempfile::TempDir;
     use tokio::sync::RwLock;
+
+    fn sample_block_bytes(nonce: u32) -> Vec<u8> {
+        let header = BlockHeader::new(1, [0u8; 32], [0u8; 32], 1_700_000_000, 0x207fffff, nonce);
+        let block = Block::new(header, vec![]);
+        bincode::serialize(&block).unwrap()
+    }
+
+    fn sample_tx_bytes(lock_time: u32) -> Vec<u8> {
+        let tx = Transaction::new(
+            1,
+            vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(1000, vec![1, 2, 3])],
+            lock_time,
+        );
+        bincode::serialize(&tx).unwrap()
+    }
 
     /// Test clean shutdown procedures
     #[test]
@@ -20,10 +38,10 @@ mod tests {
         {
             let db = BlockchainDB::new(&db_path).unwrap();
 
-            // Add some test data
+            // Add some test data (valid serialized Block and Transaction payloads)
             db.store_metadata(b"test_key", b"test_value").unwrap();
-            db.store_block(&[1u8; 32], &vec![1, 2, 3, 4]).unwrap();
-            db.store_transaction(&[2u8; 32], &vec![5, 6, 7, 8]).unwrap();
+            db.store_block(&[1u8; 32], &sample_block_bytes(1)).unwrap();
+            db.store_transaction(&[2u8; 32], &sample_tx_bytes(1)).unwrap();
 
             // Perform clean shutdown
             db.store_metadata(b"shutdown_in_progress", b"true").unwrap();
@@ -253,10 +271,10 @@ mod tests {
 
         let db = BlockchainDB::new(&db_path).unwrap();
 
-        // Create some pending operations
-        db.store_pending_block(&[1u8; 32], &vec![1, 2, 3], Some(100), None, None)
+        // Create some pending operations (valid serialized Block payloads)
+        db.store_pending_block(&[1u8; 32], &sample_block_bytes(100), Some(100), None, None)
             .unwrap();
-        db.store_pending_block(&[2u8; 32], &vec![4, 5, 6], Some(101), None, None)
+        db.store_pending_block(&[2u8; 32], &sample_block_bytes(101), Some(101), None, None)
             .unwrap();
 
         // Get pending count before shutdown
