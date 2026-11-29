@@ -1201,6 +1201,21 @@ impl ChainState {
         self.verify_transaction_authorization_with_overlay(tx, &empty_overlay)
     }
 
+    /// Compute a transaction's true fee rate (base units per serialized byte)
+    /// against the current UTXO set. Returns `None` if any input prevout is
+    /// missing, inputs < outputs, or arithmetic overflows.
+    pub fn calculate_transaction_fee_rate(&self, tx: &Transaction) -> Option<u64> {
+        if tx.is_coinbase() {
+            return Some(0);
+        }
+        let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
+            self.db.get_utxo(txid, vout).ok().flatten()
+        };
+        let fee = tx.calculate_fee(&get_prevout)?;
+        let size = bincode::serialize(tx).ok()?.len() as u64;
+        Some(fee / size.max(1))
+    }
+
     fn verify_transaction_authorization_with_overlay(
         &self,
         tx: &Transaction,

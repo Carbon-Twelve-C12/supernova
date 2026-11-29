@@ -137,6 +137,7 @@ impl<'a> VerificationOperation<'a> {
 }
 
 pub mod collector;
+pub mod dashboard;
 pub mod eclipse_metrics;  // Eclipse attack prevention metrics (P1-008)
 pub mod error_metrics;    // Error metrics for P1-005
 pub mod performance;

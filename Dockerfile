@@ -1,101 +1,67 @@
 ###############################################################################
-# Builder stage - compiles the SuperNova blockchain node
+# Builder stage - compiles the Supernova blockchain node & CLI
 ###############################################################################
-FROM rust:1.76-slim-bullseye as builder
+FROM rust:1.90-slim-bookworm AS builder
 
-# Install build dependencies
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     libssl-dev \
     pkg-config \
-    git \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a new user and switch to it
-RUN useradd -m -u 1000 -U -s /bin/bash supernova
-USER supernova
-WORKDIR /home/supernova
+WORKDIR /usr/src/supernova
+COPY . .
 
-# Copy source code
-COPY --chown=supernova:supernova . /home/supernova/supernova
-
-# Build the project with optimizations
-WORKDIR /home/supernova/supernova
-RUN cargo build --release
+# Build production binaries with default features only (never --all-features,
+# which would include mock-oracle or testnet-only helpers).
+RUN cargo build --release --bin supernova-node --bin supernova-cli
 
 ###############################################################################
-# Runtime stage - uses the compiled binary with minimal dependencies
+# Runtime stage - minimal non-root Debian Bookworm image
 ###############################################################################
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim AS runtime
 
-# Install runtime dependencies
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
-    libssl1.1 \
+    libssl3 \
     tzdata \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a new user and switch to it
-RUN useradd -m -u 1000 -U -s /bin/bash supernova
-USER supernova
-WORKDIR /home/supernova
+RUN useradd -m -u 10001 -U -s /usr/sbin/nologin supernova
 
-# Copy the binary from the builder stage
-COPY --from=builder --chown=supernova:supernova /home/supernova/supernova/target/release/supernova /usr/local/bin/
-COPY --from=builder --chown=supernova:supernova /home/supernova/supernova/target/release/supernova-cli /usr/local/bin/
+COPY --from=builder /usr/src/supernova/target/release/supernova-node /usr/local/bin/supernova-node
+COPY --from=builder /usr/src/supernova/target/release/supernova-cli /usr/local/bin/supernova-cli
+COPY --chown=supernova:supernova config/*.toml /home/supernova/config/
 
-# Copy configuration files and docs
-COPY --from=builder --chown=supernova:supernova /home/supernova/supernova/config/*.toml /home/supernova/config/
-COPY --from=builder --chown=supernova:supernova /home/supernova/supernova/docs /home/supernova/docs/
-
-# Create required directories
 RUN mkdir -p /home/supernova/data \
     /home/supernova/checkpoints \
     /home/supernova/backups \
-    /home/supernova/logs
+    /home/supernova/logs && \
+    chown -R supernova:supernova /home/supernova
 
-# Expose ports
-# P2P networking
-EXPOSE 9333
-# RPC interface
-EXPOSE 9332
-# Prometheus metrics
-EXPOSE 9090
+USER supernova
+WORKDIR /home/supernova
 
-# Define volumes
-VOLUME ["/home/supernova/data"]
-VOLUME ["/home/supernova/checkpoints"]
-VOLUME ["/home/supernova/backups"]
-VOLUME ["/home/supernova/logs"]
+# P2P Swarm (8000), JSON-RPC/API (8332), Prometheus metrics (9000)
+EXPOSE 8000 8332 9000
 
-# Set environment variables
+VOLUME ["/home/supernova/data", "/home/supernova/checkpoints", "/home/supernova/backups", "/home/supernova/logs"]
+
 ENV SUPERNOVA_DATA_DIR="/home/supernova/data"
 ENV SUPERNOVA_CONFIG_DIR="/home/supernova/config"
 ENV SUPERNOVA_CHECKPOINTS_DIR="/home/supernova/checkpoints"
 ENV SUPERNOVA_BACKUPS_DIR="/home/supernova/backups"
 ENV SUPERNOVA_LOGS_DIR="/home/supernova/logs"
-ENV RUST_BACKTRACE=1
-ENV RUST_LOG=info
-ENV TZ=UTC
+ENV RUST_LOG="info"
+ENV TZ="UTC"
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:9332/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8332/api/v1/health || exit 1
 
-# Create startup script
-USER root
-RUN echo '#!/bin/bash\n\
-mkdir -p "$SUPERNOVA_DATA_DIR" "$SUPERNOVA_CHECKPOINTS_DIR" "$SUPERNOVA_BACKUPS_DIR" "$SUPERNOVA_LOGS_DIR"\n\
-chown -R supernova:supernova "$SUPERNOVA_DATA_DIR" "$SUPERNOVA_CHECKPOINTS_DIR" "$SUPERNOVA_BACKUPS_DIR" "$SUPERNOVA_LOGS_DIR"\n\
-exec su -s /bin/bash supernova -c "supernova $*"' > /usr/local/bin/docker-entrypoint.sh && \
-    chmod +x /usr/local/bin/docker-entrypoint.sh
-
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-
-# Default command (can be overridden)
-CMD ["--config", "/home/supernova/config/default.toml"]
+ENTRYPOINT ["/usr/local/bin/supernova-node"]
+CMD ["--config", "/home/supernova/config/mainnet.toml"]

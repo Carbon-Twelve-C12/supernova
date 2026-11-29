@@ -1003,8 +1003,9 @@ impl Transaction {
         scheme: SignatureSchemeType,
         security_level: u8,
     ) -> Result<(), SignatureError> {
-        // Calculate the hash of the transaction (without existing signature data)
-        let tx_hash = self.hash();
+        // Calculate the canonical sighash (with all authorization material stripped)
+        // so signatures always match verify_authorization() and verify_extended_signature().
+        let tx_hash = self.signature_hash();
 
         // Generate the signature based on the specified scheme
         let signature = match scheme {
@@ -1476,6 +1477,37 @@ mod tests {
         let victim_script = pubkey_commitment(&[0xabu8; 32]);
         assert!(!tx.verify_extended_signature(&[], &victim_script, 0));
         assert!(!tx.verify_extended_signature(&[], &[], 0));
+    }
+
+    #[test]
+    fn test_sign_matches_signature_hash_even_with_nonempty_sig_script() {
+        use ed25519_dalek::SigningKey;
+
+        // Non-empty signature_script makes self.hash() != self.signature_hash().
+        // Transaction::sign must sign signature_hash() so verify_authorization succeeds.
+        let inputs = vec![TransactionInput::new(
+            [1u8; 32],
+            0,
+            vec![0xde, 0xad, 0xbe, 0xef],
+            0xffffffff,
+        )];
+        let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
+        let mut tx = Transaction::new(2, inputs, outputs, 0);
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        tx.sign(
+            &signing_key.to_bytes(),
+            verifying_key.as_bytes(),
+            SignatureSchemeType::Ed25519,
+            0,
+        )
+        .expect("ed25519 signing should succeed");
+
+        let owner_script = pubkey_commitment(verifying_key.as_bytes());
+        let prevout = TransactionOutput::new(60_000_000, owner_script.clone());
+        assert!(tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
+        assert!(tx.verify_extended_signature(&[], &owner_script, 0));
     }
 
     #[test]

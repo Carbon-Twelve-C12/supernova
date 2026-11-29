@@ -55,6 +55,7 @@ pub fn display_logo() -> io::Result<()> {
 
     execute!(stdout, SetForegroundColor(Color::Cyan))?;
     for line in &logo {
+        writeln!(stdout, "{}", line)?;
     }
     execute!(stdout, ResetColor)?;
 
@@ -67,9 +68,9 @@ pub fn animate_logo_slide_in() -> io::Result<()> {
     let mut stdout = io::stdout();
     clear_screen()?;
 
-    // Get the lines from the ASCII art
+    // Get the lines from the ASCII art (use Unicode scalar char counts, never raw byte slices)
     let lines: Vec<&str> = SUPERNOVA_LARGE.lines().collect();
-    let max_width = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+    let max_width = lines.iter().map(|line| line.chars().count()).max().unwrap_or(0);
 
     // Slide in from left to right
     for x in 0..=max_width {
@@ -77,7 +78,7 @@ pub fn animate_logo_slide_in() -> io::Result<()> {
 
         for (i, line) in lines.iter().enumerate() {
             if !line.is_empty() {
-                let visible = if x < line.len() { &line[0..x] } else { line };
+                let visible: String = line.chars().take(x).collect();
                 stdout.execute(MoveTo(0, i as u16))?;
                 stdout.execute(SetForegroundColor(Color::Magenta))?;
                 print!("{}", visible);

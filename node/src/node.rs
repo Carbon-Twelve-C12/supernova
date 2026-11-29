@@ -541,8 +541,25 @@ impl Node {
 
     /// Broadcast a transaction to the network
     pub fn broadcast_transaction(&self, tx: &Transaction) {
-        // Calculate a simple fee rate (in production, this would be calculated from the transaction)
-        let fee_rate = 1; // 1 nova per byte as default
+        let fee_rate = match self.chain_state.read() {
+            Ok(chain) => {
+                if let Err(e) = chain.verify_transaction_authorization(tx) {
+                    tracing::warn!("Refusing to broadcast unauthorized transaction: {}", e);
+                    return;
+                }
+                match chain.calculate_transaction_fee_rate(tx) {
+                    Some(rate) => rate,
+                    None => {
+                        tracing::warn!("Refusing to broadcast transaction with missing prevouts or negative fee");
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Cannot verify transaction for broadcast (chain lock poisoned): {}", e);
+                return;
+            }
+        };
 
         // Add to mempool first
         if let Err(e) = self.mempool.add_transaction(tx.clone(), fee_rate) {
@@ -565,7 +582,7 @@ impl Node {
         
         while let Some(event) = event_rx.recv().await {
             match event {
-                crate::network::NetworkEvent::NewTransaction { transaction, fee_rate, from_peer } => {
+                crate::network::NetworkEvent::NewTransaction { transaction, fee_rate: _claimed_fee_rate, from_peer } => {
                     let tx_hash = transaction.hash();
                     tracing::debug!("Processing received transaction {} from peer {:?}", 
                         hex::encode(&tx_hash[..8]), from_peer);
@@ -577,9 +594,9 @@ impl Node {
                     }
                     
                     // Verify the transaction is authorized against the current
-                    // UTXO set before relaying it into the mempool (audit
-                    // Critical #1, fail-closed). Reject on lock poisoning.
-                    match chain_state.read() {
+                    // UTXO set and compute its true UTXO-backed fee rate before
+                    // relaying it into the mempool (fail-closed on lock poison or missing UTXOs).
+                    let computed_fee_rate = match chain_state.read() {
                         Ok(chain) => {
                             if let Err(e) = chain.verify_transaction_authorization(&transaction) {
                                 tracing::warn!(
@@ -590,6 +607,17 @@ impl Node {
                                 );
                                 continue;
                             }
+                            match chain.calculate_transaction_fee_rate(&transaction) {
+                                Some(rate) => rate,
+                                None => {
+                                    tracing::warn!(
+                                        "Rejecting transaction {} from peer {:?}: missing prevout or invalid fee",
+                                        hex::encode(&tx_hash[..8]),
+                                        from_peer
+                                    );
+                                    continue;
+                                }
+                            }
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -599,10 +627,15 @@ impl Node {
                             );
                             continue;
                         }
-                    }
+                    };
 
-                    // Add to mempool
-                    match mempool.add_transaction(transaction, fee_rate) {
+                    // Add to mempool with per-peer DoS rate limiting
+                    let peer_id_str = from_peer.map(|p| p.to_string());
+                    match mempool.add_transaction_from_peer(
+                        transaction,
+                        computed_fee_rate,
+                        peer_id_str.as_deref(),
+                    ) {
                         Ok(_) => {
                             tracing::info!("Added received transaction {} to mempool", hex::encode(&tx_hash[..8]));
                         }
@@ -647,6 +680,10 @@ impl Node {
                         })
                     }).await {
                         Ok(Ok(_)) => {
+                            // Evict confirmed transactions from the mempool
+                            for tx in block.transactions() {
+                                mempool.remove_transaction(&tx.hash());
+                            }
                             tracing::info!("Successfully added received block {} at height {} to chain",
                                 hex::encode(&block_hash_clone[..8]), block_height);
                         }
