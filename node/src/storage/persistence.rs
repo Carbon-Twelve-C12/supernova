@@ -2,7 +2,7 @@ use super::database::{create_utxo_key, BlockchainDB, StorageError};
 use super::reorg::ReorgChangeSet;
 use supernova_core::consensus::chainwork::{self, Work};
 use supernova_core::consensus::difficulty_retarget::{self, RetargetParams};
-use supernova_core::types::block::Block;
+use supernova_core::types::block::{Block, MAX_BLOCK_SIZE};
 use supernova_core::types::block_subsidy;
 use supernova_core::types::transaction::{Transaction, TransactionOutput};
 use crate::blockchain::checkpoint::{validate_checkpoint, can_reorganize_below};
@@ -775,6 +775,26 @@ impl ChainState {
             hex::encode(block.prev_block_hash())
         );
         
+        // Enforce consensus block size ceiling (4 MiB) on both structural and serialized size
+        let serialized_block_size = bincode::serialized_size(block)
+            .map_err(|e| StorageError::DatabaseError(format!("Failed to measure block size: {}", e)))?;
+        if block.size() > MAX_BLOCK_SIZE || serialized_block_size > MAX_BLOCK_SIZE as u64 {
+            tracing::warn!(
+                "Block {} exceeds MAX_BLOCK_SIZE ({} bytes structural, {} bytes serialized, max {})",
+                hex::encode(&block_hash[..8]),
+                block.size(),
+                serialized_block_size,
+                MAX_BLOCK_SIZE
+            );
+            self.invalid_block_tracker.mark_invalid(
+                block_hash,
+                InvalidationReason::InvalidStructure("Block exceeds MAX_BLOCK_SIZE".to_string()),
+                Some(*block.prev_block_hash()),
+                Some(block.height()),
+            ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+            return Ok(false);
+        }
+
         if !block.validate() {
             tracing::warn!("Block failed basic validation: height={}", block.height());
             self.invalid_block_tracker.mark_invalid(
@@ -897,6 +917,28 @@ impl ChainState {
                     InvalidationReason::TransactionValidation(format!(
                         "Duplicate transaction at index {}",
                         i
+                    )),
+                    Some(*block.prev_block_hash()),
+                    Some(block.height()),
+                ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+                return Ok(false);
+            }
+
+            if !tx.is_coinbase() && !tx.is_final_at(block.height(), block.timestamp()) {
+                tracing::warn!(
+                    "Non-final transaction {} (lock_time={}) in block {} at height {} / time {}",
+                    hex::encode(&tx_hash[..8]),
+                    tx.lock_time(),
+                    hex::encode(&block_hash[..8]),
+                    block.height(),
+                    block.timestamp()
+                );
+                self.invalid_block_tracker.mark_invalid(
+                    block_hash,
+                    InvalidationReason::TransactionValidation(format!(
+                        "Non-final transaction at index {} (lock_time={})",
+                        i,
+                        tx.lock_time()
                     )),
                     Some(*block.prev_block_hash()),
                     Some(block.height()),

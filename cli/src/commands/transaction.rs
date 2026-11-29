@@ -30,8 +30,8 @@ pub async fn send(config: &Config, to: String, amount: f64) -> Result<()> {
     println!("To: {}", to.cyan());
     println!("Amount: {} NOVA", format!("{:.8}", amount).yellow());
 
-    // Calculate estimated fee (mock for now)
-    let estimated_fee = 0.0001;
+    // Query node for live fee rate estimate (falls back to mempool minimum / default)
+    let estimated_fee = client.estimate_smart_fee(6).await.unwrap_or(0.0001);
     println!(
         "Estimated Fee: {} NOVA",
         format!("{:.8}", estimated_fee).yellow()
@@ -168,7 +168,7 @@ pub async fn get(config: &Config, txid: String) -> Result<()> {
 }
 
 pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
-    let _client = RpcClient::new(config.rpc_url.clone(), config.timeout)?;
+    let client = RpcClient::new(config.rpc_url.clone(), config.timeout)?;
 
     let addr = if let Some(a) = address {
         a
@@ -192,47 +192,31 @@ pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
         wallet.addresses[0].address.clone()
     };
 
-    print_info(&format!(
-        "Fetching transaction history for {}...",
-        &addr[..8]
-    ));
+    let short_addr = format_short_id(&addr);
+    print_info(&format!("Fetching transaction history for {}...", short_addr));
 
-    // Mock transaction history for now
-    let mock_history = vec![
-        serde_json::json!({
-            "txid": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-            "type": "receive",
-            "amount": 10.5,
-            "confirmations": 6,
-            "time": chrono::Local::now().timestamp() - 3600,
-        }),
-        serde_json::json!({
-            "txid": "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321",
-            "type": "send",
-            "amount": 5.25,
-            "confirmations": 3,
-            "time": chrono::Local::now().timestamp() - 7200,
-        }),
-    ];
+    let history = match client.list_transactions(&addr, 50).await {
+        Ok(txs) => txs,
+        Err(e) => {
+            print_error(&format!("Failed to fetch transaction history from node: {}", e));
+            return Ok(());
+        }
+    };
 
     match &config.output_format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&mock_history)?);
+            println!("{}", serde_json::to_string_pretty(&history)?);
         }
         _ => {
             println!(
                 "\n{}",
-                format!(
-                    "Transaction History for {}...{}",
-                    &addr[..8],
-                    &addr[addr.len() - 8..]
-                )
-                .bold()
-                .green()
+                format!("Transaction History for {}", short_addr)
+                    .bold()
+                    .green()
             );
             println!("{}", "=".repeat(80));
 
-            if mock_history.is_empty() {
+            if history.is_empty() {
                 print_info("No transactions found");
             } else {
                 let mut table = Table::new();
@@ -244,15 +228,29 @@ pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
                     Cell::new("Transaction ID").style_spec("bFg"),
                 ]));
 
-                for tx in mock_history {
-                    let tx_obj = tx.as_object().unwrap();
-                    let time = chrono::Local
-                        .timestamp_opt(tx_obj["time"].as_i64().unwrap(), 0)
-                        .unwrap();
-                    let tx_type = tx_obj["type"].as_str().unwrap();
-                    let amount = tx_obj["amount"].as_f64().unwrap();
-                    let confirmations = tx_obj["confirmations"].as_u64().unwrap();
-                    let txid = tx_obj["txid"].as_str().unwrap();
+                for tx in &history {
+                    let Some(tx_obj) = tx.as_object() else {
+                        continue;
+                    };
+                    let ts = tx_obj.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let time_str = match chrono::Local.timestamp_opt(ts, 0).single() {
+                        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+                        None => "unknown".to_string(),
+                    };
+                    let tx_type = tx_obj
+                        .get("type")
+                        .or_else(|| tx_obj.get("category"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let amount = tx_obj.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let confirmations = tx_obj
+                        .get("confirmations")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let txid = tx_obj
+                        .get("txid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
 
                     let type_cell = if tx_type == "receive" {
                         Cell::new("↓ Receive").style_spec("Fg")
@@ -263,15 +261,15 @@ pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
                     let amount_cell = if tx_type == "receive" {
                         Cell::new(&format!("+{:.8}", amount)).style_spec("Fg")
                     } else {
-                        Cell::new(&format!("-{:.8}", amount)).style_spec("Fr")
+                        Cell::new(&format!("-{:.8}", amount.abs())).style_spec("Fr")
                     };
 
                     table.add_row(Row::new(vec![
-                        Cell::new(&time.format("%Y-%m-%d %H:%M").to_string()),
+                        Cell::new(&time_str),
                         type_cell,
                         amount_cell,
                         Cell::new(&format!("{}", confirmations)),
-                        Cell::new(&format!("{}...{}", &txid[..8], &txid[56..])),
+                        Cell::new(&format_short_id(txid)),
                     ]));
                 }
 
@@ -281,4 +279,15 @@ pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn format_short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 16 {
+        id.to_string()
+    } else {
+        let prefix: String = chars[..8].iter().collect();
+        let suffix: String = chars[chars.len() - 8..].iter().collect();
+        format!("{}...{}", prefix, suffix)
+    }
 }

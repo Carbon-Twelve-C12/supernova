@@ -317,16 +317,16 @@ mod testnet_integration_tests {
         // Verify supply matches expectations
         let total_nova = sim.total_rewards_paid / 100_000_000;
 
-        // After 10 years (2.5-minute blocks, ~4-year halving cadence), supply should be well
-        // below the asymptotic maximum but already in the tens of percent of total supply.
+        // After 10 years (2.5-minute blocks, ~2-year halving cadence), supply should be
+        // approaching the 42M NOVA asymptotic maximum without exceeding it.
         assert!(total_nova > 10_000_000, "Should have mined over 10M NOVA");
         assert!(
             total_nova < crate::mining::NOVA_TOTAL_SUPPLY as u128,
             "Should not exceed total supply cap"
         );
 
-        // Verify we're in the correct halving era
+        // Verify we're in the correct halving era (~2.1M blocks / 420k per era = era 5)
         let era = (sim.current_height / HALVING_INTERVAL) as u32;
-        assert_eq!(era, 2, "Should be in third era after ~10 years");
+        assert_eq!(era, 5, "Should be in era 5 after ~10 years");
     }
 }

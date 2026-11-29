@@ -6,6 +6,9 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::error;
 
+/// Maximum consensus block size in bytes (4 MiB, accommodating post-quantum signatures).
+pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+
 // Placeholder network protocol types for compilation compatibility
 pub mod network_protocol {
 
@@ -370,6 +373,11 @@ impl Block {
 
     /// Validate the block structure and proof of work
     pub fn validate(&self) -> bool {
+        // Enforce consensus block size ceiling (4 MiB)
+        if self.size() > MAX_BLOCK_SIZE {
+            return false;
+        }
+
         // Verify proof of work
         if !self.verify_proof_of_work() {
             return false;

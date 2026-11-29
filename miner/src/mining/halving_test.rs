@@ -80,10 +80,11 @@ mod halving_tests {
         println!("Days per halving: {:.2}", days_per_halving);
         println!("Years per halving: {:.2}", years_per_halving);
 
-        // With HALVING_INTERVAL=840,000 and 2.5 minute blocks, this is ~4 years.
+        // With HALVING_INTERVAL=420,000 and 2.5 minute blocks, this is ~2 years
+        // (50 NOVA initial reward -> 21M NOVA in Era 0 -> 42M NOVA asymptotic supply).
         assert!(
-            years_per_halving > 3.9 && years_per_halving < 4.1,
-            "Halving should occur approximately every 4 years, got {:.2} years",
+            years_per_halving > 1.9 && years_per_halving < 2.1,
+            "Halving should occur approximately every 2 years, got {:.2} years",
             years_per_halving
         );
     }
@@ -123,10 +124,10 @@ mod halving_tests {
         let blocks_per_year = (365.25 * 24.0 * 60.0 / 2.5) as u64;
 
         let test_cases = vec![
-            (blocks_per_year * 4, 42_000_000),   // After ~4 years (era 0)
-            (blocks_per_year * 8, 63_000_000),   // After ~8 years (era 0 + era 1)
-            (blocks_per_year * 12, 73_500_000),  // After ~12 years
-            (blocks_per_year * 16, 78_750_000),  // After ~16 years
+            (blocks_per_year * 2, 21_000_000),  // After ~2 years (era 0)
+            (blocks_per_year * 4, 31_500_000),  // After ~4 years (era 0 + era 1)
+            (blocks_per_year * 6, 36_750_000),  // After ~6 years (era 0..=2)
+            (blocks_per_year * 8, 39_375_000),  // After ~8 years (era 0..=3)
         ];
 
         for (block_height, expected_supply_nova) in test_cases {

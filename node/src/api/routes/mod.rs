@@ -47,6 +47,17 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
     // Legacy health check endpoint (for backwards compatibility)
     cfg.route("/health", web::get().to(health_check_legacy));
+
+    // Embedded self-contained Node Operations Console (zero external CDN deps)
+    cfg.route("/dashboard", web::get().to(serve_dashboard));
+}
+
+/// Serve the embedded Supernova Node Operations Console HTML.
+async fn serve_dashboard() -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Ok()
+        .content_type("text/html; charset=utf-8")
+        .insert_header(("Cache-Control", "no-store"))
+        .body(crate::metrics::dashboard::DASHBOARD_HTML)
 }
 
 /// Legacy health check endpoint (for backwards compatibility)
@@ -128,5 +139,16 @@ mod tests {
                 path
             );
         }
+    }
+
+    #[actix_web::test]
+    async fn dashboard_route_serves_embedded_html() {
+        let app = test::init_service(App::new().configure(configure)).await;
+        let req = test::TestRequest::get().uri("/dashboard").to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = test::read_body(resp).await;
+        let html = std::str::from_utf8(&body).unwrap_or("");
+        assert!(html.contains("<!DOCTYPE html>"));
     }
 }

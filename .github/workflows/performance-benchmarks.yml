@@ -15,14 +15,15 @@ jobs:
     name: Run Benchmarks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.ref || github.ref }}
       
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
           
-      - uses: Swatinem/rust-cache@v2
+      - name: Swatinem rust-cache
+        uses: Swatinem/rust-cache@v2
           
       - name: Check for benchmarks
         id: check_benchmarks
@@ -38,16 +39,10 @@ jobs:
         if: steps.check_benchmarks.outputs.benchmarks_exist == 'true'
         run: cargo bench -- --output-format bencher | tee benchmark_results.txt
         
-      - name: Store benchmark results
+      - name: Upload benchmark results artifact
         if: steps.check_benchmarks.outputs.benchmarks_exist == 'true'
-        uses: rhysd/github-action-benchmark@v1
+        uses: actions/upload-artifact@v4
         with:
-          name: Rust Benchmarks
-          tool: 'cargo'
-          output-file-path: benchmark_results.txt
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
-          alert-threshold: '150%'
-          comment-on-alert: true
-          fail-on-alert: false
-          alert-comment-cc-users: '@supernova-core-team' 
+          name: benchmark-results
+          path: benchmark_results.txt
+          if-no-files-found: ignore 

@@ -194,6 +194,34 @@ impl RpcClient {
         self.call("gettransaction", json!([txid])).await
     }
 
+    pub async fn list_transactions(
+        &self,
+        address: &str,
+        count: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.call("listtransactions", json!([address, count])).await
+    }
+
+    pub async fn estimate_smart_fee(&self, target_blocks: u32) -> Result<f64> {
+        #[derive(Deserialize)]
+        struct FeeEstimate {
+            feerate: Option<f64>,
+        }
+
+        if let Ok(est) = self
+            .call::<FeeEstimate>("estimatesmartfee", json!([target_blocks]))
+            .await
+        {
+            if let Some(rate) = est.feerate {
+                if rate.is_finite() && rate > 0.0 {
+                    return Ok(rate);
+                }
+            }
+        }
+        let info = self.get_mempool_info().await?;
+        Ok(info.mempool_min_fee.max(0.0001))
+    }
+
     // Mining methods
     pub async fn start_mining(&self, threads: u32) -> Result<bool> {
         self.call("setgenerate", json!([true, threads])).await

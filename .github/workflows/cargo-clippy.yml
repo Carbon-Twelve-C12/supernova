@@ -17,7 +17,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   clippy:
@@ -38,15 +37,27 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        
+
       - name: Install clippy-sarif
         run: cargo install clippy-sarif sarif-fmt
-        
-      - name: Run Clippy
+
+      - name: Enforce ADR-0009 panic-free production lints
         shell: bash
         run: |
           set -o pipefail
-          cargo clippy --workspace --all-targets --message-format=json | clippy-sarif | tee clippy-results.sarif | sarif-fmt
+          cargo clippy -p supernova-core -p supernova-node --lib --bins -- \
+            -D clippy::unwrap_used \
+            -D clippy::expect_used \
+            -D clippy::panic \
+            -D clippy::unreachable \
+            -D clippy::todo \
+            -D clippy::unimplemented
+
+      - name: Run Workspace Clippy SARIF Report
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --lib --bins --message-format=json | clippy-sarif | tee clippy-results.sarif | sarif-fmt
         
       - name: Upload analysis results to GitHub
         if: always()

@@ -114,6 +114,7 @@ impl ApiAuth {
 /// monitoring without shipping secrets.
 const PUBLIC_PATH_PREFIXES: &[&str] = &[
     "/health",
+    "/dashboard",
     "/api/v1/node/version",
     "/api/v1/blockchain/info",
     "/api/v1/blockchain/height",

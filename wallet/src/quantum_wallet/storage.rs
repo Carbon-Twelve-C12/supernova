@@ -60,11 +60,11 @@ struct EncryptedData {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct WalletMetadata {
-    version: u32,
-    created_at: u64,
-    last_modified: u64,
-    network: String,
+pub struct WalletMetadata {
+    pub version: u32,
+    pub created_at: u64,
+    pub last_modified: u64,
+    pub network: String,
 }
 
 impl WalletStorage {
@@ -191,8 +191,9 @@ impl WalletStorage {
     
     /// Store keypair securely
     pub fn store_keypair(&self, address: &str, keypair: &KeyPair) -> Result<(), StorageError> {
-        let cipher = self.cipher.as_ref()
-            .ok_or_else(|| StorageError::EncryptionError("Wallet locked".to_string()))?;
+        if self.cipher.is_none() {
+            return Err(StorageError::EncryptionError("Wallet locked".to_string()));
+        }
         
         // Serialize keypair
         let data = bincode::serialize(keypair)
@@ -212,8 +213,9 @@ impl WalletStorage {
     
     /// Load keypair
     pub fn load_keypair(&self, address: &str) -> Result<KeyPair, StorageError> {
-        let cipher = self.cipher.as_ref()
-            .ok_or_else(|| StorageError::DecryptionError("Wallet locked".to_string()))?;
+        if self.cipher.is_none() {
+            return Err(StorageError::DecryptionError("Wallet locked".to_string()));
+        }
         
         // Load from database
         let key = format!("keypair_{}", address);

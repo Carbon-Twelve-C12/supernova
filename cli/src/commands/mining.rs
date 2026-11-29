@@ -6,7 +6,10 @@ use colored::*;
 use dialoguer::{Confirm, Input};
 use indicatif::{ProgressBar, ProgressStyle};
 use prettytable::{Cell, Row, Table};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub async fn status(config: &Config) -> Result<()> {
     let client = RpcClient::new(config.rpc_url.clone(), config.timeout)?;
@@ -178,45 +181,53 @@ pub async fn stop(config: &Config) -> Result<()> {
 }
 
 pub async fn benchmark(config: &Config) -> Result<()> {
-    println!("\n{}", "Mining Benchmark".bold().green());
+    println!("\n{}", "Mining Benchmark (SHA-256d)".bold().green());
     println!("{}", "=".repeat(50));
-    print_info("Running 30-second benchmark...");
 
-    // Simulate benchmark with progress bar
-    let pb = ProgressBar::new(30);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} seconds",
-            )
-            .unwrap()
-            .progress_chars("#>-"),
-    );
+    let cpu_count = num_cpus::get().max(1);
+    let mut thread_configs: Vec<usize> = vec![1];
+    if cpu_count >= 2 {
+        let half = (cpu_count / 2).max(1);
+        if !thread_configs.contains(&half) {
+            thread_configs.push(half);
+        }
+        if !thread_configs.contains(&cpu_count) {
+            thread_configs.push(cpu_count);
+        }
+    }
 
-    for i in 0..30 {
-        pb.set_position(i);
-        std::thread::sleep(Duration::from_secs(1));
+    let duration_per_config = Duration::from_secs(2);
+    print_info(&format!(
+        "Measuring double-SHA256 throughput across {} configuration(s) ({}s each)...",
+        thread_configs.len(),
+        duration_per_config.as_secs()
+    ));
+
+    let pb = ProgressBar::new(thread_configs.len() as u64);
+    if let Ok(style) = ProgressStyle::default_bar()
+        .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} configs")
+    {
+        pb.set_style(style.progress_chars("#>-"));
+    }
+
+    let mut measured_results: Vec<(String, u64)> = Vec::with_capacity(thread_configs.len());
+
+    for &threads in &thread_configs {
+        let hashrate = measure_sha256d_hashrate(threads, duration_per_config);
+        let label = if threads == 1 {
+            "1 thread".to_string()
+        } else {
+            format!("{} threads", threads)
+        };
+        measured_results.push((label, hashrate));
+        pb.inc(1);
     }
 
     pb.finish_and_clear();
 
-    // Mock benchmark results
-    let cpu_count = num_cpus::get();
-    let mock_results: Vec<(String, u64)> = vec![
-        ("1 thread".to_string(), 145_000u64),
-        (
-            format!("{} threads", cpu_count / 2),
-            145_000 * (cpu_count as u64 / 2) * 85 / 100,
-        ),
-        (
-            format!("{} threads", cpu_count),
-            145_000 * cpu_count as u64 * 75 / 100,
-        ),
-    ];
-
     match &config.output_format {
         OutputFormat::Json => {
-            let results: Vec<serde_json::Value> = mock_results
+            let results: Vec<serde_json::Value> = measured_results
                 .iter()
                 .map(|(threads, hashrate)| {
                     serde_json::json!({
@@ -235,12 +246,17 @@ pub async fn benchmark(config: &Config) -> Result<()> {
             table.add_row(Row::new(vec![
                 Cell::new("Configuration").style_spec("bFg"),
                 Cell::new("Hashrate").style_spec("bFg"),
-                Cell::new("Efficiency").style_spec("bFg"),
+                Cell::new("Relative Scaling").style_spec("bFg"),
             ]));
 
-            let max_hashrate = mock_results.iter().map(|(_, h)| *h).max().unwrap();
+            let max_hashrate = measured_results
+                .iter()
+                .map(|(_, h)| *h)
+                .max()
+                .unwrap_or(1)
+                .max(1);
 
-            for (config_name, hashrate) in &mock_results {
+            for (config_name, hashrate) in &measured_results {
                 let efficiency = (*hashrate as f64 / max_hashrate as f64 * 100.0) as u32;
 
                 table.add_row(Row::new(vec![
@@ -259,13 +275,53 @@ pub async fn benchmark(config: &Config) -> Result<()> {
             table.printstd();
 
             println!("\n{}", "Recommendations:".bold().blue());
-            println!("• Use {} threads for best efficiency", cpu_count / 2);
+            println!("• Use {} thread(s) for balanced efficiency", (cpu_count / 2).max(1));
             println!("• Monitor CPU temperature during mining");
             println!("• Consider your electricity costs");
         }
     }
 
     Ok(())
+}
+
+/// Measure actual double-SHA256 hashing throughput over `duration` using `threads` workers.
+fn measure_sha256d_hashrate(threads: usize, duration: Duration) -> u64 {
+    let stop = Arc::new(AtomicBool::new(false));
+    let total_hashes = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+
+    let mut handles = Vec::with_capacity(threads);
+    for worker_id in 0..threads {
+        let stop_flag = Arc::clone(&stop);
+        let counter = Arc::clone(&total_hashes);
+        handles.push(std::thread::spawn(move || {
+            let mut header = [0u8; 80];
+            header[0..8].copy_from_slice(&(worker_id as u64).to_le_bytes());
+            let mut nonce: u64 = 0;
+            let mut local_count: u64 = 0;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                for _ in 0..1024 {
+                    header[72..80].copy_from_slice(&nonce.to_le_bytes());
+                    let first = Sha256::digest(header);
+                    let second = Sha256::digest(first);
+                    std::hint::black_box(second);
+                    nonce = nonce.wrapping_add(1);
+                }
+                local_count = local_count.saturating_add(1024);
+            }
+            counter.fetch_add(local_count, Ordering::Relaxed);
+        }));
+    }
+
+    std::thread::sleep(duration);
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        let _ = handle.join();
+    }
+
+    let elapsed_secs = start.elapsed().as_secs_f64().max(0.001);
+    (total_hashes.load(Ordering::Relaxed) as f64 / elapsed_secs) as u64
 }
 
 // Helper function to format hashrate

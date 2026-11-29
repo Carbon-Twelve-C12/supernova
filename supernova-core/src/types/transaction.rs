@@ -587,6 +587,31 @@ impl Transaction {
         self.lock_time
     }
 
+    /// Lock-time threshold separating block-height locks (`< 500_000_000`) from
+    /// UNIX-timestamp locks (`>= 500_000_000`).
+    pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
+
+    /// Returns `true` if this transaction is final at `(block_height, block_time)`.
+    ///
+    /// - `lock_time == 0` is always final.
+    /// - If every input has `sequence == u32::MAX`, `lock_time` is disabled (final).
+    /// - Otherwise, height locks (`< 500_000_000`) require `lock_time <= block_height`,
+    ///   and timestamp locks (`>= 500_000_000`) require `lock_time <= block_time`.
+    pub fn is_final_at(&self, block_height: u64, block_time: u64) -> bool {
+        if self.lock_time == 0 {
+            return true;
+        }
+        if self.inputs.iter().all(|input| input.sequence == u32::MAX) {
+            return true;
+        }
+        let lock = self.lock_time as u64;
+        if self.lock_time < Self::LOCKTIME_THRESHOLD {
+            lock <= block_height
+        } else {
+            lock <= block_time
+        }
+    }
+
     /// Get reference to inputs
     pub fn inputs(&self) -> &[TransactionInput] {
         &self.inputs
@@ -1671,6 +1696,49 @@ mod tests {
         let outputs = vec![TransactionOutput::new(1, vec![])];
         let tx = Transaction::new(1, inputs, outputs, 0);
         assert!(!tx.verify_ecdsa_signature(&[0u8; 64], &[2u8; 33], &[9u8; 32]));
+    }
+
+    #[test]
+    fn transaction_lock_time_finality_rules() {
+        let out = vec![TransactionOutput::new(100, vec![0u8; 32])];
+
+        // lock_time == 0 is always final
+        let zero_lock = Transaction::new(
+            1,
+            vec![TransactionInput::new([1u8; 32], 0, vec![], 0)],
+            out.clone(),
+            0,
+        );
+        assert!(zero_lock.is_final_at(0, 0));
+
+        // All-final sequences disable lock_time enforcement
+        let seq_final = Transaction::new(
+            1,
+            vec![TransactionInput::new([1u8; 32], 0, vec![], u32::MAX)],
+            out.clone(),
+            999_999,
+        );
+        assert!(seq_final.is_final_at(1, 1));
+
+        // Height lock (< 500_000_000)
+        let height_locked = Transaction::new(
+            1,
+            vec![TransactionInput::new([1u8; 32], 0, vec![], 0xffff_fffe)],
+            out.clone(),
+            100,
+        );
+        assert!(!height_locked.is_final_at(99, 1_900_000_000));
+        assert!(height_locked.is_final_at(100, 0));
+
+        // Timestamp lock (>= 500_000_000)
+        let time_locked = Transaction::new(
+            1,
+            vec![TransactionInput::new([1u8; 32], 0, vec![], 0)],
+            out,
+            1_800_000_000,
+        );
+        assert!(!time_locked.is_final_at(999_999, 1_799_999_999));
+        assert!(time_locked.is_final_at(0, 1_800_000_000));
     }
 }
 
