@@ -261,12 +261,9 @@ impl AtomicUtxoSet {
         Ok(utxo_set)
     }
 
-    /// Load UTXO set from disk
+    /// Load UTXO set from disk (snapshot first, then WAL replay on top — SM-NODE-11)
     fn load(&self) -> Result<(), StorageError> {
-        // First, replay any WAL entries for crash recovery
-        self.replay_wal()?;
-
-        // Then load the main database
+        // First, load the persisted base snapshot from disk
         if self.db_path.exists() {
             let mut file = File::open(&self.db_path)?;
             let mut contents = Vec::new();
@@ -284,6 +281,10 @@ impl AtomicUtxoSet {
                 info!("Loaded {} UTXOs from disk", utxos.len());
             }
         }
+
+        // Then replay any uncommitted WAL entries on top of the loaded snapshot
+        // so crash-recovery writes are never overwritten by the base snapshot.
+        self.replay_wal()?;
 
         Ok(())
     }

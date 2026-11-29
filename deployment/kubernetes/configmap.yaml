@@ -11,14 +11,15 @@ data:
   # Node configuration
   node.toml: |
     [network]
-    network_id = "testnet"
-    p2p_port = 8333
-    rpc_port = 8332
-    max_peers = 50
+    network_id = "supernova-testnet"
+    listen_addr = "/ip4/0.0.0.0/tcp/8333"
+    max_peers = 200
+    max_inbound_connections = 128
+    max_outbound_connections = 32
     enable_upnp = false
     
     [consensus]
-    block_time_target = 600  # 10 minutes in seconds
+    block_time_target = 150  # 2.5 minutes (ADR-0004)
     difficulty_adjustment_interval = 2016
     initial_difficulty = 0x1d00ffff
     

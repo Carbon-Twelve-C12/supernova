@@ -469,49 +469,54 @@ impl UtxoCache {
         // Acquire write lock on database
         let mut db = self.db.write();
 
-        // Process each dirty entry
+        // Phase 1: Stage dirty writes into DB without clearing cache dirty state yet.
+        // If `db.save()?` fails, dirty entries and tombstones remain intact for retry (SM-NODE-09).
+        let mut flushed_outpoints: Vec<(OutPoint, bool)> = Vec::with_capacity(dirty_entries.len());
+        {
+            let cache = self.cache.lock();
+
+            for outpoint in &dirty_entries {
+                if let Some(entry) = cache.peek(outpoint) {
+                    match entry.state {
+                        CacheEntryState::Fresh | CacheEntryState::Dirty => {
+                            if let Some(ref utxo) = entry.utxo {
+                                db.add(*outpoint, utxo.clone());
+                                flushed += 1;
+                                flushed_outpoints.push((*outpoint, false));
+                            }
+                        }
+                        CacheEntryState::Deleted => {
+                            db.remove(outpoint);
+                            flushed += 1;
+                            flushed_outpoints.push((*outpoint, true));
+                        }
+                        CacheEntryState::Clean => {}
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Persist to disk BEFORE marking entries Clean or dropping tombstones.
+        db.save()?;
+
+        // Phase 3: Disk save succeeded — now commit cache state transitions and clear dirty set.
         {
             let mut cache = self.cache.lock();
             let mut dirty_set = self.dirty_set.lock();
 
-            for outpoint in dirty_entries {
-                if let Some(entry) = cache.peek(&outpoint) {
-                    match entry.state {
-                        CacheEntryState::Fresh | CacheEntryState::Dirty => {
-                            // Write to database
-                            if let Some(ref utxo) = entry.utxo {
-                                db.add(outpoint, utxo.clone());
-                                flushed += 1;
-                            }
-                        }
-                        CacheEntryState::Deleted => {
-                            // Remove from database
-                            db.remove(&outpoint);
-                            flushed += 1;
-                            // Also remove tombstone from cache to free memory
-                            if let Some(old) = cache.pop(&outpoint) {
-                                self.memory_usage.fetch_sub(old.memory_size, Ordering::Relaxed);
-                            }
-                        }
-                        CacheEntryState::Clean => {
-                            // Nothing to do
-                        }
+            for (outpoint, was_deleted) in flushed_outpoints {
+                if was_deleted {
+                    if let Some(old) = cache.pop(&outpoint) {
+                        self.memory_usage.fetch_sub(old.memory_size, Ordering::Relaxed);
                     }
-
-                    // Mark as clean (if still in cache)
-                    if let Some(entry) = cache.peek_mut(&outpoint) {
-                        if entry.state != CacheEntryState::Deleted {
-                            entry.state = CacheEntryState::Clean;
-                        }
+                } else if let Some(entry) = cache.peek_mut(&outpoint) {
+                    if entry.state != CacheEntryState::Deleted {
+                        entry.state = CacheEntryState::Clean;
                     }
                 }
-
                 dirty_set.remove(&outpoint);
             }
         }
-
-        // Save to disk
-        db.save()?;
 
         // Update flush time
         *self.last_flush.lock() = Instant::now();
