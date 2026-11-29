@@ -41,9 +41,9 @@ pub struct AtomicChannelState {
     /// Channel state lock
     state: Arc<Mutex<ChannelState>>,
 
-    /// Balance locks (separate for fine-grained locking)
-    local_balance: Arc<AtomicU64>,
-    remote_balance: Arc<AtomicU64>,
+    /// Local and remote balances guarded together so concurrent updates never
+    /// observe or commit a torn pair (eliminates double-word CAS fund leaks).
+    balances: Arc<Mutex<(u64, u64)>>,
 
     /// HTLC operations lock
     htlc_lock: Arc<Mutex<()>>,
@@ -72,8 +72,7 @@ impl AtomicChannelState {
     pub fn new(initial_state: ChannelState, local_balance: u64, remote_balance: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(initial_state)),
-            local_balance: Arc::new(AtomicU64::new(local_balance)),
-            remote_balance: Arc::new(AtomicU64::new(remote_balance)),
+            balances: Arc::new(Mutex::new((local_balance, remote_balance))),
             htlc_lock: Arc::new(Mutex::new(())),
             commitment_number: Arc::new(AtomicU64::new(0)),
             operation_in_progress: Arc::new(AtomicBool::new(false)),
@@ -111,10 +110,11 @@ impl AtomicChannelState {
 
     /// Get balances atomically
     pub fn get_balances(&self) -> (u64, u64) {
-        (
-            self.local_balance.load(Ordering::SeqCst),
-            self.remote_balance.load(Ordering::SeqCst),
-        )
+        let guard = match self.balances.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard
     }
 
     /// Update balances atomically
@@ -122,48 +122,14 @@ impl AtomicChannelState {
     where
         F: Fn(u64, u64) -> Result<(u64, u64), String>,
     {
-        // Use a spin lock pattern with atomic operations
-        let max_retries = 100;
-        let mut retries = 0;
-
-        loop {
-            let local = self.local_balance.load(Ordering::SeqCst);
-            let remote = self.remote_balance.load(Ordering::SeqCst);
-
-            // Apply the update function
-            let (new_local, new_remote) =
-                updater(local, remote).map_err(AtomicOperationError::InconsistentState)?;
-
-            // Try to update both atomically using compare-and-swap
-            let local_updated = self
-                .local_balance
-                .compare_exchange(local, new_local, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok();
-
-            if local_updated {
-                let remote_updated = self
-                    .remote_balance
-                    .compare_exchange(remote, new_remote, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok();
-
-                if remote_updated {
-                    return Ok(());
-                } else {
-                    // Rollback local change
-                    self.local_balance.store(local, Ordering::SeqCst);
-                }
-            }
-
-            retries += 1;
-            if retries >= max_retries {
-                return Err(AtomicOperationError::Timeout(
-                    "Failed to update balances atomically after maximum retries".to_string(),
-                ));
-            }
-
-            // Brief pause before retry
-            std::thread::yield_now();
-        }
+        let mut guard = self.balances.lock().map_err(|e| {
+            AtomicOperationError::LockError(format!("Failed to acquire balance lock: {}", e))
+        })?;
+        let (local, remote) = *guard;
+        let (new_local, new_remote) =
+            updater(local, remote).map_err(AtomicOperationError::InconsistentState)?;
+        *guard = (new_local, new_remote);
+        Ok(())
     }
 
     /// Check if state transition is valid
@@ -307,8 +273,9 @@ impl AtomicChannel {
             })?;
 
             // Sync balances
-            channel.local_balance_novas = self.state.local_balance.load(Ordering::SeqCst);
-            channel.remote_balance_novas = self.state.remote_balance.load(Ordering::SeqCst);
+            let (local_balance, remote_balance) = self.state.get_balances();
+            channel.local_balance_novas = local_balance;
+            channel.remote_balance_novas = remote_balance;
 
             // Add HTLC to channel's list
             channel.pending_htlcs.push(Htlc {
@@ -429,8 +396,9 @@ impl AtomicChannel {
             })?;
 
             // Sync balances
-            channel.local_balance_novas = self.state.local_balance.load(Ordering::SeqCst);
-            channel.remote_balance_novas = self.state.remote_balance.load(Ordering::SeqCst);
+            let (local_balance, remote_balance) = self.state.get_balances();
+            channel.local_balance_novas = local_balance;
+            channel.remote_balance_novas = remote_balance;
 
             // Remove HTLC from channel's list
             channel.pending_htlcs.retain(|h| h.id != htlc_id);
@@ -533,8 +501,9 @@ impl AtomicChannel {
             })?;
 
             // Sync balances
-            channel.local_balance_novas = self.state.local_balance.load(Ordering::SeqCst);
-            channel.remote_balance_novas = self.state.remote_balance.load(Ordering::SeqCst);
+            let (local_balance, remote_balance) = self.state.get_balances();
+            channel.local_balance_novas = local_balance;
+            channel.remote_balance_novas = remote_balance;
 
             // Remove HTLC from channel's list
             channel.pending_htlcs.retain(|h| h.id != htlc_id);

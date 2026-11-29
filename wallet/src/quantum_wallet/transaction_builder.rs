@@ -464,7 +464,7 @@ mod tests {
         let mut builder = TransactionBuilder::new(Arc::new(keystore), config);
         
         let utxos = vec![
-            create_test_utxo(5000000, &addr.to_string()),
+            create_test_utxo(10_000_000, &addr.to_string()),
         ];
         
         builder.add_output(addr.clone(), 1000000).unwrap();

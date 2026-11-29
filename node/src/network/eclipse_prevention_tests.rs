@@ -19,6 +19,8 @@ mod eclipse_prevention_tests {
         let config = EclipsePreventionConfig {
             max_subnet_percentage: 0.15, // Max 15% from same subnet
             min_connections_for_diversity: 5,
+            max_inbound_percentage: 1.0,
+            require_pow_challenge: false,
             ..Default::default()
         };
 
@@ -64,6 +66,8 @@ mod eclipse_prevention_tests {
         let config = EclipsePreventionConfig {
             max_asn_percentage: 0.25, // Max 25% from same ASN
             min_connections_for_diversity: 4,
+            max_inbound_percentage: 1.0,
+            require_pow_challenge: false,
             ..Default::default()
         };
 
@@ -95,6 +99,7 @@ mod eclipse_prevention_tests {
         let config = EclipsePreventionConfig {
             max_inbound_percentage: 0.67, // Max 67% inbound
             min_connections_for_diversity: 3,
+            require_pow_challenge: false,
             ..Default::default()
         };
 
@@ -165,7 +170,12 @@ mod eclipse_prevention_tests {
     /// Test connection flooding detection
     #[tokio::test]
     async fn test_connection_flooding_detection() {
-        let config = EclipsePreventionConfig::default();
+        let config = EclipsePreventionConfig {
+            max_subnet_percentage: 1.0,
+            max_inbound_percentage: 1.0,
+            require_pow_challenge: false,
+            ..Default::default()
+        };
         let system = EclipsePreventionSystem::new(config);
 
         let subnet_base = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0));

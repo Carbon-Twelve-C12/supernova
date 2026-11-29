@@ -87,12 +87,13 @@ pub struct TransactionPool {
 impl TransactionPool {
     /// Create a new transaction pool with given configuration
     pub fn new(config: MempoolConfig) -> Self {
+        let min_fee_rate = config.min_fee_rate;
         Self {
             transactions: DashMap::new(),
             spent_outputs: DashMap::new(),
             modification_lock: Mutex::new(()),
             config,
-            rate_limiter: Arc::new(MempoolRateLimiter::new()),
+            rate_limiter: Arc::new(MempoolRateLimiter::with_min_fee_rate(min_fee_rate)),
         }
     }
 

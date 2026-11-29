@@ -610,6 +610,12 @@ mod tests {
         let get_height = Arc::new(|| 0u64);
         let manager = BlockPropagationManager::new(tx, get_height);
 
+        // Register a peer so header-first propagation has a recipient
+        let capabilities = PeerCapabilities::default();
+        manager
+            .register_peer_capabilities(PeerId::random(), capabilities)
+            .await;
+
         let block = create_test_block(100);
         let mempool_txs = HashSet::new();
 

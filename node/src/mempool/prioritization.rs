@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn test_ancestor_limits() {
         let mut config = PrioritizationConfig::default();
-        config.max_ancestor_size = 2;
+        config.max_ancestor_size = 600; // bytes: fits 2 x 250B txs, rejects 3rd (750B >= 600B)
         let mut prioritizer = TransactionPrioritizer::new(config);
 
         // Create chain of transactions

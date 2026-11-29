@@ -149,6 +149,9 @@ pub struct MempoolRateLimiter {
     
     /// Global memory usage (atomic for lock-free access)
     global_memory_usage: Arc<AtomicUsize>,
+
+    /// Configured minimum fee rate (novas per byte)
+    min_fee_rate: u64,
     
     /// Statistics
     rejected_by_rate_limit: Arc<AtomicUsize>,
@@ -158,11 +161,17 @@ pub struct MempoolRateLimiter {
 }
 
 impl MempoolRateLimiter {
-    /// Create a new rate limiter
+    /// Create a new rate limiter with the default DoS minimum fee rate
     pub fn new() -> Self {
+        Self::with_min_fee_rate(MempoolDoSConfig::MIN_FEE_RATE)
+    }
+
+    /// Create a new rate limiter with an explicit minimum fee rate
+    pub fn with_min_fee_rate(min_fee_rate: u64) -> Self {
         Self {
             peer_limits: Arc::new(DashMap::new()),
             global_memory_usage: Arc::new(AtomicUsize::new(0)),
+            min_fee_rate,
             rejected_by_rate_limit: Arc::new(AtomicUsize::new(0)),
             rejected_by_memory: Arc::new(AtomicUsize::new(0)),
             rejected_by_size: Arc::new(AtomicUsize::new(0)),
@@ -242,9 +251,9 @@ impl MempoolRateLimiter {
         }
         
         // Check 3: Minimum fee rate
-        if fee_rate < MempoolDoSConfig::MIN_FEE_RATE {
+        if fee_rate < self.min_fee_rate {
             return Err(MempoolError::FeeTooLow {
-                required: MempoolDoSConfig::MIN_FEE_RATE,
+                required: self.min_fee_rate,
                 provided: fee_rate,
             });
         }

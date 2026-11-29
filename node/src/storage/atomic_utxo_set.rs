@@ -304,6 +304,7 @@ impl AtomicUtxoSet {
         // `write_to_wal`) so a corrupted or tampered WAL cannot present a
         // fabricated Vec length that forces a large/failing allocation
         // before any structural validation of the entry occurs.
+        let mut replayed = 0usize;
         loop {
             let mut len_bytes = [0u8; 4];
             match reader.read_exact(&mut len_bytes) {
@@ -329,9 +330,16 @@ impl AtomicUtxoSet {
                 Ok(tx) => {
                     // Apply the transaction
                     self.apply_transaction_internal(&tx)?;
+                    replayed += 1;
                 }
                 Err(_) => break, // Corrupted entry
             }
+        }
+
+        // Persist replayed state into the base snapshot before clearing the WAL
+        // so a second crash immediately after recovery never loses replayed entries.
+        if replayed > 0 {
+            self.write_snapshot_locked()?;
         }
 
         // Clear WAL after replay
@@ -423,11 +431,8 @@ impl AtomicUtxoSet {
             .lock()
             .map_err(|e| StorageError::LockPoisoned(format!("Transaction lock poisoned: {}", e)))?;
 
-        // Write to WAL for crash recovery
-        self.write_to_wal(&tx)?;
-
-        // Validate all inputs exist and aren't already spent
-        // With locks held, we have exclusive access - no other thread can modify these UTXOs
+        // Validate all inputs exist and aren't already spent BEFORE writing to WAL.
+        // With locks held, we have exclusive access - no other thread can modify these UTXOs.
         {
             let utxos = self.utxos.read().map_err(|e| {
                 StorageError::LockPoisoned(format!("UTXO read lock poisoned: {}", e))
@@ -437,37 +442,40 @@ impl AtomicUtxoSet {
             })?;
 
             for input in &tx.inputs {
-                // Check if UTXO exists
-                if !utxos.contains_key(input) {
+                // Check if already spent FIRST so double-spend attempts surface
+                // the explicit "UTXO already spent" error instead of "UTXO not found".
+                if spent.contains(input) {
                     return Err(StorageError::DatabaseError(format!(
-                        "UTXO not found: {:02x}{:02x}...:{}", 
-                        input.txid[0],
-                        input.txid[1],
-                        input.vout
+                        "UTXO already spent: {:02x}{:02x}...:{}",
+                        input.txid[0], input.txid[1], input.vout
                     )));
                 }
 
-                // Check if already spent
-                if spent.contains(input) {
+                // Check if UTXO exists
+                if !utxos.contains_key(input) {
                     return Err(StorageError::DatabaseError(format!(
-                        "UTXO already spent: {:02x}{:02x}...:{}", 
-                        input.txid[0],
-                        input.txid[1],
-                        input.vout
+                        "UTXO not found: {:02x}{:02x}...:{}",
+                        input.txid[0], input.txid[1], input.vout
                     )));
                 }
             }
         }
 
-        // Apply the transaction
+        // Append validated transaction to WAL for crash recovery.
+        // Do NOT clear the WAL here: entries must remain durable until `save()`
+        // persists the updated snapshot to disk, otherwise a crash before `save()`
+        // would resurrect spent UTXOs.
+        self.write_to_wal(&tx)?;
+
+        // Apply the transaction in memory
         self.apply_transaction_internal(&tx)?;
 
-        // Clear WAL entry after successful application
-        self.clear_wal()?;
-
         // Locks automatically released here when _utxo_locks and _tx_guard drop
-        debug!("Transaction applied successfully with {} inputs, {} outputs", 
-               tx.inputs.len(), tx.outputs.len());
+        debug!(
+            "Transaction applied successfully with {} inputs, {} outputs",
+            tx.inputs.len(),
+            tx.outputs.len()
+        );
 
         Ok(())
     }
@@ -594,8 +602,10 @@ impl AtomicUtxoSet {
         Ok(true)
     }
 
-    /// Save UTXO set to disk
-    pub fn save(&self) -> Result<(), StorageError> {
+    /// Persist the current in-memory UTXO snapshot to disk atomically.
+    /// Caller must ensure no concurrent `apply_transaction` is mutating `utxos`
+    /// (either by holding `tx_lock` or during single-threaded `load()`).
+    fn write_snapshot_locked(&self) -> Result<(), StorageError> {
         let utxos = self
             .utxos
             .read()
@@ -613,6 +623,19 @@ impl AtomicUtxoSet {
         std::fs::rename(&temp_path, &self.db_path)?;
 
         info!("Saved {} UTXOs to disk", utxos.len());
+
+        Ok(())
+    }
+
+    /// Save UTXO set to disk and truncate the WAL once the snapshot is durable.
+    pub fn save(&self) -> Result<(), StorageError> {
+        let _tx_guard = self
+            .tx_lock
+            .lock()
+            .map_err(|e| StorageError::LockPoisoned(format!("Transaction lock poisoned: {}", e)))?;
+
+        self.write_snapshot_locked()?;
+        self.clear_wal()?;
 
         Ok(())
     }

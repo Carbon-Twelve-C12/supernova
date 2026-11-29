@@ -407,8 +407,8 @@ mod tests {
         // Verify public key size (Dilithium5)
         assert_eq!(keypair.public_key.len(), 2592);
         
-        // Verify secret key size
-        assert_eq!(keypair.secret_key.len(), 4864);
+        // Verify secret key size (Dilithium5 / ML-DSA-87: 4896 bytes)
+        assert_eq!(keypair.secret_key.len(), 4896);
         
         // Verify address is valid
         assert!(keypair.address.to_string().starts_with("nova1"));
@@ -582,7 +582,8 @@ mod tests {
 
     #[test]
     fn test_watch_only_addresses() {
-        let keystore = Keystore::new();
+        let mut keystore = Keystore::new();
+        keystore.initialize("test_passphrase").unwrap();
         let watch_addr = "nova1qtest123456789".to_string();
         
         // Add watch-only address

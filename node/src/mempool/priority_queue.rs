@@ -586,12 +586,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate aging by updating created_at
+        // Simulate aging by updating created_at (10 hours = 600 min -> +6000 age bonus,
+        // overcoming the 5000-point fee difference between 10 and 15 novas/byte)
         {
             let mut lookup = queue.lookup.write().await;
             if let Some(entry) = lookup.get_mut(&tx1.hash()) {
-                entry.created_at = SystemTime::now() - Duration::from_secs(3600); // 1 hour ago
-                entry.age_minutes = 60;
+                entry.created_at = SystemTime::now() - Duration::from_secs(36000); // 10 hours ago
+                entry.age_minutes = 600;
                 entry.update_priority_score();
             }
         }
@@ -617,9 +618,9 @@ mod tests {
         let tx1 = create_test_transaction(100_000_000);
         let tx2 = create_test_transaction(200_000_000);
 
-        // tx1 has higher fee but tx2 is Lightning update
+        // tx1 has higher fee (14 -> 19,000) but tx2 is Lightning update (10 + 5,000 boost -> 20,000)
         queue
-            .add_transaction(Arc::clone(&tx1), 20, 50, false)
+            .add_transaction(Arc::clone(&tx1), 14, 50, false)
             .await
             .unwrap();
         queue

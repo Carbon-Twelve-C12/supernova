@@ -17,7 +17,7 @@ mod tests {
             ban_duration: Duration::from_secs(300),
             violations_before_ban: 3,
             global_rps: 100,
-            max_concurrent_connections: 50,
+            max_concurrent_connections: 100,
             circuit_breaker_enabled: true,
             circuit_breaker_threshold: 0.5,
             circuit_breaker_timeout: Duration::from_secs(30),

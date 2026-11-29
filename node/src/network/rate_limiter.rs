@@ -130,8 +130,11 @@ struct IpRateLimit {
     message_type_violations: HashMap<MessageType, usize>,
     /// Ban expiry time if banned
     banned_until: Option<Instant>,
-    /// Backoff expiry time (exponential backoff)
+    /// Backoff expiry time (exponential backoff for IP-level rate limits)
     backoff_until: Option<Instant>,
+    /// Per-message-type backoff expiry times so one message category doesn't
+    /// starve unrelated message categories on the same peer
+    message_type_backoff: HashMap<MessageType, Instant>,
     /// Last cleanup time
     last_cleanup: Instant,
 }
@@ -145,6 +148,7 @@ impl IpRateLimit {
             message_type_violations: HashMap::new(),
             banned_until: None,
             backoff_until: None,
+            message_type_backoff: HashMap::new(),
             last_cleanup: Instant::now(),
         }
     }
@@ -172,6 +176,25 @@ impl IpRateLimit {
     /// SECURITY FIX [P1-010]: Check if currently in backoff period
     fn is_in_backoff(&self) -> bool {
         self.backoff_until.map_or(false, |t| Instant::now() < t)
+    }
+
+    /// Check if a specific message type is currently in backoff
+    fn is_message_type_in_backoff(&self, msg_type: MessageType) -> bool {
+        self.message_type_backoff
+            .get(&msg_type)
+            .map_or(false, |&t| Instant::now() < t)
+    }
+
+    /// Clear expired ban and stale violation/backoff state so unbanned IPs can reconnect
+    fn clear_expired_ban(&mut self) {
+        if let Some(banned_until) = self.banned_until {
+            if Instant::now() >= banned_until {
+                self.banned_until = None;
+                self.backoff_until = None;
+                self.message_type_backoff.clear();
+                self.violations = 0;
+            }
+        }
     }
 
     /// Record a request
@@ -214,8 +237,10 @@ impl IpRateLimit {
     }
 
     /// SECURITY FIX [P1-010]: Calculate exponential backoff duration
+    /// First violation applies `base * 2^0 = base`, second `base * 2^1`, etc.
     fn calculate_backoff_duration(&self, base: Duration, max: Duration) -> Duration {
-        let multiplier = 1u64 << self.violations.min(10); // Cap at 2^10 = 1024
+        let exponent = self.violations.saturating_sub(1).min(10);
+        let multiplier = 1u64 << exponent; // Cap at 2^10 = 1024
         let backoff = base.as_secs()
             .checked_mul(multiplier)
             .unwrap_or(max.as_secs());
@@ -236,15 +261,22 @@ impl IpRateLimit {
         }
     }
 
-    /// SECURITY FIX [P1-010]: Record a message type violation
+    /// SECURITY FIX [P1-010]: Record a message type violation with per-type backoff
     fn record_message_type_violation(&mut self, msg_type: MessageType, config: &RateLimitConfig) {
         let violations = self.message_type_violations
             .entry(msg_type)
             .or_insert(0);
         *violations += 1;
-        
-        // Also increment total violations for backoff calculation
-        self.record_violation(config);
+
+        self.violations += 1;
+        if config.exponential_backoff_enabled {
+            let backoff = self.calculate_backoff_duration(
+                config.base_backoff_duration,
+                config.max_backoff_duration,
+            );
+            self.message_type_backoff
+                .insert(msg_type, Instant::now() + backoff);
+        }
     }
 }
 
@@ -427,15 +459,16 @@ impl NetworkRateLimiter {
         
         let limit = limits.entry(ip).or_insert_with(IpRateLimit::new);
 
-        // Check if banned - use if-let for safer extraction
+        // Check if banned - clear stale ban/backoff state once ban expires
+        limit.clear_expired_ban();
         if let Some(banned_until) = limit.banned_until {
             if Instant::now() < banned_until {
                 return Err(RateLimitError::IpBanned(ip, banned_until));
             }
         }
 
-        // Check if in backoff period
-        if limit.is_in_backoff() {
+        // Check if in IP-level or message-type backoff period
+        if limit.is_in_backoff() || limit.is_message_type_in_backoff(msg_type) {
             // Update metrics
             if let Ok(mut metrics) = self.metrics.write() {
                 metrics.rejected_requests += 1;
@@ -631,7 +664,8 @@ impl NetworkRateLimiter {
         })?;
         let limit = limits.entry(ip).or_insert_with(IpRateLimit::new);
 
-        // Check if banned - use if-let for safer extraction
+        // Check if banned - clear expired ban and stale backoff state
+        limit.clear_expired_ban();
         if let Some(banned_until) = limit.banned_until {
             if Instant::now() < banned_until {
                 return Err(RateLimitError::IpBanned(ip, banned_until));
@@ -643,9 +677,7 @@ impl NetworkRateLimiter {
         let count = limit.request_count(self.config.ip_window);
 
         if count >= self.config.per_ip_limit {
-            limit.violations += 1;
-            
-            // SECURITY FIX [P1-010]: Apply exponential backoff
+            // SECURITY FIX [P1-010]: Record violation once and apply exponential backoff
             limit.record_violation(&self.config);
             
             // Update metrics for backoff

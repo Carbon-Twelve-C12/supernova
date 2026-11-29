@@ -115,8 +115,10 @@ impl ChainLimitsTracker {
         // Calculate ancestor count and size
         let (ancestor_count, ancestor_size) = self.calculate_ancestors(parent_hashes);
 
-        // Check ancestor count limit
-        if ancestor_count > self.config.max_ancestors {
+        // Check ancestor count limit (including the new transaction itself:
+        // having `max_ancestors` existing ancestors would form a chain of
+        // `max_ancestors + 1` unconfirmed transactions).
+        if ancestor_count >= self.config.max_ancestors {
             warn!(
                 "Transaction {:02x}... has {} ancestors (limit: {})",
                 tx_hash[0], ancestor_count, self.config.max_ancestors

@@ -648,7 +648,14 @@ mod tests {
             std::process::id(),
             id
         ));
-        config.network.listen_addr = "/ip4/127.0.0.1/tcp/0".to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("Failed to bind ephemeral test port");
+        let port = listener
+            .local_addr()
+            .expect("Failed to read ephemeral test port")
+            .port();
+        drop(listener);
+        config.network.listen_addr = format!("/ip4/127.0.0.1/tcp/{}", port);
         Arc::new(
             Node::new(config)
                 .await

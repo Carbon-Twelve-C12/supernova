@@ -27,13 +27,31 @@ mod tests {
     // Helper Functions
     // =========================================================================
 
+    fn test_signing_keypair() -> &'static supernova_core::crypto::quantum::QuantumKeyPair {
+        use std::sync::OnceLock;
+        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+        static KEYPAIR: OnceLock<QuantumKeyPair> = OnceLock::new();
+        KEYPAIR.get_or_init(|| {
+            QuantumKeyPair::generate(QuantumParameters {
+                scheme: QuantumScheme::Dilithium,
+                security_level: 2,
+            })
+            .expect("test keypair generation")
+        })
+    }
+
     fn create_test_transaction(prev_hash: [u8; 32], value: u64) -> Transaction {
-        Transaction::new(
+        use supernova_core::types::transaction::SignatureSchemeType;
+        let mut tx = Transaction::new(
             1,
             vec![TransactionInput::new(prev_hash, 0, vec![], 0xffffffff)],
             vec![TransactionOutput::new(value, vec![0u8; 25])], // P2PKH-like output
             0,
-        )
+        );
+        let kp = test_signing_keypair();
+        tx.sign(&kp.secret_key, &kp.public_key, SignatureSchemeType::Dilithium, 2)
+            .expect("test tx signing");
+        tx
     }
 
     fn create_transaction_with_output_index(prev_hash: [u8; 32], output_index: u32, value: u64) -> Transaction {

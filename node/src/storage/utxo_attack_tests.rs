@@ -396,8 +396,8 @@ mod tests {
             final_count, final_value
         );
 
-        // Verify consistency
-        assert!(final_count <= 30); // Can't exceed total created
+        // Verify consistency: 20 initial UTXOs split into 2 outputs each (40) + 10 newly created = 50 max
+        assert!(final_count <= 50); // Can't exceed total outputs created
         assert!(final_value <= 4000); // Can't exceed total possible value
     }
 

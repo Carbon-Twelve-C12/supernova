@@ -21,8 +21,23 @@ use std::time::Duration;
 use node::mempool::{MempoolRateLimiter, MempoolDoSConfig, TransactionPool, MempoolConfig};
 use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
 
-/// Helper to create a test transaction with specific size
+/// Cached Dilithium2 keypair for signing mempool DoS test transactions
+fn test_signing_keypair() -> &'static supernova_core::crypto::quantum::QuantumKeyPair {
+    use std::sync::OnceLock;
+    use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+    static KEYPAIR: OnceLock<QuantumKeyPair> = OnceLock::new();
+    KEYPAIR.get_or_init(|| {
+        QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 2,
+        })
+        .expect("test keypair generation")
+    })
+}
+
+/// Helper to create a signed test transaction with specific size
 fn create_test_transaction(id: u8, size_bytes: usize) -> Transaction {
+    use supernova_core::types::transaction::SignatureSchemeType;
     let input = TransactionInput::new([id; 32], 0, vec![0; 64], 0);
     
     // Calculate how many bytes we need in output to reach desired size
@@ -30,7 +45,11 @@ fn create_test_transaction(id: u8, size_bytes: usize) -> Transaction {
     let script_size = size_bytes.saturating_sub(300);
     let output = TransactionOutput::new(1000, vec![0u8; script_size]);
     
-    Transaction::new(1, vec![input], vec![output], 0)
+    let mut tx = Transaction::new(1, vec![input], vec![output], 0);
+    let kp = test_signing_keypair();
+    tx.sign(&kp.secret_key, &kp.public_key, SignatureSchemeType::Dilithium, 2)
+        .expect("test tx signing");
+    tx
 }
 
 #[test]

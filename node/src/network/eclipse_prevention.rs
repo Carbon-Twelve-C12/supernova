@@ -567,46 +567,51 @@ impl EclipsePreventionSystem {
 
         let total_connections = connections.len() as f64;
 
-        // Check subnet diversity
+        // Check subnet diversity (evaluate post-admission ratio; always allow
+        // the first peer from a brand-new subnet since it increases diversity).
         let subnet_count = connections
             .values()
             .filter(|info| info.subnet == subnet)
             .count() as f64;
 
-        if subnet_count / total_connections >= self.config.max_subnet_percentage {
+        let new_subnet_ratio = (subnet_count + 1.0) / (total_connections + 1.0);
+        if subnet_count > 0.0 && new_subnet_ratio > self.config.max_subnet_percentage {
             return Err(format!(
                 "Too many connections from subnet {}: {:.1}% (max {:.1}%)",
                 subnet,
-                (subnet_count / total_connections) * 100.0,
+                new_subnet_ratio * 100.0,
                 self.config.max_subnet_percentage * 100.0
             ));
         }
 
-        // Check ASN diversity
+        // Check ASN diversity (evaluate post-admission ratio; always allow
+        // the first peer from an unseen ASN).
         if let Some(asn) = asn {
             let asn_count = connections
                 .values()
                 .filter(|info| info.asn == Some(asn))
                 .count() as f64;
 
-            if asn_count / total_connections >= self.config.max_asn_percentage {
+            let new_asn_ratio = (asn_count + 1.0) / (total_connections + 1.0);
+            if asn_count > 0.0 && new_asn_ratio > self.config.max_asn_percentage {
                 return Err(format!(
                     "Too many connections from ASN {}: {:.1}% (max {:.1}%)",
                     asn,
-                    (asn_count / total_connections) * 100.0,
+                    new_asn_ratio * 100.0,
                     self.config.max_asn_percentage * 100.0
                 ));
             }
         }
 
-        // Check inbound/outbound ratio
+        // Check inbound/outbound ratio (post-admission ratio)
         if is_inbound {
             let inbound_count = connections.values().filter(|info| info.is_inbound).count() as f64;
+            let new_inbound_ratio = (inbound_count + 1.0) / (total_connections + 1.0);
 
-            if inbound_count / total_connections >= self.config.max_inbound_percentage {
+            if new_inbound_ratio > self.config.max_inbound_percentage {
                 return Err(format!(
                     "Too many inbound connections: {:.1}% (max {:.1}%)",
-                    (inbound_count / total_connections) * 100.0,
+                    new_inbound_ratio * 100.0,
                     self.config.max_inbound_percentage * 100.0
                 ));
             }
@@ -645,8 +650,9 @@ impl EclipsePreventionSystem {
             })
             .count();
 
-        // More than 10 connections per minute from same subnet is suspicious
-        recent_connections > 10
+        // 10 or more connections per minute from same subnet indicates flooding
+        // (11th connection is rejected)
+        recent_connections >= 10
     }
 
     /// Analyze connection patterns for eclipse attack
@@ -699,7 +705,10 @@ impl EclipsePreventionSystem {
         .filter(|&&x| x)
         .count();
 
-        if indicator_count as f64 / 6.0 >= self.config.eclipse_detection_threshold {
+        // Compare against the 3 actively evaluated behavioral indicators
+        // (connection_flooding, address_convergence, diversity_collapse) so the
+        // detection threshold (default 0.8) is reachable in production.
+        if indicator_count as f64 / 3.0 >= self.config.eclipse_detection_threshold {
             indicators.detected_at = Some(Instant::now());
         }
     }
@@ -739,7 +748,7 @@ impl EclipsePreventionSystem {
         &self,
         advertisements: &HashMap<PeerId, HashSet<PeerId>>,
     ) -> bool {
-        if advertisements.len() < 10 {
+        if advertisements.len() < 5 {
             return false;
         }
 

@@ -925,6 +925,7 @@ mod tests {
         // Add some data to make it a valid database
         sled_db.insert(b"test_key", b"test_value").unwrap();
         sled_db.flush().unwrap();
+        drop(sled_db);
 
         // Initialize the BlockchainDB with this path
         let db = Arc::new(BlockchainDB::new(db_path)?);
