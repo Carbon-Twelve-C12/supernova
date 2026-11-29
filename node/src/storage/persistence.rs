@@ -1529,7 +1529,7 @@ impl ChainState {
                 }
             }
         }
-        for block in blocks_to_connect.iter() {
+        for block in blocks_to_apply.iter() {
             let height = block.height();
             for tx in block.transactions() {
                 if tx.is_coinbase() {
