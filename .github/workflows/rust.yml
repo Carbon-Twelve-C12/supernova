@@ -24,13 +24,13 @@ jobs:
     name: Test Suite
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
     - name: Rust cache
       uses: Swatinem/rust-cache@v2
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --workspace --verbose
     - name: Install cargo-tarpaulin
       uses: taiki-e/install-action@v2
       with:
@@ -38,7 +38,7 @@ jobs:
     - name: Generate code coverage
       run: cargo tarpaulin --verbose --workspace --timeout 120 --out Xml
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
+      uses: codecov/codecov-action@v4
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         fail_ci_if_error: false  # Don't fail if token is missing
@@ -47,7 +47,7 @@ jobs:
     name: Format Check
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
@@ -57,16 +57,26 @@ jobs:
     - name: Check formatting
       run: cargo fmt --all -- --check
 
+  formal-verification:
+    name: Formal Verification (everystate)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install everystate
+      run: npm install -g everystate
+    - name: Verify TLA+ specs, broken mutations, and conformance traces
+      run: ./scripts/verify-specs.sh --json
+
   build:
     name: Build
-    needs: [test, format]
+    needs: [test, format, formal-verification]
     runs-on: ubuntu-latest
     strategy:
       matrix:
         # Only build for native architecture for now
         target: [x86_64-unknown-linux-gnu]
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
@@ -74,9 +84,9 @@ jobs:
     - name: Rust cache
       uses: Swatinem/rust-cache@v2
     - name: Build
-      run: cargo build --release --target ${{ matrix.target }}
+      run: cargo build --workspace --release --target ${{ matrix.target }}
     - name: Upload artifacts
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: rust-binaries-${{ matrix.target }}
         path: target/${{ matrix.target }}/release/ 

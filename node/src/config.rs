@@ -521,7 +521,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen_addr: "/ip4/0.0.0.0/tcp/8000".to_string(),
-            max_peers: 50,
+            max_peers: 160,
             bootstrap_nodes: vec![],
             peer_ping_interval: Duration::from_secs(20), // Faster pings for 2.5-min blocks
             max_outbound_connections: 32,                // More connections for faster propagation
@@ -1213,6 +1213,15 @@ mod port_conflict_tests {
         // tests exercise the port logic, not the peer-cap logic.
         cfg.network.max_peers = 200;
         cfg
+    }
+
+    /// Baseline sanity: NetworkConfig::default() must pass its own
+    /// validation without requiring manual max_peers overrides.
+    #[test]
+    fn default_network_config_validates() {
+        NetworkConfig::default()
+            .validate()
+            .expect("NetworkConfig::default() must pass validate()");
     }
 
     /// Baseline sanity: the default distinct ports (p2p 8000, api 8080,

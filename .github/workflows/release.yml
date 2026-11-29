@@ -73,7 +73,7 @@ jobs:
             os: ubuntu-latest
             cross: true
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-14
             cross: false
           - target: aarch64-apple-darwin
             os: macos-14
@@ -97,10 +97,12 @@ jobs:
       - name: Build release binaries
         run: |
           set -euo pipefail
+          # Build production binaries with default features only (never --all-features,
+          # which would enable mock-oracle / testnet dev code in mainnet releases).
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }} --all-features
+            cross build --workspace --release --target ${{ matrix.target }}
           else
-            cargo build --release --target ${{ matrix.target }} --all-features
+            cargo build --workspace --release --target ${{ matrix.target }}
           fi
 
       - name: Package archive

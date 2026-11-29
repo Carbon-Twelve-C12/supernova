@@ -4,13 +4,21 @@ on:
   push:
     branches: [ main, develop ]
     paths:
+      - 'Dockerfile'
       - 'docker/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '**.rs'
       - '.github/workflows/docker-image.yml'
     tags: [ 'v*' ]
   pull_request:
     branches: [ main, develop ]
     paths:
+      - 'Dockerfile'
       - 'docker/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '**.rs'
       - '.github/workflows/docker-image.yml'
   workflow_dispatch:
 
@@ -98,7 +106,7 @@ jobs:
         uses: peter-evans/dockerhub-description@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: carbon-twelve-c12/supernova
           short-description: "Supernova Blockchain Node - A production-grade PoW blockchain implementation in Rust"
           readme-filepath: ./docker/README.md

@@ -1,41 +1,33 @@
 /**
- * SuperNova Environmental Dashboard
- * JavaScript for data fetching and visualization
+ * Supernova Environmental Dashboard
+ * Data visualization, interactive terminal commands, and XSS-safe DOM updates.
  */
 
-// Configuration
-const API_ENDPOINT = 'http://localhost:8000/api';
-const UPDATE_INTERVAL = 60000; // 1 minute
-const DEBUG_MODE = false;
+const UPDATE_INTERVAL = 60000;
 
-// Charts
-let emissionsChart;
-let treasuryChart;
-let hardwareChart;
-let energySourcesChart;
-
-// Dashboard state
 const dashboardState = {
     emissions: {
         total: 0,
+        change: 0,
         byCountry: {},
         history: []
     },
     miners: [],
     treasury: {
         balance: 0,
+        change: 0,
         recAllocation: 75,
         offsetAllocation: 15,
         researchAllocation: 5,
         communityAllocation: 5
     },
     hardware: {},
-    energySources: {}
+    timeframe: 'daily',
+    searchQuery: '',
+    verifiedOnly: false
 };
 
-// Emissions factors database
 const emissionsFactors = {
-    // Sample of key countries - this would be expanded with the complete dataset
     USA: { iea2021: 366.5, ifi2020: 416, watttime: 1136 },
     CHN: { iea2021: 446.3, ifi2020: 899 },
     RUS: { iea2020: 359, ifi2020: 476 },
@@ -53,7 +45,6 @@ const emissionsFactors = {
     SWE: { iea2021: 14.4, ifi2020: 68, watttime: 1724 }
 };
 
-// Hardware efficiency data in J/TH (Joules per TeraHash)
 const hardwareEfficiency = {
     'Antminer S19 Pro': 29.5,
     'Antminer S19 XP': 21.5,
@@ -64,251 +55,266 @@ const hardwareEfficiency = {
     'Custom ASIC': 24.0
 };
 
-// Chart instances
 let charts = {};
-
-let chartInstances = {};
 let refreshTimer = null;
 
-// DOM Elements
+function getFormattedTime() {
+    return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function showError(msg) {
+    const el = document.getElementById('error-message');
+    const txt = document.getElementById('error-text');
+    if (txt) txt.textContent = msg;
+    if (el) el.classList.add('visible');
+}
+
+function hideError() {
+    const el = document.getElementById('error-message');
+    if (el) el.classList.remove('visible');
+}
+
+function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    try { localStorage.setItem('sn-env-theme', theme); } catch (_) {}
+    const btn = document.getElementById('themeToggle');
+    if (btn) btn.textContent = theme === 'dark' ? '☀ Light' : '☾ Dark';
+    updateChartTheme(theme);
+}
+
+function updateChartTheme(theme) {
+    if (typeof Chart === 'undefined') return;
+    const textColor = theme === 'dark' ? '#98a2b3' : '#475569';
+    const gridColor = theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.07)';
+    Object.values(charts).forEach(ch => {
+        if (!ch || !ch.options) return;
+        if (ch.options.plugins?.legend?.labels) {
+            ch.options.plugins.legend.labels.color = textColor;
+        }
+        if (ch.options.scales) {
+            Object.values(ch.options.scales).forEach(scale => {
+                if (scale.ticks) scale.ticks.color = textColor;
+                if (scale.grid) scale.grid.color = gridColor;
+                if (scale.title) scale.title.color = textColor;
+            });
+        }
+        ch.update();
+    });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
-    // Initialize UI
+    const savedTheme = (() => { try { return localStorage.getItem('sn-env-theme'); } catch (_) { return null; } })();
+    applyTheme(savedTheme || 'dark');
+
     initializeUI();
-    
-    // Initial data fetch
     fetchDashboardData();
-    
-    // Setup periodic refresh
     refreshTimer = setInterval(fetchDashboardData, UPDATE_INTERVAL);
-    
-    // Event listeners
-    document.getElementById('refreshButton').addEventListener('click', manualRefresh);
-    document.getElementById('debugToggle').addEventListener('change', toggleDebugMode);
-    
-    // Chart tab events
-    document.getElementById('dailyTab').addEventListener('click', (e) => {
-        e.preventDefault();
-        activateTab('dailyTab');
-        updateEmissionsChart('daily');
+
+    document.getElementById('refreshButton')?.addEventListener('click', manualRefresh);
+    document.getElementById('debugToggle')?.addEventListener('change', toggleDebugMode);
+    document.getElementById('dismissErrorBtn')?.addEventListener('click', hideError);
+    document.getElementById('themeToggle')?.addEventListener('click', () => {
+        const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        applyTheme(next);
     });
-    
-    document.getElementById('weeklyTab').addEventListener('click', (e) => {
-        e.preventDefault();
-        activateTab('weeklyTab');
-        updateEmissionsChart('weekly');
+
+    document.getElementById('dailyTab')?.addEventListener('click', () => setTimeframe('daily'));
+    document.getElementById('weeklyTab')?.addEventListener('click', () => setTimeframe('weekly'));
+    document.getElementById('monthlyTab')?.addEventListener('click', () => setTimeframe('monthly'));
+
+    document.getElementById('show-verified-only')?.addEventListener('change', (e) => {
+        dashboardState.verifiedOnly = e.target.checked;
+        updateMinersTable(dashboardState.miners, dashboardState.verifiedOnly, dashboardState.searchQuery);
     });
-    
-    document.getElementById('monthlyTab').addEventListener('click', (e) => {
-        e.preventDefault();
-        activateTab('monthlyTab');
-        updateEmissionsChart('monthly');
+
+    document.getElementById('minerSearch')?.addEventListener('input', (e) => {
+        dashboardState.searchQuery = e.target.value;
+        updateMinersTable(dashboardState.miners, dashboardState.verifiedOnly, dashboardState.searchQuery);
     });
-    
-    // Toggle verified-only miners
-    document.getElementById('show-verified-only').addEventListener('change', (e) => {
-        updateMinersTable(dashboardState.miners, e.target.checked);
+
+    // Interactive terminal prompt
+    document.getElementById('terminalForm')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const input = document.getElementById('terminalInput');
+        if (!input) return;
+        runCommand(input.value);
+        input.value = '';
+    });
+
+    document.querySelectorAll('.chip[data-cmd]').forEach(chip => {
+        chip.addEventListener('click', () => runCommand(chip.dataset.cmd));
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        if (e.key === '/') {
+            e.preventDefault();
+            document.getElementById('terminalInput')?.focus();
+        }
     });
 });
 
-/**
- * Initialize the UI components
- */
 function initializeUI() {
-    // Set initial values
-    document.getElementById('lastUpdatedTime').textContent = getFormattedTime();
-    
-    // For demonstration, we'll use simulated data
+    const ts = document.getElementById('lastUpdatedTime');
+    if (ts) ts.textContent = getFormattedTime();
     initializeCharts();
-    
-    // Hide loading overlay after initialization
-    setTimeout(() => {
-        document.getElementById('loadingOverlay').style.display = 'none';
-    }, 1500);
 }
 
-/**
- * Initialize charts with empty data
- */
 function initializeCharts() {
-    // Emissions chart
-    charts.emissions = new Chart(
-        document.getElementById('emissions-chart').getContext('2d'),
-        {
+    if (typeof Chart === 'undefined') return;
+    const isDark = document.documentElement.getAttribute('data-theme') !== 'light';
+    const textColor = isDark ? '#98a2b3' : '#475569';
+    const gridColor = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(15,23,42,0.07)';
+    const monoFont = { family: 'ui-monospace, JetBrains Mono, monospace', size: 11 };
+
+    const emissionsCtx = document.getElementById('emissions-chart')?.getContext('2d');
+    if (emissionsCtx) {
+        charts.emissions = new Chart(emissionsCtx, {
             type: 'line',
             data: {
-                labels: generateTimeLabels(12),
+                labels: generateTimeLabels(12, 'daily'),
                 datasets: [{
                     label: 'Carbon Emissions (tCO2e)',
                     data: generateRandomData(12, 500, 1000),
-                    borderColor: '#ffc107',
-                    backgroundColor: 'rgba(255, 193, 7, 0.2)',
-                    tension: 0.4,
+                    borderColor: '#10b981',
+                    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                    borderWidth: 2,
+                    pointRadius: 2.5,
+                    pointHoverRadius: 5,
+                    tension: 0.35,
                     fill: true
                 }]
             },
             options: {
                 responsive: true,
+                maintainAspectRatio: false,
                 plugins: {
-                    legend: {
-                        position: 'top',
-                    }
+                    legend: { labels: { color: textColor, font: monoFont } }
                 },
                 scales: {
                     y: {
                         beginAtZero: true,
-                        title: {
-                            display: true,
-                            text: 'Metric Tons CO2e'
-                        }
+                        ticks: { color: textColor, font: monoFont },
+                        grid: { color: gridColor }
                     },
                     x: {
-                        title: {
-                            display: true,
-                            text: 'Time'
-                        }
+                        ticks: { color: textColor, font: monoFont },
+                        grid: { color: gridColor }
                     }
                 }
             }
-        }
-    );
-    
-    // Treasury allocation chart
-    charts.treasury = new Chart(
-        document.getElementById('treasury-chart').getContext('2d'),
-        {
+        });
+    }
+
+    const treasuryCtx = document.getElementById('treasury-chart')?.getContext('2d');
+    if (treasuryCtx) {
+        charts.treasury = new Chart(treasuryCtx, {
             type: 'doughnut',
             data: {
                 labels: ['RECs', 'Carbon Offsets', 'Research', 'Community'],
                 datasets: [{
                     data: [75, 15, 5, 5],
-                    backgroundColor: [
-                        'rgba(40, 167, 69, 0.8)',
-                        'rgba(255, 193, 7, 0.8)',
-                        'rgba(13, 110, 253, 0.8)',
-                        'rgba(108, 117, 125, 0.8)'
-                    ],
-                    borderWidth: 1
+                    backgroundColor: ['#10b981', '#f59e0b', '#22d3ee', '#a78bfa'],
+                    borderColor: 'transparent',
+                    hoverOffset: 6
                 }]
             },
             options: {
                 responsive: true,
+                maintainAspectRatio: false,
+                cutout: '68%',
                 plugins: {
-                    legend: {
-                        position: 'right',
-                    }
+                    legend: { position: 'right', labels: { color: textColor, font: monoFont, boxWidth: 12 } }
                 }
             }
-        }
-    );
-    
-    // Hardware distribution chart
-    charts.hardware = new Chart(
-        document.getElementById('hardware-chart').getContext('2d'),
-        {
+        });
+    }
+
+    const hardwareCtx = document.getElementById('hardware-chart')?.getContext('2d');
+    if (hardwareCtx) {
+        charts.hardware = new Chart(hardwareCtx, {
             type: 'bar',
             data: {
                 labels: Object.keys(hardwareEfficiency),
                 datasets: [{
-                    label: 'Miners Count',
+                    label: 'Miners',
                     data: generateRandomData(Object.keys(hardwareEfficiency).length, 5, 50),
-                    backgroundColor: 'rgba(13, 110, 253, 0.8)'
+                    backgroundColor: 'rgba(34, 211, 238, 0.72)',
+                    borderRadius: 4
                 }]
             },
             options: {
                 indexAxis: 'y',
                 responsive: true,
-                plugins: {
-                    legend: {
-                        display: false,
-                    }
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: {
+                    x: { ticks: { color: textColor, font: monoFont }, grid: { color: gridColor } },
+                    y: { ticks: { color: textColor, font: monoFont }, grid: { display: false } }
                 }
             }
-        }
-    );
-    
-    // Energy sources chart
-    charts.energy = new Chart(
-        document.getElementById('energy-chart').getContext('2d'),
-        {
-            type: 'pie',
+        });
+    }
+
+    const energyCtx = document.getElementById('energy-chart')?.getContext('2d');
+    if (energyCtx) {
+        charts.energy = new Chart(energyCtx, {
+            type: 'doughnut',
             data: {
-                labels: ['Solar', 'Hydro', 'Wind', 'Nuclear', 'Natural Gas', 'Coal', 'Other'],
+                labels: ['Solar', 'Hydro', 'Wind', 'Geothermal', 'Mixed Renewables', 'Mixed Grid'],
                 datasets: [{
-                    data: [20, 25, 15, 10, 15, 10, 5],
-                    backgroundColor: [
-                        '#ffc107', // Solar - yellow
-                        '#0dcaf0', // Hydro - blue
-                        '#20c997', // Wind - teal
-                        '#6c757d', // Nuclear - gray
-                        '#0d6efd', // Natural Gas - blue
-                        '#212529', // Coal - dark
-                        '#fd7e14'  // Other - orange
-                    ]
+                    data: [22, 26, 18, 8, 16, 10],
+                    backgroundColor: ['#f59e0b', '#22d3ee', '#10b981', '#a78bfa', '#34d399', '#64748b'],
+                    borderColor: 'transparent'
                 }]
             },
             options: {
                 responsive: true,
+                maintainAspectRatio: false,
+                cutout: '62%',
                 plugins: {
-                    legend: {
-                        position: 'right',
-                    }
+                    legend: { position: 'right', labels: { color: textColor, font: monoFont, boxWidth: 12 } }
                 }
             }
-        }
-    );
+        });
+    }
 }
 
-/**
- * Fetch dashboard data from the API
- * For MVP, we're using simulated data
- */
 function fetchDashboardData() {
-    // Show loading overlay
-    document.getElementById('loading-overlay').style.display = 'flex';
-    
-    // Simulate API calls
+    const overlay = document.getElementById('loading-overlay');
+    if (overlay) overlay.style.display = 'flex';
+
     Promise.all([
         simulateFetchEmissionsData(),
         simulateFetchMinerData(),
         simulateFetchTreasuryData(),
         simulateFetchHardwareData()
     ])
-    .then(([emissions, miners, treasury, hardware]) => {
-        // Update dashboard state
-        dashboardState.emissions = emissions;
-        dashboardState.miners = miners;
-        dashboardState.treasury = treasury;
-        dashboardState.hardware = hardware;
-        
-        // Update UI components
-        updateDashboardUI();
-        
-        // Hide loading overlay
-        document.getElementById('loading-overlay').style.display = 'none';
-    })
-    .catch(error => {
-        console.error('Error fetching data:', error);
-        
-        // Show error toast
-        const toast = new bootstrap.Toast(document.getElementById('error-message'));
-        document.getElementById('error-text').textContent = 'Error loading dashboard data';
-        toast.show();
-        
-        // Hide loading overlay
-        document.getElementById('loading-overlay').style.display = 'none';
-    });
+        .then(([emissions, miners, treasury, hardware]) => {
+            dashboardState.emissions = emissions;
+            dashboardState.miners = miners;
+            dashboardState.treasury = treasury;
+            dashboardState.hardware = hardware;
+
+            updateDashboardUI();
+            const ts = document.getElementById('lastUpdatedTime');
+            if (ts) ts.textContent = getFormattedTime();
+            const debugToggle = document.getElementById('debugToggle');
+            if (debugToggle?.checked) renderDebugPanel();
+        })
+        .catch(() => showError('Failed to load environmental dashboard telemetry'))
+        .finally(() => {
+            if (overlay) overlay.style.display = 'none';
+        });
 }
 
-/**
- * Simulate fetching emissions data
- */
 function simulateFetchEmissionsData() {
     return new Promise(resolve => {
         setTimeout(() => {
             const totalEmissions = Math.round(Math.random() * 500 + 800);
-            const data = {
+            resolve({
                 total: totalEmissions,
-                change: Math.round((Math.random() * 20) - 10), // -10% to +10%
+                change: Math.round((Math.random() * 20) - 10),
                 byCountry: {
                     USA: Math.round(totalEmissions * 0.3),
                     CHN: Math.round(totalEmissions * 0.25),
@@ -317,28 +323,22 @@ function simulateFetchEmissionsData() {
                     GBR: Math.round(totalEmissions * 0.05),
                     Other: Math.round(totalEmissions * 0.15)
                 },
-                history: generateRandomData(12, totalEmissions * 0.8, totalEmissions * 1.2)
-            };
-            resolve(data);
-        }, 300);
+                history: generateRandomData(12, Math.round(totalEmissions * 0.8), Math.round(totalEmissions * 1.2))
+            });
+        }, 200);
     });
 }
 
-/**
- * Simulate fetching miner data
- */
 function simulateFetchMinerData() {
     return new Promise(resolve => {
         setTimeout(() => {
-            const minerCount = 25;
             const miners = [];
-            
-            for (let i = 0; i < minerCount; i++) {
+            for (let i = 0; i < 25; i++) {
                 const country = getRandomKey(emissionsFactors);
                 const hardware = getRandomKey(hardwareEfficiency);
-                const renewablePercentage = Math.random() > 0.5 ? Math.round(Math.random() * 100) : 0;
+                const renewablePercentage = Math.random() > 0.35 ? Math.round(Math.random() * 100) : 0;
                 const isREC = renewablePercentage > 0 && Math.random() > 0.3;
-                
+
                 let status;
                 if (renewablePercentage > 80) {
                     status = Math.random() > 0.2 ? 'Verified' : 'Pending';
@@ -347,12 +347,12 @@ function simulateFetchMinerData() {
                 } else {
                     status = Math.random() > 0.7 ? 'Pending' : 'None';
                 }
-                
+
                 const energySource = getEnergySourceFromRenewable(renewablePercentage);
                 const footprint = calculateFootprint(hardware, country, renewablePercentage);
-                
+
                 miners.push({
-                    id: `miner_${i}_${Math.random().toString(36).substring(2, 7)}`,
+                    id: `miner_${String(i).padStart(2, '0')}_${Math.random().toString(36).substring(2, 7)}`,
                     country,
                     hardware,
                     energySource,
@@ -363,102 +363,84 @@ function simulateFetchMinerData() {
                     feeDiscount: calculateFeeDiscount(renewablePercentage, isREC, status)
                 });
             }
-            
-            // Sort by renewable percentage (high to low)
             miners.sort((a, b) => b.renewablePercentage - a.renewablePercentage);
-            
             resolve(miners);
-        }, 300);
+        }, 200);
     });
 }
 
-/**
- * Simulate fetching treasury data
- */
 function simulateFetchTreasuryData() {
     return new Promise(resolve => {
         setTimeout(() => {
             const balance = (Math.random() * 0.5 + 0.1).toFixed(4);
-            const data = {
+            resolve({
                 balance,
-                change: Math.round((Math.random() * 30) - 5), // -5% to +25%
+                change: Math.round((Math.random() * 30) - 5),
                 recAllocation: 75,
                 offsetAllocation: 15,
                 researchAllocation: 5,
                 communityAllocation: 5,
-                recPurchased: (balance * 0.75 * 0.8).toFixed(4), // 80% of allocation used
-                offsetPurchased: (balance * 0.15 * 0.7).toFixed(4) // 70% of allocation used
-            };
-            resolve(data);
-        }, 300);
+                recPurchased: (balance * 0.75 * 0.8).toFixed(4),
+                offsetPurchased: (balance * 0.15 * 0.7).toFixed(4)
+            });
+        }, 200);
     });
 }
 
-/**
- * Simulate fetching hardware data
- */
 function simulateFetchHardwareData() {
     return new Promise(resolve => {
         setTimeout(() => {
             const data = {};
-            const hwKeys = Object.keys(hardwareEfficiency);
-            
-            hwKeys.forEach(hw => {
+            Object.keys(hardwareEfficiency).forEach(hw => {
                 data[hw] = Math.floor(Math.random() * 50) + 5;
             });
-            
             resolve(data);
-        }, 300);
+        }, 200);
     });
 }
 
-/**
- * Update all dashboard UI components
- */
 function updateDashboardUI() {
-    // Update summary cards
     document.getElementById('total-energy').textContent = `${Math.round(dashboardState.emissions.total * 1.5)} MWh`;
-    document.getElementById('energy-change').textContent = 
+    document.getElementById('energy-change').textContent =
         `${dashboardState.emissions.change > 0 ? '+' : ''}${dashboardState.emissions.change}%`;
-    
+
     const renewablePercentage = calculateNetworkRenewablePercentage(dashboardState.miners);
     document.getElementById('renewable-percentage').textContent = `${renewablePercentage}%`;
-    document.getElementById('renewable-change').textContent = 
-        `${Math.round((Math.random() * 10) - 2)}%`;
-    
+    const renDelta = Math.round((Math.random() * 10) - 2);
+    document.getElementById('renewable-change').textContent = `${renDelta > 0 ? '+' : ''}${renDelta}%`;
+
     document.getElementById('total-emissions').textContent = `${dashboardState.emissions.total} tCO2e`;
-    document.getElementById('emissions-change').textContent = 
+    document.getElementById('emissions-change').textContent =
         `${dashboardState.emissions.change > 0 ? '+' : ''}${dashboardState.emissions.change}%`;
-    
+
     document.getElementById('treasury-balance').textContent = `${dashboardState.treasury.balance} SNV`;
-    document.getElementById('treasury-change').textContent = 
+    document.getElementById('treasury-change').textContent =
         `${dashboardState.treasury.change > 0 ? '+' : ''}${dashboardState.treasury.change}%`;
-    
-    // Update charts
-    updateEmissionsChart();
+
+    updateEmissionsChart(dashboardState.timeframe);
     updateTreasuryChart();
     updateHardwareChart();
     updateEnergyChart();
-    
-    // Update miners table
-    updateMinersTable(dashboardState.miners, false);
-    
-    // Update treasury allocations
+    updateMinersTable(dashboardState.miners, dashboardState.verifiedOnly, dashboardState.searchQuery);
     updateTreasuryAllocations();
 }
 
-/**
- * Update emissions chart
- */
-function updateEmissionsChart() {
-    charts.emissions.data.datasets[0].data = dashboardState.emissions.history;
+function setTimeframe(tf) {
+    dashboardState.timeframe = tf;
+    activateTab(tf + 'Tab');
+    updateEmissionsChart(tf);
+}
+
+function updateEmissionsChart(timeframe = 'daily') {
+    if (!charts.emissions) return;
+    const multiplier = timeframe === 'monthly' ? 30 : timeframe === 'weekly' ? 7 : 1;
+    charts.emissions.data.labels = generateTimeLabels(12, timeframe);
+    charts.emissions.data.datasets[0].data = dashboardState.emissions.history.map(v => Math.round(v * multiplier));
     charts.emissions.update();
 }
 
-/**
- * Update treasury chart
- */
 function updateTreasuryChart() {
+    if (!charts.treasury) return;
     charts.treasury.data.datasets[0].data = [
         dashboardState.treasury.recAllocation,
         dashboardState.treasury.offsetAllocation,
@@ -468,141 +450,122 @@ function updateTreasuryChart() {
     charts.treasury.update();
 }
 
-/**
- * Update hardware chart
- */
 function updateHardwareChart() {
-    const hwLabels = [];
-    const hwData = [];
-    
-    for (const [hw, count] of Object.entries(dashboardState.hardware)) {
-        hwLabels.push(hw);
-        hwData.push(count);
-    }
-    
-    charts.hardware.data.labels = hwLabels;
-    charts.hardware.data.datasets[0].data = hwData;
+    if (!charts.hardware) return;
+    charts.hardware.data.labels = Object.keys(dashboardState.hardware);
+    charts.hardware.data.datasets[0].data = Object.values(dashboardState.hardware);
     charts.hardware.update();
 }
 
-/**
- * Update energy sources chart
- */
 function updateEnergyChart() {
-    // Calculate energy sources from miners
+    if (!charts.energy) return;
     const sources = {};
-    
     dashboardState.miners.forEach(miner => {
-        if (!sources[miner.energySource]) {
-            sources[miner.energySource] = 0;
-        }
-        sources[miner.energySource]++;
+        sources[miner.energySource] = (sources[miner.energySource] || 0) + 1;
     });
-    
-    const sourceLabels = [];
-    const sourceData = [];
-    
-    for (const [source, count] of Object.entries(sources)) {
-        sourceLabels.push(source);
-        sourceData.push(count);
-    }
-    
-    charts.energy.data.labels = sourceLabels;
-    charts.energy.data.datasets[0].data = sourceData;
+    charts.energy.data.labels = Object.keys(sources);
+    charts.energy.data.datasets[0].data = Object.values(sources);
     charts.energy.update();
 }
 
-/**
- * Update miners table
- */
-function updateMinersTable(miners, verifiedOnly) {
+function createPill(text, variant) {
+    const span = document.createElement('span');
+    span.className = 'pill' + (variant ? ' pill--' + variant : '');
+    span.textContent = text;
+    return span;
+}
+
+function updateMinersTable(miners, verifiedOnly, query = '') {
     const tableBody = document.getElementById('miners-table-body');
-    tableBody.innerHTML = '';
-    
-    const filteredMiners = verifiedOnly 
-        ? miners.filter(m => m.status === 'Verified') 
-        : miners;
-    
-    filteredMiners.forEach(miner => {
-        // Create badge for verification status
-        let statusBadge;
-        switch (miner.status) {
-            case 'Verified':
-                statusBadge = '<span class="badge bg-success">Verified</span>';
-                break;
-            case 'Pending':
-                statusBadge = '<span class="badge bg-warning text-dark">Pending</span>';
-                break;
-            case 'None':
-            default:
-                statusBadge = '<span class="badge bg-secondary">None</span>';
-        }
-        
-        // Create badge for REC/offset
-        let energyBadge = '';
+    if (!tableBody) return;
+    tableBody.replaceChildren();
+
+    const q = query.trim().toLowerCase();
+    const filtered = miners.filter(m => {
+        if (verifiedOnly && m.status !== 'Verified') return false;
+        if (!q) return true;
+        return m.id.toLowerCase().includes(q)
+            || m.hardware.toLowerCase().includes(q)
+            || m.energySource.toLowerCase().includes(q)
+            || m.country.toLowerCase().includes(q);
+    });
+
+    if (!filtered.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 7;
+        td.style.cssText = 'text-align:center;color:var(--sn-text-muted);font-family:var(--sn-font-mono);padding:1.5rem;';
+        td.textContent = 'No miners match the active filter.';
+        tr.appendChild(td);
+        tableBody.appendChild(tr);
+        return;
+    }
+
+    filtered.forEach(miner => {
+        const tr = document.createElement('tr');
+
+        const idTd = document.createElement('td');
+        idTd.className = 'mono';
+        idTd.textContent = miner.id;
+
+        const hwTd = document.createElement('td');
+        hwTd.textContent = miner.hardware;
+
+        const srcTd = document.createElement('td');
+        srcTd.textContent = miner.energySource + ' ';
         if (miner.renewablePercentage > 0) {
-            energyBadge = miner.isREC 
-                ? '<span class="badge bg-success ms-1">REC</span>' 
-                : '<span class="badge bg-info ms-1">Offset</span>';
+            srcTd.appendChild(createPill(miner.isREC ? 'REC' : 'Offset', miner.isREC ? 'emerald' : 'cyan'));
         }
-        
-        const row = document.createElement('tr');
-        row.innerHTML = `
-            <td><small>${miner.id.substring(0, 10)}</small></td>
-            <td>${miner.hardware}</td>
-            <td>${miner.energySource} ${energyBadge}</td>
-            <td>${miner.renewablePercentage}%</td>
-            <td>${miner.carbonFootprint} kg</td>
-            <td>${statusBadge}</td>
-            <td>${miner.feeDiscount}%</td>
-        `;
-        
-        tableBody.appendChild(row);
+
+        const renTd = document.createElement('td');
+        renTd.className = 'mono';
+        renTd.textContent = `${miner.renewablePercentage}%`;
+
+        const fpTd = document.createElement('td');
+        fpTd.className = 'mono';
+        fpTd.textContent = `${miner.carbonFootprint} kg`;
+
+        const stTd = document.createElement('td');
+        const variant = miner.status === 'Verified' ? 'emerald' : miner.status === 'Pending' ? 'amber' : '';
+        stTd.appendChild(createPill(miner.status, variant));
+
+        const discTd = document.createElement('td');
+        discTd.className = 'mono';
+        discTd.textContent = `${miner.feeDiscount}%`;
+
+        tr.append(idTd, hwTd, srcTd, renTd, fpTd, stTd, discTd);
+        tableBody.appendChild(tr);
     });
 }
 
-/**
- * Update treasury allocations
- */
 function updateTreasuryAllocations() {
-    // Update progress bars
-    document.getElementById('rec-progress').style.width = `${dashboardState.treasury.recAllocation}%`;
-    document.getElementById('rec-progress').textContent = `${dashboardState.treasury.recAllocation}%`;
-    
-    document.getElementById('offset-progress').style.width = `${dashboardState.treasury.offsetAllocation}%`;
-    document.getElementById('offset-progress').textContent = `${dashboardState.treasury.offsetAllocation}%`;
-    
-    document.getElementById('research-progress').style.width = `${dashboardState.treasury.researchAllocation}%`;
-    document.getElementById('research-progress').textContent = `${dashboardState.treasury.researchAllocation}%`;
-    
-    document.getElementById('community-progress').style.width = `${dashboardState.treasury.communityAllocation}%`;
-    document.getElementById('community-progress').textContent = `${dashboardState.treasury.communityAllocation}%`;
+    const pairs = [
+        ['rec-progress', 'rec-label', dashboardState.treasury.recAllocation],
+        ['offset-progress', 'offset-label', dashboardState.treasury.offsetAllocation],
+        ['research-progress', 'research-label', dashboardState.treasury.researchAllocation],
+        ['community-progress', 'community-label', dashboardState.treasury.communityAllocation]
+    ];
+    pairs.forEach(([barId, lblId, val]) => {
+        const bar = document.getElementById(barId);
+        const lbl = document.getElementById(lblId);
+        if (bar) { bar.style.width = `${val}%`; bar.textContent = `${val}%`; }
+        if (lbl) lbl.textContent = `${val}%`;
+    });
 }
 
-/**
- * Calculate network-wide renewable percentage
- */
 function calculateNetworkRenewablePercentage(miners) {
     if (!miners.length) return 0;
-    
     let totalHashrate = 0;
     let renewableHashrate = 0;
-    
     miners.forEach(miner => {
-        // Estimate hashrate based on hardware type
         const hashrate = getEstimatedHashrate(miner.hardware);
         totalHashrate += hashrate;
         renewableHashrate += hashrate * (miner.renewablePercentage / 100);
     });
-    
     return Math.round((renewableHashrate / totalHashrate) * 100);
 }
 
-/**
- * Get estimated hashrate for hardware type
- */
 function getEstimatedHashrate(hardware) {
-    // Simplified hashrate estimates in TH/s
     const hashrates = {
         'Antminer S19 Pro': 110,
         'Antminer S19 XP': 140,
@@ -612,144 +575,169 @@ function getEstimatedHashrate(hardware) {
         'MicroBT M50': 126,
         'Custom ASIC': 130
     };
-    
-    return hashrates[hardware] || 50; // 50 TH/s default
+    return hashrates[hardware] || 50;
 }
 
-/**
- * Calculate carbon footprint based on hardware, country, and renewable %
- */
 function calculateFootprint(hardware, country, renewablePercentage) {
-    // Get hardware efficiency in J/TH
     const efficiency = hardwareEfficiency[hardware] || 40;
-    
-    // Get country emission factor (gCO2/kWh) - prefer WattTime > IFI > IEA
-    let emissionFactor;
+    let emissionFactor = 600;
     if (emissionsFactors[country]) {
-        emissionFactor = emissionsFactors[country].watttime || 
-                         emissionsFactors[country].ifi2020 || 
-                         emissionsFactors[country].iea2021 || 
-                         600; // Default if no specific factor
-    } else {
-        emissionFactor = 600; // Global average as fallback
+        emissionFactor = emissionsFactors[country].watttime ||
+                         emissionsFactors[country].ifi2020 ||
+                         emissionsFactors[country].iea2021 || 600;
     }
-    
-    // Get hashrate in TH/s
     const hashrate = getEstimatedHashrate(hardware);
-    
-    // Calculate daily energy in kWh
-    // Energy (kWh) = Hashrate (TH/s) * Efficiency (J/TH) * 86400 (seconds/day) / 3,600,000 (J/kWh)
     const dailyEnergyKWh = hashrate * efficiency * 86400 / 3600000;
-    
-    // Apply renewable percentage reduction
     const effectiveEnergyKWh = dailyEnergyKWh * (1 - (renewablePercentage / 100));
-    
-    // Calculate emissions in kg CO2e
-    // Emissions (kg CO2e) = Energy (kWh) * Emission Factor (gCO2/kWh) / 1000 (g/kg)
     const dailyEmissions = effectiveEnergyKWh * emissionFactor / 1000;
-    
-    return Math.round(dailyEmissions * 10) / 10; // Round to 1 decimal place
+    return Math.round(dailyEmissions * 10) / 10;
 }
 
-/**
- * Calculate fee discount based on renewable percentage and verification
- */
 function calculateFeeDiscount(renewablePercentage, isREC, status) {
-    // Base discount based on renewable percentage
     let discount = Math.min(Math.floor(renewablePercentage / 5), 20);
-    
-    // Additional discount if using RECs (prioritized)
-    if (isREC && status === 'Verified') {
-        discount += 10;
-    } else if (status === 'Verified') {
-        discount += 5;
-    }
-    
-    return Math.min(discount, 30); // Cap at 30%
+    if (isREC && status === 'Verified') discount += 10;
+    else if (status === 'Verified') discount += 5;
+    return Math.min(discount, 30);
 }
 
-/**
- * Helper function to determine energy source based on renewable percentage
- */
 function getEnergySourceFromRenewable(renewablePercentage) {
     if (renewablePercentage === 0) {
         const nonRenewables = ['Coal', 'Natural Gas', 'Mixed Grid'];
         return nonRenewables[Math.floor(Math.random() * nonRenewables.length)];
-    } else if (renewablePercentage < 30) {
-        return 'Mixed Grid';
-    } else if (renewablePercentage < 70) {
-        const mixedRenewables = ['Mixed Renewables', 'Hydro/Solar', 'Wind/Solar'];
-        return mixedRenewables[Math.floor(Math.random() * mixedRenewables.length)];
-    } else {
-        const renewables = ['Solar', 'Hydro', 'Wind', 'Geothermal'];
-        return renewables[Math.floor(Math.random() * renewables.length)];
     }
+    if (renewablePercentage < 30) return 'Mixed Grid';
+    if (renewablePercentage < 70) {
+        const mixed = ['Mixed Renewables', 'Hydro/Solar', 'Wind/Solar'];
+        return mixed[Math.floor(Math.random() * mixed.length)];
+    }
+    const renewables = ['Solar', 'Hydro', 'Wind', 'Geothermal'];
+    return renewables[Math.floor(Math.random() * renewables.length)];
 }
 
-/**
- * Generate random data points
- */
 function generateRandomData(count, min, max) {
     return Array(count).fill().map(() => Math.floor(Math.random() * (max - min + 1)) + min);
 }
 
-/**
- * Generate time labels for charts
- */
-function generateTimeLabels(count) {
+function generateTimeLabels(count, timeframe = 'daily') {
     const now = new Date();
     const labels = [];
-    
     for (let i = count - 1; i >= 0; i--) {
         const date = new Date(now);
-        date.setDate(date.getDate() - i);
-        labels.push(date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
+        if (timeframe === 'monthly') date.setMonth(date.getMonth() - i);
+        else if (timeframe === 'weekly') date.setDate(date.getDate() - i * 7);
+        else date.setDate(date.getDate() - i);
+        labels.push(
+            timeframe === 'monthly'
+                ? date.toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+                : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+        );
     }
-    
     return labels;
 }
 
-/**
- * Get a random key from an object
- */
 function getRandomKey(obj) {
     const keys = Object.keys(obj);
     return keys[Math.floor(Math.random() * keys.length)];
 }
 
-/**
- * Handle manual refresh button click
- */
 function manualRefresh() {
     fetchDashboardData();
 }
 
-/**
- * Toggle debug mode
- */
+function renderDebugPanel() {
+    const debugPanel = document.getElementById('debugPanel');
+    if (debugPanel) {
+        debugPanel.textContent = JSON.stringify(dashboardState, null, 2);
+    }
+}
+
 function toggleDebugMode(event) {
     const debugPanel = document.getElementById('debugPanel');
-    const isDebug = event.target.checked;
-    
-    if (isDebug) {
+    if (!debugPanel) return;
+    if (event.target.checked) {
+        renderDebugPanel();
         debugPanel.style.display = 'block';
-        debugPanel.innerHTML = '<h3>Debug Panel</h3><pre>' + JSON.stringify(dashboardState, null, 2) + '</pre>';
     } else {
         debugPanel.style.display = 'none';
     }
 }
 
-/**
- * Activate a tab and deactivate others
- */
 function activateTab(tabId) {
-    const tabs = ['dailyTab', 'weeklyTab', 'monthlyTab'];
-    tabs.forEach(tab => {
-        const element = document.getElementById(tab);
-        if (tab === tabId) {
-            element.classList.add('active');
-        } else {
-            element.classList.remove('active');
-        }
+    ['dailyTab', 'weeklyTab', 'monthlyTab'].forEach(tab => {
+        const el = document.getElementById(tab);
+        if (el) el.classList.toggle('active', tab === tabId);
     });
-} 
+}
+
+function printTerminal(msg) {
+    const out = document.getElementById('terminalOutput');
+    if (!out) return;
+    out.textContent = msg;
+    out.classList.add('visible');
+}
+
+function runCommand(raw) {
+    const cmd = raw.trim();
+    if (!cmd) return;
+    const [head, ...rest] = cmd.split(/\s+/);
+    const arg = rest.join(' ');
+    switch (head.toLowerCase()) {
+        case 'help':
+            printTerminal(
+                'Commands:\n' +
+                '  daily | weekly | monthly  Switch emissions chart cadence\n' +
+                '  verified | all            Toggle verified-only miners\n' +
+                '  search <query>            Filter registered miners\n' +
+                '  refresh                   Refresh telemetry snapshot\n' +
+                '  debug                     Toggle raw JSON state inspector\n' +
+                '  theme                     Toggle dark / light mode\n' +
+                '  clear                     Clear terminal output'
+            );
+            break;
+        case 'daily':
+        case 'weekly':
+        case 'monthly':
+            setTimeframe(head.toLowerCase());
+            printTerminal(`-> Emissions chart set to ${head.toLowerCase()}`);
+            break;
+        case 'verified':
+            dashboardState.verifiedOnly = true;
+            document.getElementById('show-verified-only').checked = true;
+            updateMinersTable(dashboardState.miners, true, dashboardState.searchQuery);
+            printTerminal('-> Showing verified green miners only');
+            break;
+        case 'all':
+            dashboardState.verifiedOnly = false;
+            document.getElementById('show-verified-only').checked = false;
+            updateMinersTable(dashboardState.miners, false, dashboardState.searchQuery);
+            printTerminal('-> Showing all registered miners');
+            break;
+        case 'search':
+            dashboardState.searchQuery = arg;
+            document.getElementById('minerSearch').value = arg;
+            updateMinersTable(dashboardState.miners, dashboardState.verifiedOnly, arg);
+            printTerminal(arg ? `-> Filtering miners by "${arg}"` : '-> Cleared search filter');
+            break;
+        case 'refresh':
+            manualRefresh();
+            printTerminal('-> Refreshed environmental telemetry');
+            break;
+        case 'debug': {
+            const cb = document.getElementById('debugToggle');
+            if (cb) { cb.checked = !cb.checked; toggleDebugMode({ target: cb }); }
+            printTerminal(`-> Debug JSON panel ${cb?.checked ? 'enabled' : 'hidden'}`);
+            break;
+        }
+        case 'theme':
+            document.getElementById('themeToggle')?.click();
+            printTerminal('-> Toggled color theme');
+            break;
+        case 'clear': {
+            const out = document.getElementById('terminalOutput');
+            if (out) { out.textContent = ''; out.classList.remove('visible'); }
+            break;
+        }
+        default:
+            printTerminal(`Unknown command "${head}". Type "help" for commands.`);
+    }
+}

@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
+        uses: dtolnay/rust-toolchain@stable
         
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -58,7 +58,7 @@ jobs:
         run: cargo audit --deny warnings
         
       - name: Run cargo-deny (full check)
-        uses: EmbarkStudios/cargo-deny-action@v1
+        uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check all
           arguments: --hide-inclusion-graph
@@ -71,14 +71,14 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
+        uses: dtolnay/rust-toolchain@stable
         
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx
         
       - name: Generate SBOM (CycloneDX format)
         run: |
-          cargo cyclonedx --format json --output-cdx > sbom.json
+          cargo cyclonedx --format json --override-filename sbom
           echo "SBOM generated: $(wc -c < sbom.json) bytes"
           
       - name: Upload SBOM artifact
@@ -95,10 +95,10 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
+        uses: dtolnay/rust-toolchain@stable
         
       - name: Run cargo-deny license check
-        uses: EmbarkStudios/cargo-deny-action@v1
+        uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
           arguments: --hide-inclusion-graph
@@ -110,10 +110,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-action@stable
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Run cargo-deny sources check
-        uses: EmbarkStudios/cargo-deny-action@v1
+        uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check sources
           arguments: --hide-inclusion-graph

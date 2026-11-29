@@ -1,241 +1,266 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SuperNova Environmental Dashboard</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css">
+    <title>Supernova // Carbon-Negative PoW Console</title>
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-    <!-- Loading Overlay -->
-    <div id="loading-overlay">
-        <div class="spinner-border text-light" role="status">
-            <span class="visually-hidden">Loading...</span>
-        </div>
-        <p>Loading dashboard data...</p>
+    <div id="loading-overlay" role="status" aria-live="polite">
+        <div class="spinner" aria-hidden="true"></div>
+        <span>Syncing environmental telemetry...</span>
     </div>
 
-    <!-- Navbar -->
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
-        <div class="container-fluid">
-            <a class="navbar-brand" href="#">
-                <i class="bi bi-lightning-charge-fill me-2"></i>SuperNova Environmental Dashboard
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" href="#">
+                <div class="brand-mark" aria-hidden="true">C-</div>
+                <div>
+                    <h1 class="brand-title">
+                        Supernova Environmental Console
+                        <span class="pill pill--emerald"><span class="dot"></span>Simulated Preview</span>
+                    </h1>
+                    <div class="brand-sub">VERIFIABLE GREEN MINING · ML-DSA ORACLE QUORUM · TREASURY</div>
+                </div>
             </a>
-            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
-                <span class="navbar-toggler-icon"></span>
-            </button>
-            <div class="collapse navbar-collapse" id="navbarNav">
-                <ul class="navbar-nav ms-auto">
-                    <li class="nav-item">
-                        <a class="nav-link active" href="#"><i class="bi bi-house-door"></i> Dashboard</a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link" href="#"><i class="bi bi-gear"></i> Settings</a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link" href="#"><i class="bi bi-question-circle"></i> Help</a>
-                    </li>
-                </ul>
+
+            <div class="controls">
+                <span class="pill mono">Updated: <strong id="lastUpdatedTime" style="color: var(--sn-text);">-</strong></span>
+                <label class="toggle-label">
+                    <input type="checkbox" id="debugToggle">
+                    Debug JSON
+                </label>
+                <button id="themeToggle" class="btn" type="button">☀ Light</button>
+                <button id="refreshButton" class="btn btn--primary" type="button">↻ Refresh</button>
             </div>
         </div>
-    </nav>
+    </header>
 
-    <!-- Main Container -->
-    <div class="container mt-4">
-        <div class="row mb-4">
-            <div class="col-md-12">
-                <h1 class="mb-3">Environmental Impact Dashboard</h1>
-                <p class="text-muted">Real-time tracking of SuperNova network's environmental impact and sustainability initiatives.</p>
+    <main class="container">
+        <!-- Neo-Terminal Command Prompt (marcjohnson.xyz inspired) -->
+        <section class="terminal-shell" aria-label="Environmental Command Prompt">
+            <div class="terminal-chrome">
+                <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+                <span>green-verification // carbon telemetry shell</span>
+                <span>press / to focus</span>
             </div>
-        </div>
+            <form id="terminalForm" class="terminal-prompt-row" autocomplete="off">
+                <label for="terminalInput" class="prompt-prefix">green@<span>supernova</span>:~$</label>
+                <input
+                    id="terminalInput"
+                    class="terminal-input"
+                    type="text"
+                    placeholder="type: help, daily, weekly, monthly, verified, all, search <id>, refresh, debug, theme"
+                    spellcheck="false"
+                >
+            </form>
+            <div class="terminal-chips">
+                <button type="button" class="chip" data-cmd="verified">verified</button>
+                <button type="button" class="chip" data-cmd="all">all</button>
+                <button type="button" class="chip" data-cmd="daily">daily</button>
+                <button type="button" class="chip" data-cmd="weekly">weekly</button>
+                <button type="button" class="chip" data-cmd="monthly">monthly</button>
+                <button type="button" class="chip" data-cmd="refresh">refresh</button>
+                <button type="button" class="chip" data-cmd="help">help</button>
+            </div>
+            <div id="terminalOutput" class="terminal-output" aria-live="polite"></div>
+        </section>
 
-        <!-- Summary Cards -->
-        <div class="row mb-4">
-            <div class="col-md-3">
-                <div class="card bg-primary text-white h-100">
-                    <div class="card-body">
-                        <h5 class="card-title"><i class="bi bi-lightning me-2"></i>Energy Consumed</h5>
-                        <p class="card-text display-6 fw-bold" id="total-energy">0 MWh</p>
-                        <p class="card-text"><span id="energy-change">0%</span> from last week</p>
-                    </div>
-                </div>
+        <!-- Verification Pipeline Trace (beautifului.dev / mdxcn.dev inspired) -->
+        <div class="trace-bar" role="region" aria-label="Green attestation verification pipeline">
+            <div class="trace-steps">
+                <span>● <strong>1. EAC / REC Issuance</strong></span>
+                <span class="trace-sep">→</span>
+                <span>● <strong>2. M-of-N ML-DSA Oracle Quorum</strong></span>
+                <span class="trace-sep">→</span>
+                <span>● <strong>3. Nullifier Replay Guard</strong></span>
+                <span class="trace-sep">→</span>
+                <span>● <strong>4. Green Fee Rebate &amp; Treasury Offset</strong></span>
             </div>
-            <div class="col-md-3">
-                <div class="card bg-success text-white h-100">
-                    <div class="card-body">
-                        <h5 class="card-title"><i class="bi bi-sun me-2"></i>Renewable Energy</h5>
-                        <p class="card-text display-6 fw-bold" id="renewable-percentage">0%</p>
-                        <p class="card-text"><span id="renewable-change">0%</span> from last week</p>
-                    </div>
-                </div>
-            </div>
-            <div class="col-md-3">
-                <div class="card bg-warning text-white h-100">
-                    <div class="card-body">
-                        <h5 class="card-title"><i class="bi bi-cloud me-2"></i>Carbon Emissions</h5>
-                        <p class="card-text display-6 fw-bold" id="total-emissions">0 tCO2e</p>
-                        <p class="card-text"><span id="emissions-change">0%</span> from last week</p>
-                    </div>
-                </div>
-            </div>
-            <div class="col-md-3">
-                <div class="card bg-info text-white h-100">
-                    <div class="card-body">
-                        <h5 class="card-title"><i class="bi bi-currency-bitcoin me-2"></i>Treasury Balance</h5>
-                        <p class="card-text display-6 fw-bold" id="treasury-balance">0 SNV</p>
-                        <p class="card-text"><span id="treasury-change">0%</span> from last week</p>
-                    </div>
-                </div>
-            </div>
+            <span class="pill pill--cyan">Specs: GreenOracleRegistry.tla ✓</span>
         </div>
 
-        <!-- Charts Row -->
-        <div class="row mb-4">
-            <div class="col-md-6">
-                <div class="card h-100">
-                    <div class="card-header">
-                        <h5 class="mb-0">Emissions Over Time</h5>
-                    </div>
-                    <div class="card-body">
-                        <canvas id="emissions-chart"></canvas>
+        <pre id="debugPanel" aria-live="polite"></pre>
+
+        <!-- KPI Summary Grid -->
+        <section class="grid-4" aria-label="Key Environmental Metrics">
+            <article class="card">
+                <div class="kpi-label">
+                    <span>Energy Consumed</span>
+                    <span class="pill pill--cyan">GRID</span>
+                </div>
+                <div class="kpi-value" id="total-energy">0 MWh</div>
+                <div class="kpi-delta"><span id="energy-change">0%</span> vs last week</div>
+            </article>
+
+            <article class="card">
+                <div class="kpi-label">
+                    <span>Renewable Hashrate</span>
+                    <span class="pill pill--emerald">GREEN</span>
+                </div>
+                <div class="kpi-value" id="renewable-percentage">0%</div>
+                <div class="kpi-delta"><span id="renewable-change">0%</span> vs last week</div>
+            </article>
+
+            <article class="card">
+                <div class="kpi-label">
+                    <span>Carbon Emissions</span>
+                    <span class="pill pill--amber">CO2E</span>
+                </div>
+                <div class="kpi-value" id="total-emissions">0 tCO2e</div>
+                <div class="kpi-delta"><span id="emissions-change">0%</span> vs last week</div>
+            </article>
+
+            <article class="card">
+                <div class="kpi-label">
+                    <span>Environmental Treasury</span>
+                    <span class="pill">SNV</span>
+                </div>
+                <div class="kpi-value" id="treasury-balance">0 SNV</div>
+                <div class="kpi-delta"><span id="treasury-change">0%</span> vs last week</div>
+            </article>
+        </section>
+
+        <!-- Primary Charts -->
+        <section class="grid-2">
+            <article class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Emissions Over Time</h2>
+                    <div class="seg-tabs" role="tablist">
+                        <button type="button" id="dailyTab" class="seg-tab active">Daily</button>
+                        <button type="button" id="weeklyTab" class="seg-tab">Weekly</button>
+                        <button type="button" id="monthlyTab" class="seg-tab">Monthly</button>
                     </div>
                 </div>
-            </div>
-            <div class="col-md-6">
-                <div class="card h-100">
-                    <div class="card-header">
-                        <h5 class="mb-0">Treasury Asset Allocation</h5>
-                    </div>
-                    <div class="card-body">
-                        <canvas id="treasury-chart"></canvas>
-                    </div>
+                <div class="chart-box">
+                    <canvas id="emissions-chart"></canvas>
                 </div>
-            </div>
-        </div>
+            </article>
+
+            <article class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Treasury Asset Allocation</h2>
+                    <span class="pill mono">POLICY SPLIT</span>
+                </div>
+                <div class="chart-box">
+                    <canvas id="treasury-chart"></canvas>
+                </div>
+            </article>
+        </section>
 
         <!-- Miners Table -->
-        <div class="row mb-4">
-            <div class="col-md-12">
-                <div class="card">
-                    <div class="card-header d-flex justify-content-between align-items-center">
-                        <h5 class="mb-0">Registered Green Miners</h5>
-                        <div class="form-check form-switch">
-                            <input class="form-check-input" type="checkbox" id="show-verified-only">
-                            <label class="form-check-label" for="show-verified-only">Show verified only</label>
-                        </div>
-                    </div>
-                    <div class="card-body">
-                        <div class="table-responsive">
-                            <table class="table table-hover">
-                                <thead>
-                                    <tr>
-                                        <th>Miner ID</th>
-                                        <th>Hardware Type</th>
-                                        <th>Energy Source</th>
-                                        <th>Renewable %</th>
-                                        <th>Carbon Footprint</th>
-                                        <th>Verification</th>
-                                        <th>Fee Discount</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="miners-table-body">
-                                    <!-- Miners will be populated by JavaScript -->
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
+        <section class="card">
+            <div class="card-header">
+                <h2 class="card-title">Registered Green Miners</h2>
+                <div class="controls">
+                    <input id="minerSearch" class="filter-input" type="search" placeholder="Search miner, hardware, source...">
+                    <label class="toggle-label">
+                        <input type="checkbox" id="show-verified-only">
+                        Verified only
+                    </label>
                 </div>
             </div>
-        </div>
+            <div class="table-wrap">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Miner ID</th>
+                            <th>Hardware</th>
+                            <th>Energy Source</th>
+                            <th>Renewable %</th>
+                            <th>Footprint</th>
+                            <th>Verification</th>
+                            <th>Fee Discount</th>
+                        </tr>
+                    </thead>
+                    <tbody id="miners-table-body"></tbody>
+                </table>
+            </div>
+        </section>
 
-        <!-- Hardware & Energy Sources -->
-        <div class="row mb-4">
-            <div class="col-md-6">
-                <div class="card h-100">
-                    <div class="card-header">
-                        <h5 class="mb-0">Hardware Distribution</h5>
-                    </div>
-                    <div class="card-body">
-                        <canvas id="hardware-chart"></canvas>
-                    </div>
+        <!-- Secondary Charts -->
+        <section class="grid-2">
+            <article class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Hardware Distribution</h2>
+                    <span class="pill mono">J/TH EFFICIENCY</span>
                 </div>
-            </div>
-            <div class="col-md-6">
-                <div class="card h-100">
-                    <div class="card-header">
-                        <h5 class="mb-0">Energy Sources</h5>
-                    </div>
-                    <div class="card-body">
-                        <canvas id="energy-chart"></canvas>
-                    </div>
+                <div class="chart-box">
+                    <canvas id="hardware-chart"></canvas>
                 </div>
-            </div>
-        </div>
+            </article>
+
+            <article class="card">
+                <div class="card-header">
+                    <h2 class="card-title">Energy Sources Mix</h2>
+                    <span class="pill mono">GENERATION</span>
+                </div>
+                <div class="chart-box">
+                    <canvas id="energy-chart"></canvas>
+                </div>
+            </article>
+        </section>
 
         <!-- Treasury Allocations -->
-        <div class="row mb-4">
-            <div class="col-md-12">
-                <div class="card">
-                    <div class="card-header">
-                        <h5 class="mb-0">Treasury Allocations</h5>
-                    </div>
-                    <div class="card-body">
-                        <h6>Renewable Energy Certificates (RECs)</h6>
-                        <div class="progress mb-3">
-                            <div id="rec-progress" class="progress-bar bg-success" role="progressbar" style="width: 0%">
-                                0%
-                            </div>
-                        </div>
-                        
-                        <h6>Carbon Offsets</h6>
-                        <div class="progress mb-3">
-                            <div id="offset-progress" class="progress-bar bg-warning" role="progressbar" style="width: 0%">
-                                0%
-                            </div>
-                        </div>
-                        
-                        <h6>Research & Development</h6>
-                        <div class="progress mb-3">
-                            <div id="research-progress" class="progress-bar bg-info" role="progressbar" style="width: 0%">
-                                0%
-                            </div>
-                        </div>
-                        
-                        <h6>Community Initiatives</h6>
-                        <div class="progress">
-                            <div id="community-progress" class="progress-bar bg-primary" role="progressbar" style="width: 0%">
-                                0%
-                            </div>
-                        </div>
-                    </div>
+        <section class="card">
+            <div class="card-header">
+                <h2 class="card-title">Treasury Allocations</h2>
+                <span class="pill pill--emerald mono">100% ON-CHAIN ACCOUNTED</span>
+            </div>
+
+            <div class="alloc-row">
+                <div class="alloc-head">
+                    <span>Renewable Energy Certificates (RECs)</span>
+                    <span class="mono" id="rec-label">75%</span>
+                </div>
+                <div class="progress-track">
+                    <div id="rec-progress" class="progress-fill fill-emerald" style="width: 0%">0%</div>
                 </div>
             </div>
-        </div>
-    </div>
 
-    <!-- Footer -->
-    <footer class="footer bg-light py-3 mt-auto">
-        <div class="container text-center">
-            <span class="text-muted">SuperNova Blockchain Environmental Dashboard &copy; 2025</span>
-        </div>
+            <div class="alloc-row">
+                <div class="alloc-head">
+                    <span>Carbon Offsets (Verified Retirement)</span>
+                    <span class="mono" id="offset-label">15%</span>
+                </div>
+                <div class="progress-track">
+                    <div id="offset-progress" class="progress-fill fill-amber" style="width: 0%">0%</div>
+                </div>
+            </div>
+
+            <div class="alloc-row">
+                <div class="alloc-head">
+                    <span>Research &amp; Clean Energy R&amp;D</span>
+                    <span class="mono" id="research-label">5%</span>
+                </div>
+                <div class="progress-track">
+                    <div id="research-progress" class="progress-fill fill-cyan" style="width: 0%">0%</div>
+                </div>
+            </div>
+
+            <div class="alloc-row">
+                <div class="alloc-head">
+                    <span>Community Sustainability Grants</span>
+                    <span class="mono" id="community-label">5%</span>
+                </div>
+                <div class="progress-track">
+                    <div id="community-progress" class="progress-fill fill-violet" style="width: 0%">0%</div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <footer class="footer">
+        Supernova Blockchain · Carbon-Negative Proof-of-Work Environmental Telemetry Console
     </footer>
 
-    <!-- Error Message Toast -->
-    <div id="error-message" class="toast align-items-center text-white bg-danger border-0" role="alert" aria-live="assertive" aria-atomic="true">
-        <div class="d-flex">
-            <div class="toast-body">
-                <i class="bi bi-exclamation-triangle-fill me-2"></i>
-                <span id="error-text">Error loading data</span>
-            </div>
-            <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
-        </div>
+    <div id="error-message" role="alert" aria-live="assertive">
+        <span id="error-text">Error loading data</span>
+        <button id="dismissErrorBtn" class="btn" type="button" aria-label="Dismiss">✕</button>
     </div>
 
-    <!-- Scripts -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="dashboard.js"></script>
 </body>
-</html> 
+</html>

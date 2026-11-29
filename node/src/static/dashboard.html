@@ -1,221 +1,749 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SuperNova Node Metrics</title>
+    <title>Supernova // Node Operations Console</title>
     <style>
+        /* =====================================================================
+           Supernova Design System — Plain CSS Primitives
+           Inspired by aicss.dev, beautifului.dev, mdxcn.dev, marcjohnson.xyz
+           Zero external CDN dependencies · Offline & air-gapped node safe
+           ===================================================================== */
+        :root {
+            --sn-bg: #07080b;
+            --sn-bg-elevated: #0d1016;
+            --sn-surface: #11151e;
+            --sn-surface-hover: #161c28;
+            --sn-terminal-bg: #050608;
+            --sn-border: rgba(255, 255, 255, 0.08);
+            --sn-border-strong: rgba(255, 255, 255, 0.16);
+            --sn-text: #eef2f7;
+            --sn-text-secondary: #98a2b3;
+            --sn-text-muted: #667085;
+            --sn-accent: #10b981;       /* Carbon-negative emerald */
+            --sn-accent-soft: rgba(16, 185, 129, 0.14);
+            --sn-cyan: #22d3ee;         /* Quantum telemetry cyan */
+            --sn-cyan-soft: rgba(34, 211, 238, 0.12);
+            --sn-amber: #f59e0b;
+            --sn-amber-soft: rgba(245, 158, 11, 0.14);
+            --sn-crimson: #f43f5e;
+            --sn-crimson-soft: rgba(244, 63, 94, 0.14);
+            --sn-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px rgba(0, 0, 0, 0.45);
+            --sn-radius: 10px;
+            --sn-radius-sm: 6px;
+            --sn-font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+            --sn-font-mono: ui-monospace, "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace;
+        }
+
+        [data-theme="light"] {
+            --sn-bg: #f7f8fa;
+            --sn-bg-elevated: #ffffff;
+            --sn-surface: #ffffff;
+            --sn-surface-hover: #f2f4f7;
+            --sn-terminal-bg: #0b0e14;
+            --sn-border: rgba(15, 23, 42, 0.09);
+            --sn-border-strong: rgba(15, 23, 42, 0.18);
+            --sn-text: #0f172a;
+            --sn-text-secondary: #475569;
+            --sn-text-muted: #64748b;
+            --sn-accent: #059669;
+            --sn-accent-soft: rgba(5, 150, 105, 0.12);
+            --sn-cyan: #0891b2;
+            --sn-cyan-soft: rgba(8, 145, 178, 0.12);
+            --sn-amber: #d97706;
+            --sn-amber-soft: rgba(217, 119, 6, 0.12);
+            --sn-crimson: #e11d48;
+            --sn-crimson-soft: rgba(225, 29, 72, 0.12);
+            --sn-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.04);
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
+
         body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             margin: 0;
-            padding: 0;
-            background-color: #f6f8fa;
-            color: #24292e;
+            min-height: 100vh;
+            font-family: var(--sn-font-sans);
+            background-color: var(--sn-bg);
+            background-image:
+                radial-gradient(900px 420px at 15% -10%, rgba(16, 185, 129, 0.08), transparent 60%),
+                radial-gradient(700px 360px at 88% -12%, rgba(34, 211, 238, 0.06), transparent 60%);
+            color: var(--sn-text);
+            -webkit-font-smoothing: antialiased;
+            font-feature-settings: "cv02", "cv03", "cv04", "cv11";
         }
-        
-        header {
-            background-color: #0a0e14;
-            color: white;
-            padding: 1rem;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
+
+        .mono {
+            font-family: var(--sn-font-mono);
+            font-variant-numeric: tabular-nums;
         }
-        
-        .container {
-            max-width: 1200px;
+
+        /* Header */
+        .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 30;
+            backdrop-filter: blur(14px);
+            background: color-mix(in srgb, var(--sn-bg) 82%, transparent);
+            border-bottom: 1px solid var(--sn-border);
+        }
+
+        .topbar-inner {
+            max-width: 1280px;
             margin: 0 auto;
-            padding: 1rem;
-        }
-        
-        .card {
-            background-color: white;
-            border-radius: 6px;
-            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-            margin-bottom: 1rem;
-            padding: 1rem;
-        }
-        
-        .card-header {
-            border-bottom: 1px solid #e1e4e8;
-            padding-bottom: 0.5rem;
-            margin-bottom: 1rem;
+            padding: 0.85rem 1.5rem;
             display: flex;
+            align-items: center;
             justify-content: space-between;
+            gap: 1rem;
+            flex-wrap: wrap;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        .brand-mark {
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            border: 1px solid rgba(16, 185, 129, 0.4);
+            background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(34, 211, 238, 0.14));
+            display: grid;
+            place-items: center;
+            color: var(--sn-accent);
+            font-family: var(--sn-font-mono);
+            font-weight: 700;
+            font-size: 0.85rem;
+        }
+
+        .brand-title {
+            margin: 0;
+            font-size: 0.98rem;
+            font-weight: 600;
+            letter-spacing: -0.015em;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .brand-sub {
+            font-family: var(--sn-font-mono);
+            font-size: 0.72rem;
+            color: var(--sn-text-muted);
+            letter-spacing: 0.02em;
+        }
+
+        /* Status pill (aicss / beautifului primitive) */
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.24rem 0.6rem;
+            border-radius: 999px;
+            font-family: var(--sn-font-mono);
+            font-size: 0.72rem;
+            font-weight: 500;
+            border: 1px solid var(--sn-border);
+            background: var(--sn-surface);
+            color: var(--sn-text-secondary);
+        }
+
+        .pill--live {
+            border-color: rgba(16, 185, 129, 0.35);
+            background: var(--sn-accent-soft);
+            color: var(--sn-accent);
+        }
+
+        .pill--warn {
+            border-color: rgba(245, 158, 11, 0.35);
+            background: var(--sn-amber-soft);
+            color: var(--sn-amber);
+        }
+
+        .pill--error {
+            border-color: rgba(244, 63, 94, 0.35);
+            background: var(--sn-crimson-soft);
+            color: var(--sn-crimson);
+        }
+
+        .dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: currentColor;
+            box-shadow: 0 0 8px currentColor;
+            animation: sn-pulse 2s ease-in-out infinite;
+        }
+
+        @keyframes sn-pulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.45; transform: scale(0.85); }
+        }
+
+        .controls {
+            display: flex;
+            align-items: center;
+            gap: 0.55rem;
+            flex-wrap: wrap;
+        }
+
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.42rem 0.78rem;
+            border-radius: var(--sn-radius-sm);
+            border: 1px solid var(--sn-border-strong);
+            background: var(--sn-surface);
+            color: var(--sn-text);
+            font-family: var(--sn-font-mono);
+            font-size: 0.76rem;
+            font-weight: 500;
+            cursor: pointer;
+            text-decoration: none;
+            transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+        }
+
+        .btn:hover {
+            background: var(--sn-surface-hover);
+            border-color: rgba(16, 185, 129, 0.45);
+        }
+
+        .btn:active { transform: translateY(1px); }
+
+        .btn:focus-visible, input:focus-visible {
+            outline: 2px solid var(--sn-accent);
+            outline-offset: 2px;
+        }
+
+        .btn--primary {
+            background: var(--sn-accent);
+            border-color: var(--sn-accent);
+            color: #04130d;
+            font-weight: 600;
+        }
+
+        .btn--primary:hover {
+            background: #34d399;
+            border-color: #34d399;
+        }
+
+        .toggle-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.36rem 0.65rem;
+            border-radius: var(--sn-radius-sm);
+            border: 1px solid var(--sn-border);
+            background: var(--sn-surface);
+            font-family: var(--sn-font-mono);
+            font-size: 0.74rem;
+            color: var(--sn-text-secondary);
+            cursor: pointer;
+        }
+
+        .toggle-label input {
+            accent-color: var(--sn-accent);
+            cursor: pointer;
+        }
+
+        /* Layout container */
+        .container {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: 1.25rem 1.5rem 3rem;
+        }
+
+        /* Neo-Terminal Command Bar (marcjohnson.xyz + mdxcn.dev inspired) */
+        .terminal-shell {
+            background: var(--sn-terminal-bg);
+            border: 1px solid var(--sn-border-strong);
+            border-radius: var(--sn-radius);
+            margin-bottom: 1.25rem;
+            overflow: hidden;
+            box-shadow: var(--sn-shadow);
+            color: #e2e8f0;
+        }
+
+        .terminal-chrome {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.45rem 0.85rem;
+            background: rgba(255, 255, 255, 0.03);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            font-family: var(--sn-font-mono);
+            font-size: 0.72rem;
+            color: #94a3b8;
+        }
+
+        .terminal-dots {
+            display: flex;
+            gap: 0.35rem;
             align-items: center;
         }
-        
-        .card-title {
-            font-size: 1.2rem;
-            font-weight: 600;
-            margin: 0;
+
+        .terminal-dots span {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.16);
         }
-        
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+
+        .terminal-dots span:first-child { background: #ef4444; }
+        .terminal-dots span:nth-child(2) { background: #f59e0b; }
+        .terminal-dots span:nth-child(3) { background: #10b981; }
+
+        .terminal-prompt-row {
+            display: flex;
+            align-items: center;
+            gap: 0.55rem;
+            padding: 0.65rem 0.9rem;
+            font-family: var(--sn-font-mono);
+            font-size: 0.82rem;
+        }
+
+        .prompt-prefix {
+            color: #10b981;
+            white-space: nowrap;
+            user-select: none;
+        }
+
+        .prompt-prefix span { color: #22d3ee; }
+
+        .terminal-input {
+            flex: 1;
+            min-width: 140px;
+            background: transparent;
+            border: none;
+            color: #f8fafc;
+            font-family: var(--sn-font-mono);
+            font-size: 0.82rem;
+            outline: none;
+        }
+
+        .terminal-input::placeholder { color: #475569; }
+
+        .kbd {
+            font-family: var(--sn-font-mono);
+            font-size: 0.68rem;
+            padding: 0.12rem 0.4rem;
+            border-radius: 4px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #94a3b8;
+            background: rgba(255, 255, 255, 0.04);
+        }
+
+        .terminal-chips {
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0 0.9rem 0.65rem;
+            flex-wrap: wrap;
+        }
+
+        .chip {
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: rgba(255, 255, 255, 0.03);
+            color: #cbd5e1;
+            font-family: var(--sn-font-mono);
+            font-size: 0.7rem;
+            padding: 0.18rem 0.5rem;
+            border-radius: 999px;
+            cursor: pointer;
+            transition: border-color 0.15s, color 0.15s, background 0.15s;
+        }
+
+        .chip:hover {
+            border-color: rgba(16, 185, 129, 0.5);
+            color: #34d399;
+            background: rgba(16, 185, 129, 0.08);
+        }
+
+        .terminal-output {
+            display: none;
+            padding: 0.6rem 0.9rem 0.75rem;
+            border-top: 1px dashed rgba(255, 255, 255, 0.08);
+            font-family: var(--sn-font-mono);
+            font-size: 0.75rem;
+            color: #94a3b8;
+            line-height: 1.55;
+            white-space: pre-wrap;
+        }
+
+        .terminal-output.visible { display: block; }
+
+        /* Callout banner (mdxcn.dev primitive) */
+        .callout {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
             gap: 1rem;
+            flex-wrap: wrap;
+            padding: 0.85rem 1rem;
+            border-radius: var(--sn-radius);
+            border: 1px solid rgba(245, 158, 11, 0.35);
+            background: var(--sn-amber-soft);
+            margin-bottom: 1.25rem;
+            font-size: 0.84rem;
         }
-        
+
+        .callout.visible { display: flex; }
+
+        .callout strong {
+            color: var(--sn-amber);
+            font-family: var(--sn-font-mono);
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        /* Tabs bar */
+        .toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+            flex-wrap: wrap;
+            margin-bottom: 1.25rem;
+        }
+
+        .tabs {
+            display: inline-flex;
+            gap: 0.25rem;
+            padding: 0.25rem;
+            border-radius: var(--sn-radius);
+            border: 1px solid var(--sn-border);
+            background: var(--sn-bg-elevated);
+        }
+
+        .tab {
+            padding: 0.45rem 0.9rem;
+            border-radius: 7px;
+            font-family: var(--sn-font-mono);
+            font-size: 0.78rem;
+            font-weight: 500;
+            color: var(--sn-text-secondary);
+            cursor: pointer;
+            user-select: none;
+            transition: background 0.15s ease, color 0.15s ease;
+        }
+
+        .tab:hover { color: var(--sn-text); }
+
+        .tab.active {
+            background: var(--sn-surface-hover);
+            color: var(--sn-text);
+            box-shadow: 0 0 0 1px var(--sn-border-strong) inset;
+        }
+
+        .meta-strip {
+            display: flex;
+            align-items: center;
+            gap: 0.85rem;
+            font-family: var(--sn-font-mono);
+            font-size: 0.74rem;
+            color: var(--sn-text-muted);
+        }
+
+        .tab-content { display: none; }
+        .tab-content.active { display: block; animation: sn-fade 0.18s ease; }
+
+        @keyframes sn-fade {
+            from { opacity: 0; transform: translateY(3px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        /* Grid & Cards */
+        .grid-3 {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 1rem;
+            margin-bottom: 1rem;
+        }
+
+        .grid-4 {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 1rem;
+            margin-bottom: 1rem;
+        }
+
+        .card {
+            background: var(--sn-surface);
+            border: 1px solid var(--sn-border);
+            border-radius: var(--sn-radius);
+            padding: 1.1rem 1.2rem;
+            margin-bottom: 1rem;
+            box-shadow: var(--sn-shadow);
+        }
+
+        .grid-3 .card, .grid-4 .card { margin-bottom: 0; }
+
+        .card-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            padding-bottom: 0.75rem;
+            margin-bottom: 0.85rem;
+            border-bottom: 1px solid var(--sn-border);
+        }
+
+        .card-title {
+            margin: 0;
+            font-size: 0.82rem;
+            font-family: var(--sn-font-mono);
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--sn-text-secondary);
+            font-weight: 600;
+        }
+
+        .kpi-value {
+            font-family: var(--sn-font-mono);
+            font-variant-numeric: tabular-nums;
+            font-size: 1.65rem;
+            font-weight: 600;
+            letter-spacing: -0.03em;
+            color: var(--sn-text);
+            margin: 0.15rem 0 0.55rem;
+        }
+
         .metric {
             display: flex;
             justify-content: space-between;
-            margin-bottom: 0.5rem;
+            align-items: baseline;
+            gap: 0.75rem;
+            padding: 0.34rem 0;
+            font-size: 0.83rem;
+            border-bottom: 1px dashed var(--sn-border);
         }
-        
-        .metric-name {
-            font-weight: 500;
-            color: #586069;
-        }
-        
+
+        .metric:last-child { border-bottom: none; }
+
+        .metric-name { color: var(--sn-text-secondary); }
+
         .metric-value {
-            font-weight: 600;
+            font-family: var(--sn-font-mono);
+            font-variant-numeric: tabular-nums;
+            font-weight: 500;
+            color: var(--sn-text);
         }
-        
+
+        /* Progress Meter */
         .progress-bar {
-            height: 8px;
-            background-color: #e1e4e8;
-            border-radius: 4px;
+            height: 6px;
+            background: rgba(148, 163, 184, 0.14);
+            border-radius: 999px;
             overflow: hidden;
-            margin-top: 0.25rem;
+            margin: 0.35rem 0 0.8rem;
         }
-        
+
         .progress-value {
             height: 100%;
-            border-radius: 4px;
-            background-color: #2188ff;
+            border-radius: 999px;
+            background: linear-gradient(90deg, var(--sn-accent), var(--sn-cyan));
+            transition: width 0.35s ease;
         }
-        
-        .refresh-button {
-            background-color: #2188ff;
-            color: white;
-            border: none;
-            border-radius: 4px;
-            padding: 0.5rem 1rem;
-            font-size: 0.9rem;
-            cursor: pointer;
-            transition: background-color 0.2s;
+
+        /* Verification Trace Steps (beautifului.dev / aicss.dev inspired) */
+        .trace-row {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+            flex-wrap: wrap;
+            padding: 0.55rem 0.85rem;
+            border-radius: var(--sn-radius-sm);
+            border: 1px solid var(--sn-border);
+            background: var(--sn-bg-elevated);
+            margin-bottom: 1rem;
+            font-family: var(--sn-font-mono);
+            font-size: 0.73rem;
+            color: var(--sn-text-secondary);
         }
-        
-        .refresh-button:hover {
-            background-color: #0366d6;
+
+        .trace-step {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
         }
-        
-        .refresh-info {
-            font-size: 0.8rem;
-            color: #6a737d;
-            margin-top: 0.5rem;
-            text-align: right;
+
+        .trace-sep { color: var(--sn-text-muted); }
+
+        /* Filter bar */
+        .filter-input {
+            width: 240px;
+            max-width: 100%;
+            padding: 0.36rem 0.65rem;
+            border-radius: var(--sn-radius-sm);
+            border: 1px solid var(--sn-border-strong);
+            background: var(--sn-bg-elevated);
+            color: var(--sn-text);
+            font-family: var(--sn-font-mono);
+            font-size: 0.76rem;
         }
-        
+
+        /* Data Tables */
+        .table-wrap { overflow-x: auto; }
+
         .table {
             width: 100%;
             border-collapse: collapse;
+            font-size: 0.82rem;
         }
-        
-        .table th,
-        .table td {
-            padding: 0.5rem;
+
+        .table th, .table td {
+            padding: 0.6rem 0.75rem;
             text-align: left;
-            border-bottom: 1px solid #e1e4e8;
+            border-bottom: 1px solid var(--sn-border);
+            white-space: nowrap;
         }
-        
+
         .table th {
+            font-family: var(--sn-font-mono);
+            font-size: 0.71rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--sn-text-muted);
             font-weight: 600;
-            color: #24292e;
         }
-        
-        .tabs {
-            display: flex;
-            gap: 1rem;
-            margin-bottom: 1rem;
-            border-bottom: 1px solid #e1e4e8;
-            padding-bottom: 0.5rem;
+
+        .table tbody tr:hover { background: var(--sn-surface-hover); }
+
+        .table td.mono-cell {
+            font-family: var(--sn-font-mono);
+            font-variant-numeric: tabular-nums;
         }
-        
-        .tab {
-            padding: 0.5rem 1rem;
-            cursor: pointer;
-            border-radius: 4px 4px 0 0;
-            font-weight: 500;
+
+        .empty-state {
+            text-align: center;
+            color: var(--sn-text-muted);
+            font-family: var(--sn-font-mono);
+            font-size: 0.78rem;
+            padding: 1.5rem 0.75rem !important;
         }
-        
-        .tab.active {
-            background-color: #0366d6;
-            color: white;
+
+        /* Prometheus Code Block */
+        .code-block {
+            margin: 0;
+            padding: 1rem;
+            border-radius: var(--sn-radius-sm);
+            background: var(--sn-terminal-bg);
+            border: 1px solid var(--sn-border);
+            color: #cbd5e1;
+            font-family: var(--sn-font-mono);
+            font-size: 0.76rem;
+            line-height: 1.6;
+            max-height: 540px;
+            overflow: auto;
+            white-space: pre-wrap;
         }
-        
-        .tab-content {
-            display: none;
-        }
-        
-        .tab-content.active {
-            display: block;
-        }
-        
-        .chart-container {
-            height: 200px;
-            width: 100%;
-            margin-bottom: 1rem;
-        }
-        
-        @media (max-width: 768px) {
-            .grid {
-                grid-template-columns: 1fr;
-            }
+
+        @media (max-width: 960px) {
+            .grid-3, .grid-4 { grid-template-columns: 1fr; }
         }
     </style>
 </head>
 <body>
-    <header>
-        <h1>SuperNova Node Metrics</h1>
-        <button id="refreshButton" class="refresh-button">Refresh</button>
-    </header>
-    
-    <div class="container">
-        <div class="refresh-info">
-            Last updated: <span id="lastUpdated">-</span>
-            <div>Auto-refresh: <input type="checkbox" id="autoRefresh" checked> <span id="countdown">10</span>s</div>
-        </div>
-        
-        <div class="tabs">
-            <div class="tab active" data-tab="system">System</div>
-            <div class="tab" data-tab="custom">Application</div>
-            <div class="tab" data-tab="prometheus">Prometheus</div>
-        </div>
-        
-        <div id="systemTab" class="tab-content active">
-            <div class="card">
-                <div class="card-header">
-                    <h2 class="card-title">Node Information</h2>
-                </div>
-                <div class="grid">
-                    <div>
-                        <div class="metric">
-                            <span class="metric-name">Version</span>
-                            <span class="metric-value" id="version">-</span>
-                        </div>
-                        <div class="metric">
-                            <span class="metric-name">Uptime</span>
-                            <span class="metric-value" id="uptime">-</span>
-                        </div>
-                        <div class="metric">
-                            <span class="metric-name">Start Time</span>
-                            <span class="metric-value" id="startTime">-</span>
-                        </div>
-                    </div>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">SN</div>
+                <div>
+                    <h1 class="brand-title">
+                        Supernova Node Console
+                        <span id="connectionPill" class="pill pill--live"><span class="dot"></span><span id="connectionText">Connecting</span></span>
+                    </h1>
+                    <div class="brand-sub">QUANTUM-RESISTANT · CARBON-NEGATIVE POW · TELEMETRY</div>
                 </div>
             </div>
-            
-            <div class="grid">
-                <div class="card">
+            <div class="controls">
+                <label class="toggle-label" title="Toggle automatic 10-second polling">
+                    <input type="checkbox" id="autoRefresh" checked>
+                    Auto <span id="countdown" class="mono">10</span>s
+                </label>
+                <button id="themeToggle" class="btn" type="button" title="Toggle dark/light theme">Theme</button>
+                <button id="refreshButton" class="btn btn--primary" type="button">↻ Refresh</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Neo-Terminal Command Prompt (marcjohnson.xyz inspired) -->
+        <section class="terminal-shell" aria-label="Interactive Node Command Bar">
+            <div class="terminal-chrome">
+                <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+                <span>supernova-node // interactive operator shell</span>
+                <span>press <span class="kbd">/</span> to focus · <span class="kbd">1-3</span> tabs</span>
+            </div>
+            <form id="terminalForm" class="terminal-prompt-row" autocomplete="off">
+                <label for="terminalInput" class="prompt-prefix">operator@<span>supernova</span>:~$</label>
+                <input
+                    id="terminalInput"
+                    class="terminal-input"
+                    type="text"
+                    placeholder="type a command: help, system, app, prometheus, filter <text>, refresh, demo, theme"
+                    spellcheck="false"
+                >
+            </form>
+            <div class="terminal-chips">
+                <button type="button" class="chip" data-cmd="system">system</button>
+                <button type="button" class="chip" data-cmd="app">app</button>
+                <button type="button" class="chip" data-cmd="prometheus">prometheus</button>
+                <button type="button" class="chip" data-cmd="refresh">refresh</button>
+                <button type="button" class="chip" data-cmd="demo">demo</button>
+                <button type="button" class="chip" data-cmd="help">help</button>
+            </div>
+            <div id="terminalOutput" class="terminal-output" aria-live="polite"></div>
+        </section>
+
+        <!-- Offline / Preview Callout (mdxcn.dev inspired) -->
+        <div id="offlineCallout" class="callout" role="status">
+            <div>
+                <strong>Node Telemetry Offline</strong>
+                <div style="margin-top: 0.2rem; color: var(--sn-text-secondary);">
+                    Could not reach <code class="mono">/metrics</code> on this host. Start <code class="mono">supernova-node</code> or load sample telemetry to inspect the console layout.
+                </div>
+            </div>
+            <button id="loadDemoButton" class="btn" type="button">Load Preview Telemetry</button>
+        </div>
+
+        <!-- Navigation Tabs & Timestamp -->
+        <div class="toolbar">
+            <div class="tabs" role="tablist">
+                <div class="tab active" role="tab" tabindex="0" data-tab="system">01 System</div>
+                <div class="tab" role="tab" tabindex="0" data-tab="custom">02 Application</div>
+                <div class="tab" role="tab" tabindex="0" data-tab="prometheus">03 Prometheus</div>
+            </div>
+            <div class="meta-strip">
+                <span>Last sync: <strong id="lastUpdated" style="color: var(--sn-text);">-</strong></span>
+            </div>
+        </div>
+
+        <!-- System Tab -->
+        <section id="systemTab" class="tab-content active">
+            <!-- Reasoning / Health Trace Bar (beautifului.dev inspired) -->
+            <div class="trace-row" aria-label="Node telemetry summary">
+                <span class="trace-step"><span style="color: var(--sn-accent);">●</span> Version <strong id="version" style="color: var(--sn-text);">-</strong></span>
+                <span class="trace-sep">/</span>
+                <span class="trace-step">Uptime <strong id="uptime" style="color: var(--sn-text);">-</strong></span>
+                <span class="trace-sep">/</span>
+                <span class="trace-step">Started <strong id="startTime" style="color: var(--sn-text);">-</strong></span>
+            </div>
+
+            <div class="grid-3">
+                <article class="card">
                     <div class="card-header">
                         <h2 class="card-title">Memory</h2>
+                        <span class="pill">RAM</span>
                     </div>
-                    <div class="metric">
-                        <span class="metric-name">Usage</span>
-                        <span class="metric-value" id="memoryUsage">-</span>
-                    </div>
+                    <div class="kpi-value" id="memoryUsage">-</div>
                     <div class="progress-bar">
                         <div class="progress-value" id="memoryBar" style="width: 0%"></div>
                     </div>
@@ -231,37 +759,33 @@
                         <span class="metric-name">Free Memory</span>
                         <span class="metric-value" id="memoryFree">-</span>
                     </div>
-                </div>
-                
-                <div class="card">
+                </article>
+
+                <article class="card">
                     <div class="card-header">
-                        <h2 class="card-title">CPU</h2>
+                        <h2 class="card-title">CPU Compute</h2>
+                        <span class="pill">CORES</span>
                     </div>
-                    <div class="metric">
-                        <span class="metric-name">Usage</span>
-                        <span class="metric-value" id="cpuUsage">-</span>
-                    </div>
+                    <div class="kpi-value" id="cpuUsage">-</div>
                     <div class="progress-bar">
                         <div class="progress-value" id="cpuBar" style="width: 0%"></div>
                     </div>
                     <div class="metric">
-                        <span class="metric-name">CPU Count</span>
+                        <span class="metric-name">Logical CPUs</span>
                         <span class="metric-value" id="cpuCount">-</span>
                     </div>
-                </div>
-                
-                <div class="card">
-                    <div class="card-header">
-                        <h2 class="card-title">Process</h2>
-                    </div>
                     <div class="metric">
-                        <span class="metric-name">Memory Usage</span>
-                        <span class="metric-value" id="processMemory">-</span>
-                    </div>
-                    <div class="metric">
-                        <span class="metric-name">CPU Usage</span>
+                        <span class="metric-name">Process CPU</span>
                         <span class="metric-value" id="processCpu">-</span>
                     </div>
+                </article>
+
+                <article class="card">
+                    <div class="card-header">
+                        <h2 class="card-title">Node Process</h2>
+                        <span class="pill">IO</span>
+                    </div>
+                    <div class="kpi-value" id="processMemory">-</div>
                     <div class="metric">
                         <span class="metric-name">Disk Read</span>
                         <span class="metric-value" id="processDiskRead">-</span>
@@ -270,346 +794,564 @@
                         <span class="metric-name">Disk Written</span>
                         <span class="metric-value" id="processDiskWritten">-</span>
                     </div>
-                </div>
+                </article>
             </div>
-            
-            <div class="card">
+
+            <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Disk Usage</h2>
+                    <h2 class="card-title">Storage Volumes</h2>
+                    <span class="pill mono">DISK</span>
                 </div>
-                <table class="table" id="disksTable">
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Type</th>
-                            <th>Total</th>
-                            <th>Free</th>
-                            <th>Used</th>
-                            <th>Usage %</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
-            </div>
-            
-            <div class="card">
+                <div class="table-wrap">
+                    <table class="table" id="disksTable">
+                        <thead>
+                            <tr>
+                                <th>Volume</th>
+                                <th>Type</th>
+                                <th>Total</th>
+                                <th>Available</th>
+                                <th>Used</th>
+                                <th>Utilization</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="6" class="empty-state">Awaiting disk telemetry...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </article>
+
+            <article class="card">
                 <div class="card-header">
                     <h2 class="card-title">Network Interfaces</h2>
+                    <span class="pill mono">P2P / NIC</span>
                 </div>
-                <table class="table" id="networksTable">
-                    <thead>
-                        <tr>
-                            <th>Interface</th>
-                            <th>Received</th>
-                            <th>Transmitted</th>
-                            <th>Packets (RX/TX)</th>
-                            <th>Errors (RX/TX)</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
-            </div>
-        </div>
-        
-        <div id="customTab" class="tab-content">
+                <div class="table-wrap">
+                    <table class="table" id="networksTable">
+                        <thead>
+                            <tr>
+                                <th>Interface</th>
+                                <th>Received</th>
+                                <th>Transmitted</th>
+                                <th>Packets (RX / TX)</th>
+                                <th>Errors (RX / TX)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="5" class="empty-state">Awaiting network interface telemetry...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </article>
+        </section>
+
+        <!-- Application Metrics Tab -->
+        <section id="customTab" class="tab-content">
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Counters</h2>
+                    <input id="metricFilter" class="filter-input" type="search" placeholder="Filter metrics by name or label...">
                 </div>
-                <table class="table" id="countersTable">
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Value</th>
-                            <th>Labels</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
+                <div class="table-wrap">
+                    <table class="table" id="countersTable">
+                        <thead>
+                            <tr>
+                                <th>Metric Name</th>
+                                <th>Value</th>
+                                <th>Labels</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="3" class="empty-state">No counters reported yet</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
-            
+
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Gauges</h2>
+                    <span class="pill mono">LIVE</span>
                 </div>
-                <table class="table" id="gaugesTable">
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Value</th>
-                            <th>Labels</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
+                <div class="table-wrap">
+                    <table class="table" id="gaugesTable">
+                        <thead>
+                            <tr>
+                                <th>Metric Name</th>
+                                <th>Value</th>
+                                <th>Labels</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="3" class="empty-state">No gauges reported yet</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
-            
+
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Histograms</h2>
+                    <span class="pill mono">LATENCY / DIST</span>
                 </div>
-                <table class="table" id="histogramsTable">
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Count</th>
-                            <th>Min</th>
-                            <th>Max</th>
-                            <th>Mean</th>
-                            <th>Median</th>
-                            <th>P95</th>
-                            <th>Labels</th>
-                        </tr>
-                    </thead>
-                    <tbody></tbody>
-                </table>
+                <div class="table-wrap">
+                    <table class="table" id="histogramsTable">
+                        <thead>
+                            <tr>
+                                <th>Metric Name</th>
+                                <th>Count</th>
+                                <th>Min</th>
+                                <th>Max</th>
+                                <th>Mean</th>
+                                <th>Median</th>
+                                <th>P95</th>
+                                <th>Labels</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td colspan="8" class="empty-state">No histograms reported yet</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
-        </div>
-        
-        <div id="prometheusTab" class="tab-content">
+        </section>
+
+        <!-- Prometheus Tab -->
+        <section id="prometheusTab" class="tab-content">
             <div class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Prometheus Metrics</h2>
-                    <a href="/prometheus" target="_blank" class="refresh-button">Raw Metrics</a>
+                    <h2 class="card-title">Prometheus Exposition Format</h2>
+                    <div class="controls">
+                        <button id="copyPrometheusBtn" class="btn" type="button">Copy</button>
+                        <a href="/prometheus" target="_blank" rel="noopener noreferrer" class="btn btn--primary">Open Raw /prometheus</a>
+                    </div>
                 </div>
-                <pre id="prometheusContent" style="overflow:auto; white-space:pre-wrap;"></pre>
+                <pre id="prometheusContent" class="code-block"># Waiting for /prometheus endpoint...</pre>
             </div>
-        </div>
-    </div>
+        </section>
+    </main>
 
     <script>
-        // Formatting utilities
+        // Safe DOM helpers (prevents XSS from untrusted metric labels/interface names)
+        function createTextCell(text, isMono = false) {
+            const td = document.createElement('td');
+            if (isMono) td.className = 'mono-cell';
+            td.textContent = String(text);
+            return td;
+        }
+
         function formatBytes(bytes, decimals = 2) {
-            if (bytes === 0) return '0 Bytes';
-            
+            if (!bytes || bytes <= 0) return '0 B';
             const k = 1024;
             const dm = decimals < 0 ? 0 : decimals;
-            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
-            
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            
+            const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+            const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
             return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
         }
-        
+
         function formatDuration(seconds) {
-            const days = Math.floor(seconds / 86400);
-            seconds %= 86400;
-            const hours = Math.floor(seconds / 3600);
-            seconds %= 3600;
-            const minutes = Math.floor(seconds / 60);
-            seconds %= 60;
-            
+            let s = Math.max(0, Math.floor(seconds || 0));
+            const days = Math.floor(s / 86400); s %= 86400;
+            const hours = Math.floor(s / 3600); s %= 3600;
+            const minutes = Math.floor(s / 60); s %= 60;
             let result = '';
             if (days > 0) result += `${days}d `;
             if (hours > 0 || days > 0) result += `${hours}h `;
             if (minutes > 0 || hours > 0 || days > 0) result += `${minutes}m `;
-            result += `${Math.floor(seconds)}s`;
-            
-            return result;
+            return result + `${s}s`;
         }
-        
+
         function formatDate(dateStr) {
+            if (!dateStr) return '-';
             const date = new Date(dateStr);
-            return date.toLocaleString();
+            return Number.isNaN(date.getTime()) ? String(dateStr) : date.toLocaleString();
         }
-        
+
         function formatPercent(value) {
-            return value.toFixed(2) + '%';
+            return Number(value || 0).toFixed(2) + '%';
         }
-        
-        // Tab functionality
-        document.querySelectorAll('.tab').forEach(tab => {
-            tab.addEventListener('click', () => {
-                // Remove active class from all tabs and tab contents
-                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-                document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-                
-                // Add active class to clicked tab and corresponding content
-                tab.classList.add('active');
-                const tabName = tab.getAttribute('data-tab');
-                document.getElementById(tabName + 'Tab').classList.add('active');
-                
-                if (tabName === 'prometheus') {
-                    fetchPrometheusMetrics();
-                }
-            });
-        });
-        
-        // Metrics fetching and rendering
+
+        function thresholdColor(pct) {
+            if (pct > 85) return 'var(--sn-crimson)';
+            if (pct > 70) return 'var(--sn-amber)';
+            return 'var(--sn-accent)';
+        }
+
+        // State
         let metricsData = null;
         let countdownInterval = null;
         let countdownValue = 10;
-        
+        let activeFilter = '';
+
+        function setConnectionStatus(mode, label) {
+            const pill = document.getElementById('connectionPill');
+            const text = document.getElementById('connectionText');
+            pill.className = 'pill ' + (mode === 'live' ? 'pill--live' : mode === 'warn' ? 'pill--warn' : 'pill--error');
+            text.textContent = label;
+        }
+
+        function switchTab(tabName) {
+            document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.toggle('active', c.id === tabName + 'Tab'));
+            if (tabName === 'prometheus') fetchPrometheusMetrics();
+        }
+
+        document.querySelectorAll('.tab').forEach(tab => {
+            tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+            tab.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    switchTab(tab.dataset.tab);
+                }
+            });
+        });
+
+        // Theme toggle
+        function applyTheme(theme) {
+            document.documentElement.setAttribute('data-theme', theme);
+            try { localStorage.setItem('sn-theme', theme); } catch (_) {}
+            document.getElementById('themeToggle').textContent = theme === 'dark' ? '☀ Light' : '☾ Dark';
+        }
+
+        const savedTheme = (() => { try { return localStorage.getItem('sn-theme'); } catch (_) { return null; } })();
+        applyTheme(savedTheme || 'dark');
+        document.getElementById('themeToggle').addEventListener('click', () => {
+            const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+            applyTheme(next);
+        });
+
+        // Auto-refresh
         function updateCountdown() {
             document.getElementById('countdown').textContent = countdownValue;
             countdownValue--;
-            
             if (countdownValue < 0) {
                 countdownValue = 10;
                 fetchMetrics();
             }
         }
-        
+
         function setupAutoRefresh() {
-            const autoRefreshCheckbox = document.getElementById('autoRefresh');
-            
-            autoRefreshCheckbox.addEventListener('change', () => {
-                if (autoRefreshCheckbox.checked) {
+            const checkbox = document.getElementById('autoRefresh');
+            checkbox.addEventListener('change', () => {
+                clearInterval(countdownInterval);
+                if (checkbox.checked) {
                     countdownValue = 10;
                     countdownInterval = setInterval(updateCountdown, 1000);
                 } else {
-                    clearInterval(countdownInterval);
                     document.getElementById('countdown').textContent = '--';
                 }
             });
-            
-            // Initial setup of countdown
-            if (autoRefreshCheckbox.checked) {
+            if (checkbox.checked) {
                 countdownInterval = setInterval(updateCountdown, 1000);
             }
         }
-        
+
         function fetchMetrics() {
             fetch('/metrics')
-                .then(response => response.json())
+                .then(response => {
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    return response.json();
+                })
                 .then(data => {
                     metricsData = data;
+                    document.getElementById('offlineCallout').classList.remove('visible');
+                    setConnectionStatus('live', 'Live');
                     renderMetrics();
-                    document.getElementById('lastUpdated').textContent = new Date().toLocaleString();
+                    document.getElementById('lastUpdated').textContent = new Date().toLocaleTimeString();
                 })
-                .catch(error => {
-                    console.error('Error fetching metrics:', error);
+                .catch(() => {
+                    setConnectionStatus('warn', 'Offline');
+                    document.getElementById('offlineCallout').classList.add('visible');
                 });
         }
-        
+
         function fetchPrometheusMetrics() {
             fetch('/prometheus')
-                .then(response => response.text())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.text();
+                })
                 .then(data => {
                     document.getElementById('prometheusContent').textContent = data;
                 })
-                .catch(error => {
-                    console.error('Error fetching Prometheus metrics:', error);
+                .catch(() => {
+                    document.getElementById('prometheusContent').textContent =
+                        '# /prometheus endpoint unreachable.\n# Ensure supernova-node is running with metrics enabled.';
                 });
         }
-        
+
+        function loadDemoTelemetry() {
+            metricsData = {
+                node_info: {
+                    version: '1.0.0-RC5 (preview)',
+                    uptime_sec: 438912,
+                    start_time: new Date(Date.now() - 438912000).toISOString()
+                },
+                system: {
+                    memory: { utilization_pct: 42.6, total_bytes: 34359738368, used_bytes: 14637248512, free_bytes: 19722489856 },
+                    cpu: { usage_pct: 28.4, count: 16 },
+                    process: { memory_bytes: 1924136960, cpu_pct: 14.2, disk_read_bytes: 4823449600, disk_written_bytes: 19327352832 },
+                    disks: [
+                        { name: '/var/lib/supernova', disk_type: 'NVMe SSD', total_bytes: 2199023255552, available_bytes: 1583296743997, used_bytes: 615726511555, utilization_pct: 28.0 }
+                    ],
+                    networks: [
+                        { interface: 'eth0 (p2p:8333)', received_bytes: 12884901888, transmitted_bytes: 18468359372, received_packets: 9842100, transmitted_packets: 12043810, receive_errors: 0, transmit_errors: 0 }
+                    ]
+                },
+                counters: [
+                    { name: 'supernova_blocks_validated_total', value: 184920, labels: [{ name: 'network', value: 'testnet' }] },
+                    { name: 'supernova_mldsa_signatures_verified_total', value: 1492811, labels: [{ name: 'level', value: 'ml_dsa_65' }] },
+                    { name: 'supernova_green_attestations_accepted_total', value: 4120, labels: [{ name: 'epoch', value: '14' }] }
+                ],
+                gauges: [
+                    { name: 'supernova_peers_connected', value: 48, labels: [{ name: 'diversity_ok', value: 'true' }] },
+                    { name: 'supernova_mempool_transactions', value: 312, labels: [{ name: 'mev_protected', value: 'true' }] },
+                    { name: 'supernova_renewable_hashrate_pct', value: 84.5, labels: [{ name: 'verified', value: 'oracle_quorum' }] }
+                ],
+                histograms: [
+                    { name: 'supernova_block_validation_ms', count: 184920, min: 4.12, max: 142.80, mean: 18.45, median: 15.20, p95: 42.10, labels: [{ name: 'parallel', value: 'true' }] }
+                ]
+            };
+            document.getElementById('offlineCallout').classList.remove('visible');
+            setConnectionStatus('warn', 'Preview');
+            renderMetrics();
+            document.getElementById('lastUpdated').textContent = new Date().toLocaleTimeString() + ' (preview)';
+        }
+
+        function matchesFilter(name, labelsStr) {
+            if (!activeFilter) return true;
+            const q = activeFilter.toLowerCase();
+            return name.toLowerCase().includes(q) || labelsStr.toLowerCase().includes(q);
+        }
+
         function renderMetrics() {
             if (!metricsData) return;
-            
-            // Node information
+
             document.getElementById('version').textContent = metricsData.node_info.version;
             document.getElementById('uptime').textContent = formatDuration(metricsData.node_info.uptime_sec);
             document.getElementById('startTime').textContent = formatDate(metricsData.node_info.start_time);
-            
-            // Memory
+
             const memory = metricsData.system.memory;
             document.getElementById('memoryUsage').textContent = formatPercent(memory.utilization_pct);
-            document.getElementById('memoryBar').style.width = memory.utilization_pct + '%';
+            const memBar = document.getElementById('memoryBar');
+            memBar.style.width = Math.min(100, memory.utilization_pct) + '%';
+            memBar.style.background = thresholdColor(memory.utilization_pct);
             document.getElementById('memoryTotal').textContent = formatBytes(memory.total_bytes);
             document.getElementById('memoryUsed').textContent = formatBytes(memory.used_bytes);
             document.getElementById('memoryFree').textContent = formatBytes(memory.free_bytes);
-            
-            // CPU
+
             const cpu = metricsData.system.cpu;
             document.getElementById('cpuUsage').textContent = formatPercent(cpu.usage_pct);
-            document.getElementById('cpuBar').style.width = cpu.usage_pct + '%';
+            const cpuBar = document.getElementById('cpuBar');
+            cpuBar.style.width = Math.min(100, cpu.usage_pct) + '%';
+            cpuBar.style.background = thresholdColor(cpu.usage_pct);
             document.getElementById('cpuCount').textContent = cpu.count;
-            
-            // Process
-            const process = metricsData.system.process;
-            document.getElementById('processMemory').textContent = formatBytes(process.memory_bytes);
-            document.getElementById('processCpu').textContent = formatPercent(process.cpu_pct);
-            document.getElementById('processDiskRead').textContent = formatBytes(process.disk_read_bytes);
-            document.getElementById('processDiskWritten').textContent = formatBytes(process.disk_written_bytes);
-            
+
+            const proc = metricsData.system.process;
+            document.getElementById('processMemory').textContent = formatBytes(proc.memory_bytes);
+            document.getElementById('processCpu').textContent = formatPercent(proc.cpu_pct);
+            document.getElementById('processDiskRead').textContent = formatBytes(proc.disk_read_bytes);
+            document.getElementById('processDiskWritten').textContent = formatBytes(proc.disk_written_bytes);
+
             // Disks
-            const disksTable = document.querySelector('#disksTable tbody');
-            disksTable.innerHTML = '';
-            metricsData.system.disks.forEach(disk => {
-                const row = document.createElement('tr');
-                row.innerHTML = `
-                    <td>${disk.name}</td>
-                    <td>${disk.disk_type}</td>
-                    <td>${formatBytes(disk.total_bytes)}</td>
-                    <td>${formatBytes(disk.available_bytes)}</td>
-                    <td>${formatBytes(disk.used_bytes)}</td>
-                    <td>
-                        <div class="progress-bar" style="width:100px; display:inline-block; margin:0;">
-                            <div class="progress-value" style="width:${disk.utilization_pct}%; background-color:${disk.utilization_pct > 85 ? '#f85149' : disk.utilization_pct > 70 ? '#f97583' : '#2188ff'}"></div>
-                        </div>
-                        ${formatPercent(disk.utilization_pct)}
-                    </td>
-                `;
-                disksTable.appendChild(row);
+            const disksBody = document.querySelector('#disksTable tbody');
+            disksBody.replaceChildren();
+            (metricsData.system.disks || []).forEach(disk => {
+                const tr = document.createElement('tr');
+                tr.append(
+                    createTextCell(disk.name, true),
+                    createTextCell(disk.disk_type),
+                    createTextCell(formatBytes(disk.total_bytes), true),
+                    createTextCell(formatBytes(disk.available_bytes), true),
+                    createTextCell(formatBytes(disk.used_bytes), true)
+                );
+                const utilTd = document.createElement('td');
+                utilTd.className = 'mono-cell';
+                const wrap = document.createElement('span');
+                wrap.style.cssText = 'display:inline-flex;align-items:center;gap:0.55rem;';
+                const bar = document.createElement('span');
+                bar.className = 'progress-bar';
+                bar.style.cssText = 'width:84px;margin:0;display:inline-block;';
+                const fill = document.createElement('span');
+                fill.className = 'progress-value';
+                fill.style.display = 'block';
+                fill.style.width = Math.min(100, disk.utilization_pct) + '%';
+                fill.style.background = thresholdColor(disk.utilization_pct);
+                bar.appendChild(fill);
+                const pctSpan = document.createElement('span');
+                pctSpan.textContent = formatPercent(disk.utilization_pct);
+                wrap.append(bar, pctSpan);
+                utilTd.appendChild(wrap);
+                tr.appendChild(utilTd);
+                disksBody.appendChild(tr);
             });
-            
+
             // Networks
-            const networksTable = document.querySelector('#networksTable tbody');
-            networksTable.innerHTML = '';
-            metricsData.system.networks.forEach(network => {
-                const row = document.createElement('tr');
-                row.innerHTML = `
-                    <td>${network.interface}</td>
-                    <td>${formatBytes(network.received_bytes)}</td>
-                    <td>${formatBytes(network.transmitted_bytes)}</td>
-                    <td>${network.received_packets} / ${network.transmitted_packets}</td>
-                    <td>${network.receive_errors} / ${network.transmit_errors}</td>
-                `;
-                networksTable.appendChild(row);
+            const netBody = document.querySelector('#networksTable tbody');
+            netBody.replaceChildren();
+            (metricsData.system.networks || []).forEach(net => {
+                const tr = document.createElement('tr');
+                tr.append(
+                    createTextCell(net.interface, true),
+                    createTextCell(formatBytes(net.received_bytes), true),
+                    createTextCell(formatBytes(net.transmitted_bytes), true),
+                    createTextCell(`${net.received_packets} / ${net.transmitted_packets}`, true),
+                    createTextCell(`${net.receive_errors} / ${net.transmit_errors}`, true)
+                );
+                netBody.appendChild(tr);
             });
-            
+
             // Counters
-            const countersTable = document.querySelector('#countersTable tbody');
-            countersTable.innerHTML = '';
-            metricsData.counters.forEach(counter => {
-                const row = document.createElement('tr');
-                const labels = counter.labels.map(label => `${label.name}=${label.value}`).join(', ');
-                row.innerHTML = `
-                    <td>${counter.name}</td>
-                    <td>${counter.value}</td>
-                    <td>${labels}</td>
-                `;
-                countersTable.appendChild(row);
+            const countersBody = document.querySelector('#countersTable tbody');
+            countersBody.replaceChildren();
+            (metricsData.counters || []).forEach(c => {
+                const labels = (c.labels || []).map(l => `${l.name}=${l.value}`).join(', ');
+                if (!matchesFilter(c.name, labels)) return;
+                const tr = document.createElement('tr');
+                tr.append(createTextCell(c.name, true), createTextCell(c.value, true), createTextCell(labels || '-', true));
+                countersBody.appendChild(tr);
             });
-            
+            if (!countersBody.children.length) {
+                const tr = document.createElement('tr');
+                const td = createTextCell('No matching counters'); td.colSpan = 3; td.className = 'empty-state';
+                tr.appendChild(td); countersBody.appendChild(tr);
+            }
+
             // Gauges
-            const gaugesTable = document.querySelector('#gaugesTable tbody');
-            gaugesTable.innerHTML = '';
-            metricsData.gauges.forEach(gauge => {
-                const row = document.createElement('tr');
-                const labels = gauge.labels.map(label => `${label.name}=${label.value}`).join(', ');
-                row.innerHTML = `
-                    <td>${gauge.name}</td>
-                    <td>${gauge.value}</td>
-                    <td>${labels}</td>
-                `;
-                gaugesTable.appendChild(row);
+            const gaugesBody = document.querySelector('#gaugesTable tbody');
+            gaugesBody.replaceChildren();
+            (metricsData.gauges || []).forEach(g => {
+                const labels = (g.labels || []).map(l => `${l.name}=${l.value}`).join(', ');
+                if (!matchesFilter(g.name, labels)) return;
+                const tr = document.createElement('tr');
+                tr.append(createTextCell(g.name, true), createTextCell(g.value, true), createTextCell(labels || '-', true));
+                gaugesBody.appendChild(tr);
             });
-            
+            if (!gaugesBody.children.length) {
+                const tr = document.createElement('tr');
+                const td = createTextCell('No matching gauges'); td.colSpan = 3; td.className = 'empty-state';
+                tr.appendChild(td); gaugesBody.appendChild(tr);
+            }
+
             // Histograms
-            const histogramsTable = document.querySelector('#histogramsTable tbody');
-            histogramsTable.innerHTML = '';
-            metricsData.histograms.forEach(histogram => {
-                const row = document.createElement('tr');
-                const labels = histogram.labels.map(label => `${label.name}=${label.value}`).join(', ');
-                row.innerHTML = `
-                    <td>${histogram.name}</td>
-                    <td>${histogram.count}</td>
-                    <td>${histogram.min.toFixed(2)}</td>
-                    <td>${histogram.max.toFixed(2)}</td>
-                    <td>${histogram.mean.toFixed(2)}</td>
-                    <td>${histogram.median.toFixed(2)}</td>
-                    <td>${histogram.p95.toFixed(2)}</td>
-                    <td>${labels}</td>
-                `;
-                histogramsTable.appendChild(row);
+            const histBody = document.querySelector('#histogramsTable tbody');
+            histBody.replaceChildren();
+            (metricsData.histograms || []).forEach(h => {
+                const labels = (h.labels || []).map(l => `${l.name}=${l.value}`).join(', ');
+                if (!matchesFilter(h.name, labels)) return;
+                const tr = document.createElement('tr');
+                tr.append(
+                    createTextCell(h.name, true),
+                    createTextCell(h.count, true),
+                    createTextCell(Number(h.min).toFixed(2), true),
+                    createTextCell(Number(h.max).toFixed(2), true),
+                    createTextCell(Number(h.mean).toFixed(2), true),
+                    createTextCell(Number(h.median).toFixed(2), true),
+                    createTextCell(Number(h.p95).toFixed(2), true),
+                    createTextCell(labels || '-', true)
+                );
+                histBody.appendChild(tr);
             });
+            if (!histBody.children.length) {
+                const tr = document.createElement('tr');
+                const td = createTextCell('No matching histograms'); td.colSpan = 8; td.className = 'empty-state';
+                tr.appendChild(td); histBody.appendChild(tr);
+            }
         }
-        
-        // Initialize
+
+        // Interactive terminal command processor
+        const termOut = document.getElementById('terminalOutput');
+        function printTerminal(msg) {
+            termOut.textContent = msg;
+            termOut.classList.add('visible');
+        }
+
+        function runCommand(raw) {
+            const cmd = raw.trim();
+            if (!cmd) return;
+            const [head, ...rest] = cmd.split(/\s+/);
+            const arg = rest.join(' ');
+            switch (head.toLowerCase()) {
+                case 'help':
+                    printTerminal(
+                        'Available commands:\n' +
+                        '  system          Switch to System telemetry tab\n' +
+                        '  app             Switch to Application counters/gauges/histograms\n' +
+                        '  prometheus      Switch to Prometheus exposition view\n' +
+                        '  filter <text>   Filter application metrics by name or label\n' +
+                        '  refresh         Fetch fresh /metrics snapshot\n' +
+                        '  demo            Load preview telemetry when offline\n' +
+                        '  theme           Toggle dark / light mode\n' +
+                        '  clear           Clear terminal output'
+                    );
+                    break;
+                case 'system': switchTab('system'); printTerminal('-> Switched to 01 System'); break;
+                case 'app':
+                case 'custom': switchTab('custom'); printTerminal('-> Switched to 02 Application'); break;
+                case 'prometheus':
+                case 'prom': switchTab('prometheus'); printTerminal('-> Switched to 03 Prometheus'); break;
+                case 'refresh': fetchMetrics(); printTerminal('-> Requested fresh /metrics snapshot'); break;
+                case 'demo': loadDemoTelemetry(); printTerminal('-> Loaded offline preview telemetry'); break;
+                case 'theme': document.getElementById('themeToggle').click(); printTerminal('-> Toggled color theme'); break;
+                case 'filter':
+                    activeFilter = arg;
+                    document.getElementById('metricFilter').value = arg;
+                    switchTab('custom');
+                    renderMetrics();
+                    printTerminal(arg ? `-> Filtering metrics by "${arg}"` : '-> Cleared metric filter');
+                    break;
+                case 'clear':
+                    termOut.textContent = '';
+                    termOut.classList.remove('visible');
+                    break;
+                default:
+                    printTerminal(`Unknown command "${head}". Type "help" for available commands.`);
+            }
+        }
+
+        document.getElementById('terminalForm').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const input = document.getElementById('terminalInput');
+            runCommand(input.value);
+            input.value = '';
+        });
+
+        document.querySelectorAll('.chip[data-cmd]').forEach(chip => {
+            chip.addEventListener('click', () => runCommand(chip.dataset.cmd));
+        });
+
+        document.getElementById('metricFilter').addEventListener('input', (e) => {
+            activeFilter = e.target.value;
+            renderMetrics();
+        });
+
+        document.getElementById('copyPrometheusBtn').addEventListener('click', async () => {
+            const btn = document.getElementById('copyPrometheusBtn');
+            try {
+                await navigator.clipboard.writeText(document.getElementById('prometheusContent').textContent);
+                btn.textContent = '✓ Copied';
+                setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+            } catch (_) {
+                btn.textContent = 'Copy failed';
+                setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+            }
+        });
+
+        // Keyboard shortcuts
+        document.addEventListener('keydown', (e) => {
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+            if (e.key === '/') { e.preventDefault(); document.getElementById('terminalInput').focus(); }
+            if (e.key === '1') switchTab('system');
+            if (e.key === '2') switchTab('custom');
+            if (e.key === '3') switchTab('prometheus');
+            if (e.key === 'r') fetchMetrics();
+        });
+
         document.getElementById('refreshButton').addEventListener('click', fetchMetrics);
+        document.getElementById('loadDemoButton').addEventListener('click', loadDemoTelemetry);
+
         setupAutoRefresh();
         fetchMetrics();
     </script>
 </body>
-</html> 
+</html>

@@ -7,7 +7,7 @@ Cargo.lock
 # Security - NEVER commit these
 deployment/docker/secrets/
 deployment/docker/.env
-secrets/
+/secrets/
 *.key
 *.pem
 *.cert
