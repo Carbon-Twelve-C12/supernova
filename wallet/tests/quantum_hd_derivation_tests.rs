@@ -15,6 +15,13 @@
 
 use wallet::quantum_wallet::{QuantumHDDerivation, QuantumHDConfig, HDDerivationError};
 
+/// Deterministic high-entropy 32-byte test seed (avoids all-identical-byte RNG-failure rejection).
+fn test_seed(salt: u8) -> Vec<u8> {
+    (0u8..32)
+        .map(|i| i.wrapping_mul(37).wrapping_add(salt) ^ (i.rotate_left(3)))
+        .collect()
+}
+
 #[test]
 fn test_quantum_hd_config_constants() {
     // SECURITY TEST: Verify HD configuration constants
@@ -61,7 +68,7 @@ fn test_insufficient_entropy_rejected() {
 fn test_sufficient_entropy_accepted() {
     // SECURITY TEST: 256-bit seeds should be accepted
     
-    let good_seed = vec![1u8; 32]; // 256 bits
+    let good_seed = test_seed(1); // 256 bits
     let result = QuantumHDDerivation::from_seed(good_seed);
     
     assert!(result.is_ok(), "256-bit seed should be accepted");
@@ -73,7 +80,7 @@ fn test_sufficient_entropy_accepted() {
 fn test_child_key_derivation_succeeds() {
     // SECURITY TEST: Child key derivation produces valid output
     
-    let seed = vec![42u8; 32];
+    let seed = test_seed(42);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let child_key = hd.derive_child_key(0);
@@ -90,7 +97,7 @@ fn test_child_key_derivation_succeeds() {
 fn test_different_indices_produce_different_keys() {
     // SECURITY TEST: Each index produces unique key (unpredictability)
     
-    let seed = vec![123u8; 32];
+    let seed = test_seed(123);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let key0 = hd.derive_child_key(0).unwrap();
@@ -111,7 +118,7 @@ fn test_different_indices_produce_different_keys() {
 fn test_index_boundary_validation() {
     // SECURITY TEST: Index validation prevents overflow
     
-    let seed = vec![1u8; 32];
+    let seed = test_seed(2);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     // Maximum valid index
@@ -133,7 +140,7 @@ fn test_index_boundary_validation() {
 fn test_forward_secrecy() {
     // SECURITY TEST: Compromising one child key doesn't reveal others
     
-    let seed = vec![99u8; 32];
+    let seed = test_seed(99);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     // Derive several keys
@@ -160,7 +167,7 @@ fn test_forward_secrecy() {
 fn test_purpose_based_derivation() {
     // SECURITY TEST: Purpose-based derivation produces distinct keys
     
-    let seed = vec![42u8; 32];
+    let seed = test_seed(42);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let signing_key = hd.derive_for_purpose("signing", 0).unwrap();
@@ -179,7 +186,7 @@ fn test_purpose_based_derivation() {
 fn test_high_entropy_material() {
     // SECURITY TEST: Derived material has high entropy
     
-    let seed = vec![77u8; 32];
+    let seed = test_seed(77);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let key_material = hd.derive_child_key(0).unwrap();
@@ -199,7 +206,7 @@ fn test_high_entropy_material() {
 fn test_multiple_key_derivation() {
     // SECURITY TEST: Batch derivation works correctly
     
-    let seed = vec![55u8; 32];
+    let seed = test_seed(55);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let keys = hd.derive_child_keys(0, 10).unwrap();
@@ -220,7 +227,7 @@ fn test_multiple_key_derivation() {
 fn test_zero_index_allowed() {
     // SECURITY TEST: Index 0 should be valid
     
-    let seed = vec![1u8; 32];
+    let seed = test_seed(3);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     let result = hd.derive_child_key(0);
@@ -233,7 +240,7 @@ fn test_zero_index_allowed() {
 fn test_large_index_supported() {
     // SECURITY TEST: Support for large indices (billions of addresses)
     
-    let seed = vec![1u8; 32];
+    let seed = test_seed(4);
     let hd = QuantumHDDerivation::from_seed(seed).unwrap();
     
     // Test large index

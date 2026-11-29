@@ -14,9 +14,10 @@
       "cli": 2,
       "green-verification": 4
     },
-    "specs_verified": 8,
-    "broken_mutations_proven": 9,
-    "verified": 6
+    "specs_verified": 10,
+    "broken_mutations_proven": 11,
+    "conformance_traces_verified": 10,
+    "verified": 20
   },
   "state_machines": [
     {

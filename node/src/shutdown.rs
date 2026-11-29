@@ -640,7 +640,15 @@ mod tests {
     use std::time::Duration;
 
     async fn create_test_node() -> Arc<Node> {
-        let config = NodeConfig::default();
+        static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut config = NodeConfig::default();
+        config.storage.db_path = std::env::temp_dir().join(format!(
+            "supernova-shutdown-test-{}-{}",
+            std::process::id(),
+            id
+        ));
+        config.network.listen_addr = "/ip4/127.0.0.1/tcp/0".to_string();
         Arc::new(
             Node::new(config)
                 .await

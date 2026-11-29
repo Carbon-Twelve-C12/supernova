@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use actix_web::{
         http::StatusCode,
-        test::{call_service, init_service, TestRequest},
+        test::{call_service, init_service, try_call_service, TestRequest},
         web, App, HttpResponse,
     };
 
@@ -319,12 +319,15 @@ mod tests {
         // Make 6 requests (over limit)
         for i in 0..6 {
             let req = TestRequest::get().uri("/").to_request();
-            let resp = call_service(&app, req).await;
+            let status = match try_call_service(&app, req).await {
+                Ok(resp) => resp.status(),
+                Err(err) => err.error_response().status(),
+            };
 
             if i < 5 {
-                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(status, StatusCode::OK);
             } else {
-                assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
             }
         }
     }
@@ -436,16 +439,28 @@ mod tests {
 
         // Third request should get 429 with Retry-After header
         let req = TestRequest::get().uri("/").to_request();
-        let resp = call_service(&app, req).await;
-        
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        
-        // Check Retry-After header is present
-        let retry_after = resp.headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok());
-        
+        let (status, retry_after) = match try_call_service(&app, req).await {
+            Ok(resp) => (
+                resp.status(),
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ),
+            Err(err) => {
+                let err_resp = err.error_response();
+                (
+                    err_resp.status(),
+                    err_resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok()),
+                )
+            }
+        };
+
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(retry_after.is_some(), "Retry-After header should be present on 429");
         assert_eq!(retry_after.unwrap(), 120, "Retry-After should match window_secs");
     }

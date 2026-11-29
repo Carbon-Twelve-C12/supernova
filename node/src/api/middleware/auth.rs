@@ -304,7 +304,7 @@ mod tests {
     use super::*;
     use actix_web::{
         http::StatusCode,
-        test::{call_service, init_service, TestRequest},
+        test::{call_service, init_service, try_call_service, TestRequest},
         web, App, HttpResponse,
     };
 
@@ -344,8 +344,11 @@ mod tests {
             .insert_header((header::AUTHORIZATION, "Bearer invalid-key"))
             .to_request();
 
-        let resp = call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let status = match try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.error_response().status(),
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[actix_web::test]
@@ -417,8 +420,11 @@ mod tests {
         // Request without auth header should fail
         let req = TestRequest::get().uri("/secure").to_request();
 
-        let resp = call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let status = match try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.error_response().status(),
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Request with wrong key should fail
         let req = TestRequest::get()
@@ -426,7 +432,10 @@ mod tests {
             .insert_header((header::AUTHORIZATION, "Bearer wrong-key"))
             .to_request();
 
-        let resp = call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let status = match try_call_service(&app, req).await {
+            Ok(resp) => resp.status(),
+            Err(err) => err.error_response().status(),
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

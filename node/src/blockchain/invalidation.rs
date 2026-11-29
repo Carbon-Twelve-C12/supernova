@@ -153,55 +153,62 @@ impl InvalidBlockTracker {
         parent_hash: Option<[u8; 32]>,
         height: Option<u64>,
     ) -> Result<(), InvalidationError> {
-        let mut invalid_blocks = self
-            .invalid_blocks
-            .write()
-            .map_err(|_| InvalidationError::LockPoisoned)?;
-        let mut permanent_invalid = self
-            .permanent_invalid
-            .write()
-            .map_err(|_| InvalidationError::LockPoisoned)?;
-
-        // Check if already tracked
-        let existing = invalid_blocks.get(&block_hash);
-        let attempt_count = existing.map(|b| b.attempt_count + 1).unwrap_or(1);
-        let permanent = attempt_count >= self.config.max_attempts;
-
-        let invalid_block = InvalidBlock {
-            block_hash,
-            reason: reason.clone(),
-            invalidated_at: Utc::now(),
-            attempt_count,
-            permanent,
-            parent_hash,
-            height,
-        };
-
-        invalid_blocks.insert(block_hash, invalid_block.clone());
-
-        if permanent {
-            permanent_invalid.insert(block_hash);
-        }
-
-        // Track parent-child relationship
-        if let Some(parent) = parent_hash {
-            let mut parent_map = self
-                .parent_to_children
+        // Scope write guards before calling `mark_descendants_invalid` or
+        // `cleanup_old_entries`; std::sync::RwLock is non-reentrant and holding
+        // write locks across those calls self-deadlocks the node.
+        let should_cleanup = {
+            let mut invalid_blocks = self
+                .invalid_blocks
                 .write()
                 .map_err(|_| InvalidationError::LockPoisoned)?;
-            parent_map
-                .entry(parent)
-                .or_insert_with(Vec::new)
-                .push(block_hash);
-        }
+            let mut permanent_invalid = self
+                .permanent_invalid
+                .write()
+                .map_err(|_| InvalidationError::LockPoisoned)?;
 
-        // Mark descendants as invalid if enabled
+            // Check if already tracked
+            let existing = invalid_blocks.get(&block_hash);
+            let attempt_count = existing.map(|b| b.attempt_count + 1).unwrap_or(1);
+            let permanent = attempt_count >= self.config.max_attempts;
+
+            let invalid_block = InvalidBlock {
+                block_hash,
+                reason: reason.clone(),
+                invalidated_at: Utc::now(),
+                attempt_count,
+                permanent,
+                parent_hash,
+                height,
+            };
+
+            invalid_blocks.insert(block_hash, invalid_block);
+
+            if permanent {
+                permanent_invalid.insert(block_hash);
+            }
+
+            // Track parent-child relationship
+            if let Some(parent) = parent_hash {
+                let mut parent_map = self
+                    .parent_to_children
+                    .write()
+                    .map_err(|_| InvalidationError::LockPoisoned)?;
+                parent_map
+                    .entry(parent)
+                    .or_insert_with(Vec::new)
+                    .push(block_hash);
+            }
+
+            invalid_blocks.len() > self.config.max_tracked_blocks
+        };
+
+        // Mark descendants as invalid if enabled (locks released above)
         if self.config.mark_descendants {
             self.mark_descendants_invalid(block_hash, &reason)?;
         }
 
-        // Cleanup if needed
-        if invalid_blocks.len() > self.config.max_tracked_blocks {
+        // Cleanup if needed (locks released above)
+        if should_cleanup {
             self.cleanup_old_entries()?;
         }
 

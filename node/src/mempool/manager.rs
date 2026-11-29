@@ -137,13 +137,15 @@ impl OrphanPool {
     fn add_orphan(&self, tx_hash: [u8; 32], entry: EnhancedMempoolEntry) {
         // Check size limit
         if self.entries.len() >= self.max_size {
-            // Evict oldest orphan
-            if let Some(oldest_entry) = self
+            // Evict oldest orphan — drop the DashMap iterator read guard BEFORE
+            // calling remove_orphan() to avoid a same-shard write self-deadlock.
+            let oldest_key = self
                 .entries
                 .iter()
                 .min_by_key(|e| e.value().timestamp)
-            {
-                self.remove_orphan(*oldest_entry.key());
+                .map(|e| *e.key());
+            if let Some(key) = oldest_key {
+                self.remove_orphan(key);
             }
         }
 
@@ -161,13 +163,17 @@ impl OrphanPool {
     /// Remove an orphan transaction
     fn remove_orphan(&self, tx_hash: [u8; 32]) -> Option<EnhancedMempoolEntry> {
         if let Some((_, entry)) = self.entries.remove(&tx_hash) {
-            // Remove from orphan index
+            // Remove from orphan index — drop the DashMap write guard BEFORE
+            // removing an empty key to avoid a same-shard self-deadlock.
             for input_ref in &entry.inputs {
-                if let Some(mut orphans_list) = self.orphans.get_mut(input_ref) {
+                let is_empty = if let Some(mut orphans_list) = self.orphans.get_mut(input_ref) {
                     orphans_list.retain(|&h| h != tx_hash);
-                    if orphans_list.is_empty() {
-                        self.orphans.remove(input_ref);
-                    }
+                    orphans_list.is_empty()
+                } else {
+                    false
+                };
+                if is_empty {
+                    self.orphans.remove(input_ref);
                 }
             }
             Some(entry)
