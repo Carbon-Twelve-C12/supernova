@@ -136,13 +136,31 @@ impl Miner {
         _prev_block_hash: [u8; 32],
         _current_height: u64,
     ) -> Result<(), String> {
+        // Prevent concurrent overlapping mining sessions (SingleActiveSession in specs/MinerLifecycle.tla)
+        if self
+            .metrics
+            .active_workers
+            .compare_exchange(
+                0,
+                self.num_threads as u64,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err("Mining session is already running".to_string());
+        }
+
+        // Clear any prior stop/pause signals so restarts run cleanly (NoStaleStopOnMining)
+        self.stop_signal.store(false, Ordering::Release);
+        for worker in &self.workers {
+            worker.pause_signal.store(false, Ordering::Release);
+        }
+
         info!(
             "Starting mining with {} workers at height {}",
             self.num_threads, _current_height
         );
-        self.metrics
-            .active_workers
-            .store(self.num_threads as u64, Ordering::Relaxed);
 
         // Update current height for all workers
         self.current_height
@@ -195,12 +213,12 @@ impl Miner {
         for handle in handles {
             if let Err(e) = handle.await {
                 error!("Mining task error: {}", e);
-                self.metrics.active_workers.fetch_sub(1, Ordering::Relaxed);
             }
         }
 
         metrics_handle.abort();
         template_refresh_handle.abort();
+        self.metrics.active_workers.store(0, Ordering::SeqCst);
         Ok(())
     }
 
@@ -237,7 +255,7 @@ impl Miner {
     }
 
     pub fn stop_mining(&self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.store(true, Ordering::Release);
         info!("Mining stopped");
     }
 
@@ -289,8 +307,11 @@ impl MiningWorker {
         let start_time = Instant::now();
         let mut current_nonce = self.worker_id as u32 * 1_000_000;
 
-        while !self.stop_signal.load(Ordering::Relaxed) {
-            while self.pause_signal.load(Ordering::Relaxed) {
+        while !self.stop_signal.load(Ordering::Acquire) {
+            while self.pause_signal.load(Ordering::Acquire) {
+                if self.stop_signal.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
 

@@ -64,6 +64,18 @@ pub enum GreenError {
     #[error("insufficient bond: have {have}, need {need}")]
     InsufficientBond { have: u64, need: u64 },
 
+    /// The oracle is already registered in the registry (re-bonding would erase slashing/unbonding history).
+    #[error("oracle is already bonded")]
+    AlreadyBonded,
+
+    /// The oracle has already initiated unbonding (unbonding height is immutable).
+    #[error("oracle is already unbonding")]
+    AlreadyUnbonding,
+
+    /// The attestation's committee_epoch does not match the active committee's epoch.
+    #[error("committee epoch mismatch: attestation epoch {attestation} != committee epoch {committee}")]
+    CommitteeEpochMismatch { attestation: u64, committee: u64 },
+
     /// An underlying ML-DSA / quantum crypto operation failed.
     #[error("quantum crypto error: {0}")]
     Quantum(#[from] QuantumError),

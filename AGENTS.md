@@ -1,0 +1,57 @@
+# AGENTS.md — Supernova Engineering & Formal Verification Guide
+
+This guide gives coding agents and developers the exact invariants, state-machine registry, verification commands, and safety conventions required when working in `supernova`.
+
+---
+
+## 1. Formal Verification & State Machines (`everystate`)
+
+Supernova maintains a machine-readable registry of **all 82 implicit and partially-explicit state machines** across the workspace in [`specs/registry.json`](specs/registry.json), backed by executable TLA+ specifications in [`specs/`](specs/) checked with [`everystate`](https://github.com/mattzcarey/everystate) (zero-Java, Rust-native TLA+ model checker).
+
+### Required Workflow When Modifying Any State Machine
+
+1. **Look up the state machine** in [`specs/registry.json`](specs/registry.json) before editing any lifecycle, locking, retry, timeout, or status-transition code.
+2. **Run all formal specs, broken-mutation proofs, and trace conformance checks**:
+   ```bash
+   ./scripts/verify-specs.sh          # human-readable
+   ./scripts/verify-specs.sh --json   # structured JSON for agents & CI
+   ```
+3. **Check a single spec directly** (with structured counterexample output):
+   ```bash
+   everystate -json specs/<SpecName>.tla
+   everystate -json -config specs/<SpecName>Broken.cfg specs/<SpecName>.tla
+   ```
+4. **Verify real Rust execution traces against the TLA+ model** (`everystate conform`):
+   ```bash
+   everystate conform -json -trace specs/traces/<SpecName>.<scenario>.jsonl specs/<SpecName>.tla
+   ```
+5. **Follow the formal-verification skill** in [`specs/FORMAL_VERIFICATION_SKILL.md`](specs/FORMAL_VERIFICATION_SKILL.md) (mirror into `.claude/skills/formal-verification/SKILL.md` for local Claude/agent sessions) whenever hardening another cataloged state machine from `specs/registry.json`:
+   - Pick the user-harming promise first.
+   - Model indivisible steps and failure modes in `specs/<Name>.tla`, commenting exact Rust files & functions on every action.
+   - Always include a `*Broken.cfg` reproducing the pre-fix defect (must fail with exit `12` or `13`) alongside the verified `.cfg` (must pass with exit `0`).
+   - Never weaken an invariant or model to get a pass.
+   - Update `specs/registry.json` and `scripts/verify-specs.sh` when adding a new spec.
+
+---
+
+## 2. Formally Verified Specs Currently Active
+
+| Spec | Rust Modules Covered | Key Promises Checked |
+|---|---|---|
+| [`specs/OracleSlashing.tla`](specs/OracleSlashing.tla) | `supernova-core/src/environmental/oracle_registry.rs` | `SlashedAtMostOnce`, `NeverSlashedBeforeGrace`, `OverturnedNeverSlashes`, `StakeAccountingConsistent` |
+| [`specs/KeyRotation.tla`](specs/KeyRotation.tla) | `supernova-core/src/crypto/key_rotation.rs` | `OldKeyEntersGraceOnRotate`, `RevokedNeverVerifies`, `NoActiveInHistory`, `ActiveHasNoGraceWindow` |
+| [`specs/LightningChannel.tla`](specs/LightningChannel.tla) | `supernova-core/src/lightning/{channel,atomic_operations,payment,invoice}.rs` | `FundsConserved`, `NoSplitBrain`, `HtlcOpsOnlyWhenActive`, `ClosingNegotiationHasNoPendingHtlcs` |
+| [`specs/AtomicSwapHTLC.tla`](specs/AtomicSwapHTLC.tla) | `supernova-core/src/atomic_swap/{htlc,monitor}.rs` | `MutualExclusionOutcome`, `HtlcSyncedWithSwap`, `ExpiredIsRefundable` |
+| [`specs/WalletKeystoreUtxo.tla`](specs/WalletKeystoreUtxo.tla) | `wallet/src/quantum_wallet/{keystore,utxo_index}.rs` | `NoAuthBypassReinit`, `UnlockedImpliesInit`, `NoDuplicateBalance`, `DisjointUtxoStates`, `SpentIsTerminal` |
+| [`specs/MinerLifecycle.tla`](specs/MinerLifecycle.tla) | `miner/src/mining/{worker,coordinator}.rs` | `SingleActiveSession`, `NoStaleStopOnMining`, `StoppingEventuallyExits` (liveness) |
+| [`specs/GreenOracleRegistry.tla`](specs/GreenOracleRegistry.tla) | `green-verification/src/{oracle,attestation}.rs` | `SlashHistoryMonotonic`, `UnbondingImmutable`, `EpochBoundAttestation` |
+| [`specs/NodeShutdownAndMEV.tla`](specs/NodeShutdownAndMEV.tla) | `node/src/shutdown.rs`, `node/src/mempool/mev_protection.rs` | `ShutdownPhaseMonotonic`, `EarlyRevealPreservesCommitment` |
+
+---
+
+## 3. Repository Conventions & Non-Negotiables
+
+- **Panic-free production Rust (`ADR-0009`):** `supernova-core` and `node` deny `clippy::unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, `unimplemented` outside `#[cfg(test)]`. Never add `#[allow(...)]`; propagate `Result` or recover lock poison safely.
+- **No breaking public API changes:** Prefer additive state enums/helpers (`can_transition_to`, `state()`), `#[serde(default)]` fields, and `Result` transition guards that keep existing callers compiling.
+- **`supernova-core` integration tests:** `supernova-core/Cargo.toml` sets `autotests = false`; new integration test files must be registered explicitly in `Cargo.toml`.
+- **Architecture decisions:** Workspace-wide conventions live in [`docs/adr/`](docs/adr/) (see [`ADR-0010`](docs/adr/0010-explicit-state-machines-and-formal-verification.md)).

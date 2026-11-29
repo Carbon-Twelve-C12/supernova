@@ -152,8 +152,11 @@ impl MiningWorker {
         let metrics_interval = 1_000_000;
         let start_time = Instant::now();
 
-        while !self.stop_signal.load(Ordering::Relaxed) {
-            while self.pause_signal.load(Ordering::Relaxed) {
+        while !self.stop_signal.load(Ordering::Acquire) {
+            while self.pause_signal.load(Ordering::Acquire) {
+                if self.stop_signal.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
 
@@ -362,5 +365,41 @@ mod tests {
 
         metrics.record_block_found();
         assert_eq!(metrics.get_stats().blocks_mined, 1);
+    }
+
+    #[tokio::test]
+    async fn test_paused_worker_exits_on_stop_signal() {
+        let (tx, _rx) = mpsc::channel(1);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        let mempool = Arc::new(MockMempool);
+
+        let worker = Arc::new(MiningWorker::new(
+            Arc::clone(&stop_signal),
+            tx,
+            AtomicU32::new(0x1d00_ffff),
+            0,
+            mempool,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            NetworkType::Regtest,
+        ));
+
+        // Pause BEFORE stopping — pre-fix code deadlocked here forever
+        // (StoppingEventuallyExits liveness property in specs/MinerLifecycle.tla).
+        worker.pause();
+
+        let worker_clone = Arc::clone(&worker);
+        let handle = tokio::spawn(async move {
+            worker_clone.mine_block(1, [0u8; 32], vec![1, 2, 3]).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop_signal.store(true, Ordering::Release);
+
+        let exited = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("paused worker must exit promptly when stop_signal is set")
+            .unwrap();
+        assert!(exited.is_ok());
     }
 }

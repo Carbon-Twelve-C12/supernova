@@ -178,6 +178,7 @@ impl AtomicChannelState {
             (Active, ClosingNegotiation) => true,
             (Active, ForceClosed) => true,
             (ClosingNegotiation, Closed) => true,
+            (ClosingNegotiation, ForceClosed) => true,
             // Allow same state (no-op)
             (a, b) if a == b => true,
             // All other transitions are invalid
@@ -337,6 +338,17 @@ impl AtomicChannel {
 
     /// Settle an HTLC atomically
     pub fn settle_htlc(&self, htlc_id: u64, preimage: [u8; 32]) -> AtomicResult<()> {
+        // Enforce LightningChannel state machine: only Active channels may settle HTLCs.
+        let current_state = self.state.get_state()?;
+        if current_state != ChannelState::Active {
+            return Err(AtomicOperationError::ChannelError(
+                ChannelError::InvalidState(format!(
+                    "Cannot settle HTLC in state {:?}",
+                    current_state
+                )),
+            ));
+        }
+
         // Acquire HTLC lock
         let _htlc_guard = self.state.htlc_lock.lock().map_err(|e| {
             AtomicOperationError::LockError(format!("Failed to acquire HTLC lock: {}", e))
@@ -442,6 +454,17 @@ impl AtomicChannel {
 
     /// Fail an HTLC atomically
     pub fn fail_htlc(&self, htlc_id: u64, reason: &str) -> AtomicResult<()> {
+        // Enforce LightningChannel state machine: only Active channels may fail HTLCs.
+        let current_state = self.state.get_state()?;
+        if current_state != ChannelState::Active {
+            return Err(AtomicOperationError::ChannelError(
+                ChannelError::InvalidState(format!(
+                    "Cannot fail HTLC in state {:?}",
+                    current_state
+                )),
+            ));
+        }
+
         // Acquire HTLC lock
         let _htlc_guard = self.state.htlc_lock.lock().map_err(|e| {
             AtomicOperationError::LockError(format!("Failed to acquire HTLC lock: {}", e))
@@ -590,9 +613,16 @@ impl AtomicChannel {
         self.state.get_state()
     }
 
-    /// Set channel state
+    /// Set channel state atomically across both the mirror state and inner Channel
+    /// (prevents split-brain; verified by `specs/LightningChannel.tla`).
     pub fn set_state(&self, new_state: ChannelState) -> AtomicResult<()> {
-        self.state.set_state(new_state)
+        let mut inner = self
+            .channel
+            .lock()
+            .map_err(|_| AtomicOperationError::LockError("Channel lock poisoned".to_string()))?;
+        self.state.set_state(new_state)?;
+        inner.state = new_state;
+        Ok(())
     }
 
     /// Update balances atomically
@@ -724,5 +754,34 @@ mod tests {
 
         // Total should still equal capacity
         assert_eq!(local + remote + (successful_htlcs * 10000), 1000000);
+    }
+
+    #[test]
+    fn test_atomic_channel_set_state_syncs_inner_channel() {
+        let secp = secp256k1::Secp256k1::new();
+        let local_sk = secp256k1::SecretKey::from_slice(&[3u8; 32]).unwrap();
+        let local_pk = PublicKey::from_secret_key(&secp, &local_sk);
+        let remote_sk = secp256k1::SecretKey::from_slice(&[4u8; 32]).unwrap();
+        let remote_pk = PublicKey::from_secret_key(&secp, &remote_sk);
+        let mut channel = Channel::new(local_pk, remote_pk, 1_000_000, true, false);
+        channel.state = ChannelState::Active;
+        let atomic = AtomicChannel::new(channel);
+
+        // Transition Active -> ClosingNegotiation -> ForceClosed (NoSplitBrain in specs/LightningChannel.tla)
+        atomic.set_state(ChannelState::ClosingNegotiation).unwrap();
+        assert_eq!(atomic.get_state().unwrap(), ChannelState::ClosingNegotiation);
+        assert_eq!(
+            atomic.channel.lock().unwrap().state,
+            ChannelState::ClosingNegotiation
+        );
+
+        atomic.set_state(ChannelState::ForceClosed).unwrap();
+        assert_eq!(atomic.get_state().unwrap(), ChannelState::ForceClosed);
+        assert_eq!(
+            atomic.channel.lock().unwrap().state,
+            ChannelState::ForceClosed
+        );
+        assert!(atomic.settle_htlc(1, [0u8; 32]).is_err());
+        assert!(atomic.fail_htlc(1, "closed").is_err());
     }
 }

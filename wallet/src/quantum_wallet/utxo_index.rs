@@ -100,59 +100,102 @@ impl UtxoIndex {
         }
     }
     
-    /// Add a UTXO to the index
+    /// Add a UTXO to the index.
+    ///
+    /// Enforces disjoint UTXO lifecycle states (`specs/WalletKeystoreUtxo.tla`):
+    /// - Rejects already-spent outpoints with [`UtxoError::AlreadySpent`].
+    /// - Removes any matching pending entry so an outpoint cannot be both pending and confirmed.
+    /// - Updates in place instead of appending duplicates if already confirmed (prevents double-counting).
+    ///
+    /// Lock order: `utxos_by_address -> utxos_by_outpoint -> pending -> spent` (prevents ABBA deadlocks).
     pub fn add_utxo(&self, mut utxo: Utxo) -> Result<(), UtxoError> {
         let outpoint = utxo.outpoint();
-        
+
         // Update confirmations based on current height
         let current_height = *self.current_height.read()
             .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
-        
+
         if utxo.block_height > 0 {
             utxo.confirmations = current_height.saturating_sub(utxo.block_height) + 1;
         }
-        
-        // Add to address index
-        self.utxos_by_address.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
+
+        // Acquire locks in canonical order: by_address -> by_outpoint -> pending -> spent
+        let mut by_address = self.utxos_by_address.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut by_outpoint = self.utxos_by_outpoint.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut pending = self.pending.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let spent = self.spent.read()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+
+        if spent.contains(&outpoint) {
+            return Err(UtxoError::AlreadySpent {
+                txid: hex::encode(utxo.txid),
+                vout: utxo.vout,
+            });
+        }
+
+        // Promote out of pending if it was previously tracked as unconfirmed
+        pending.remove(&outpoint);
+
+        // If already present under an address, replace in place rather than duplicating
+        if let Some(prev) = by_outpoint.get(&outpoint) {
+            if let Some(prev_list) = by_address.get_mut(&prev.address) {
+                prev_list.retain(|u| u.outpoint() != outpoint);
+            }
+        }
+
+        by_address
             .entry(utxo.address.clone())
             .or_insert_with(Vec::new)
             .push(utxo.clone());
-        
-        // Add to outpoint index
-        self.utxos_by_outpoint.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
-            .insert(outpoint, utxo);
-        
+        by_outpoint.insert(outpoint, utxo);
+
         Ok(())
     }
-    
-    /// Mark UTXO as spent
+
+    /// Mark UTXO as spent.
+    ///
+    /// Acquires locks in canonical order (`utxos_by_address -> utxos_by_outpoint -> pending -> spent`)
+    /// to eliminate ABBA deadlocks with `recalculate_confirmations`, returns
+    /// [`UtxoError::AlreadySpent`] on double-spend, and clears any stale pending entry.
     pub fn mark_spent(&self, txid: &[u8; 32], vout: u32) -> Result<(), UtxoError> {
         let outpoint = format!("{}:{}", hex::encode(txid), vout);
-        
+
+        let mut by_address = self.utxos_by_address.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut by_outpoint = self.utxos_by_outpoint.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut pending = self.pending.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut spent = self.spent.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+
+        if spent.contains(&outpoint) {
+            return Err(UtxoError::AlreadySpent {
+                txid: hex::encode(txid),
+                vout,
+            });
+        }
+
         // Remove from outpoint index
-        let utxo = self.utxos_by_outpoint.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
+        let utxo = by_outpoint
             .remove(&outpoint)
             .ok_or_else(|| UtxoError::NotFound {
                 txid: hex::encode(txid),
                 vout,
             })?;
-        
-        // Remove from address index
-        if let Some(address_utxos) = self.utxos_by_address.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
-            .get_mut(&utxo.address)
-        {
+
+        // Remove from address index and any stale pending entry
+        if let Some(address_utxos) = by_address.get_mut(&utxo.address) {
             address_utxos.retain(|u| u.outpoint() != outpoint);
         }
-        
-        // Add to spent set
-        self.spent.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
-            .insert(outpoint);
-        
+        pending.remove(&outpoint);
+
+        // Record in terminal spent set
+        spent.insert(outpoint);
+
         Ok(())
     }
     
@@ -298,14 +341,33 @@ impl UtxoIndex {
         Ok(())
     }
     
-    /// Add pending UTXO (unconfirmed)
+    /// Add pending UTXO (unconfirmed).
+    ///
+    /// Enforces `DisjointUtxoStates` (`specs/WalletKeystoreUtxo.tla`):
+    /// - Rejects already-spent outpoints with [`UtxoError::AlreadySpent`].
+    /// - Ignores outpoints that are already confirmed (prevents Pending+Confirmed coexistence).
     pub fn add_pending(&self, utxo: Utxo) -> Result<(), UtxoError> {
         let outpoint = utxo.outpoint();
-        
-        self.pending.write()
-            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?
-            .insert(outpoint, utxo);
-        
+
+        let by_outpoint = self.utxos_by_outpoint.read()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let mut pending = self.pending.write()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+        let spent = self.spent.read()
+            .map_err(|e| UtxoError::LockPoisoned(e.to_string()))?;
+
+        if spent.contains(&outpoint) {
+            return Err(UtxoError::AlreadySpent {
+                txid: hex::encode(utxo.txid),
+                vout: utxo.vout,
+            });
+        }
+        if by_outpoint.contains_key(&outpoint) {
+            return Ok(());
+        }
+
+        pending.insert(outpoint, utxo);
+
         Ok(())
     }
     
@@ -383,6 +445,8 @@ mod tests {
     fn create_test_utxo(address: &str, value: u64, height: u64) -> Utxo {
         let mut txid = [0u8; 32];
         txid[0] = 1;
+        txid[1..9].copy_from_slice(&height.to_le_bytes());
+        txid[9..17].copy_from_slice(&value.to_le_bytes());
         
         Utxo {
             txid,
@@ -499,12 +563,11 @@ mod tests {
     #[test]
     fn test_pending_utxo_confirmation() {
         let index = UtxoIndex::new();
-        let mut txid = [0u8; 32];
-        txid[0] = 1;
         
         // Add pending UTXO (height 0)
         let pending = create_test_utxo("nova1qtest123", 1000000, 0);
-        index.add_pending(pending.clone()).unwrap();
+        let txid = pending.txid;
+        index.add_pending(pending).unwrap();
         
         // Confirm it
         index.confirm_pending(&txid, 0, 150).unwrap();
@@ -513,6 +576,40 @@ mod tests {
         let utxo = index.get_utxo(&txid, 0).unwrap();
         assert_eq!(utxo.block_height, 150);
         assert!(utxo.confirmations >= 1);
+    }
+
+    #[test]
+    fn test_utxo_disjoint_states_and_no_double_count() {
+        let index = UtxoIndex::new();
+        index.update_height(200).unwrap();
+        let addr = "nova1qdisjoint";
+        let utxo = create_test_utxo(addr, 1_000_000, 195);
+        let txid = utxo.txid;
+
+        // Add pending, then confirm via add_utxo: must promote out of pending (DisjointUtxoStates)
+        index.add_pending(utxo.clone()).unwrap();
+        index.add_utxo(utxo.clone()).unwrap();
+        assert!(index.pending.read().unwrap().is_empty());
+
+        // Adding the same confirmed UTXO again must NOT double-count balance (NoDuplicateBalance)
+        index.add_utxo(utxo.clone()).unwrap();
+        assert_eq!(index.get_balance(addr, 1).unwrap(), 1_000_000);
+
+        // Spending once succeeds; second spend returns AlreadySpent (SpentIsTerminal)
+        index.mark_spent(&txid, 0).unwrap();
+        assert!(matches!(
+            index.mark_spent(&txid, 0),
+            Err(UtxoError::AlreadySpent { .. })
+        ));
+        // Re-adding a spent UTXO to confirmed or pending must fail
+        assert!(matches!(
+            index.add_utxo(utxo.clone()),
+            Err(UtxoError::AlreadySpent { .. })
+        ));
+        assert!(matches!(
+            index.add_pending(utxo),
+            Err(UtxoError::AlreadySpent { .. })
+        ));
     }
 }
 

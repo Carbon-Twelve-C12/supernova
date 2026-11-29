@@ -1,0 +1,8 @@
+{"state":{"channelState":"Initializing","mirrorState":"Initializing","localBal":10,"remoteBal":0,"pendingHtlcs":0,"htlcSettledClosed":false}}
+{"action":"CreateFunding","state":{"channelState":"FundingCreated","mirrorState":"FundingCreated"}}
+{"action":"SignFunding","state":{"channelState":"FundingSigned","mirrorState":"FundingSigned"}}
+{"action":"Activate","state":{"channelState":"Active","mirrorState":"Active"}}
+{"action":"AddHtlc","state":{"localBal":8,"remoteBal":0,"pendingHtlcs":1}}
+{"action":"SettleHtlc","state":{"localBal":8,"remoteBal":2,"pendingHtlcs":0}}
+{"action":"MirrorInitiateClose","state":{"channelState":"ClosingNegotiation","mirrorState":"ClosingNegotiation"}}
+{"action":"ForceClose","state":{"channelState":"ForceClosed","mirrorState":"ForceClosed"}}

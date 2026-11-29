@@ -1,0 +1,4 @@
+{"state":{"swapState":"Initializing","htlcState":"Created","claimed":false,"refunded":false}}
+{"action":"FundHtlc","state":{"swapState":"Funded","htlcState":"Funded","claimed":false,"refunded":false}}
+{"action":"ExpireHtlc","state":{"swapState":"Funded","htlcState":"Expired","claimed":false,"refunded":false}}
+{"action":"RefundSwap","state":{"swapState":"Refunded","htlcState":"Refunded","claimed":false,"refunded":true}}

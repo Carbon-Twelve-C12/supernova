@@ -51,8 +51,11 @@ impl BackupMetadata {
         }
     }
 
-    /// Mark backup as acknowledged
+    /// Mark backup as acknowledged (never downgrades an already `Verified` backup)
     pub fn acknowledge(&mut self) {
+        if self.status == BackupStatus::Verified {
+            return;
+        }
         self.status = BackupStatus::Acknowledged;
         self.acknowledged_at = Some(Utc::now());
     }
@@ -378,6 +381,20 @@ mod tests {
         
         // Should not be overdue after verification
         assert!(!metadata.is_overdue());
+    }
+
+    #[test]
+    fn test_verified_backup_cannot_downgrade() {
+        let mut metadata = BackupMetadata::new();
+        metadata.verify();
+        assert_eq!(metadata.status, BackupStatus::Verified);
+
+        metadata.acknowledge();
+        assert_eq!(
+            metadata.status,
+            BackupStatus::Verified,
+            "acknowledge() must never downgrade Verified -> Acknowledged"
+        );
     }
 }
 

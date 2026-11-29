@@ -144,6 +144,28 @@ pub enum KeyState {
     Revoked,
 }
 
+impl KeyState {
+    /// Validate whether transitioning from `self` to `next` is permitted by
+    /// the key rotation state machine (`specs/KeyRotation.tla`).
+    pub fn can_transition_to(self, next: KeyState) -> bool {
+        matches!(
+            (self, next),
+            (KeyState::Active, KeyState::Rotating)
+                | (KeyState::Active, KeyState::GracePeriod)
+                | (KeyState::Active, KeyState::Revoked)
+                | (KeyState::Rotating, KeyState::Active)
+                | (KeyState::Rotating, KeyState::Revoked)
+                | (KeyState::GracePeriod, KeyState::Expired)
+                | (KeyState::GracePeriod, KeyState::Revoked)
+        )
+    }
+
+    /// Returns `true` if the key is in a terminal state (`Expired` or `Revoked`).
+    pub fn is_terminal(self) -> bool {
+        matches!(self, KeyState::Expired | KeyState::Revoked)
+    }
+}
+
 /// Metadata for a managed key
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedKeyMetadata {
@@ -449,6 +471,12 @@ impl KeyRotationManager {
         if key.metadata.state == KeyState::Rotating {
             return Err(KeyRotationError::RotationInProgress(hex::encode(key_id)));
         }
+        if key.metadata.state != KeyState::Active {
+            return Err(KeyRotationError::InvalidKeyState(format!(
+                "Cannot rotate key from {:?} state; expected Active",
+                key.metadata.state
+            )));
+        }
 
         // Create migration transaction
         let migration_tx = KeyMigrationTransaction {
@@ -462,8 +490,10 @@ impl KeyRotationManager {
             metadata: None,
         };
 
-        // Store old key in history
-        let old_metadata = key.metadata.clone();
+        // Store old key in history in explicit GracePeriod state (specs/KeyRotation.tla)
+        let mut old_metadata = key.metadata.clone();
+        old_metadata.state = KeyState::GracePeriod;
+        old_metadata.grace_period_end_height = Some(current_height + self.policy.grace_period_blocks);
         let old_keypair = key.keypair.clone();
 
         // Trim previous keys if needed
@@ -553,9 +583,11 @@ impl KeyRotationManager {
         key.metadata.state = KeyState::Active;
         key.metadata.grace_period_end_height = None;
 
-        // Mark previous keys as expired
+        // Mark non-revoked previous keys as expired; never downgrade Revoked -> Expired
         for (_, prev_metadata) in &mut key.previous_keys {
-            prev_metadata.state = KeyState::Expired;
+            if prev_metadata.state != KeyState::Revoked {
+                prev_metadata.state = KeyState::Expired;
+            }
         }
 
         info!(
@@ -626,12 +658,10 @@ impl KeyRotationManager {
                 }
             }
 
-            // Try previous keys during grace period
+            // Try previous keys during grace period (never verify Revoked keys)
             let current_height = self.get_current_height()?;
             for (prev_keypair, prev_metadata) in &key.previous_keys {
-                if prev_metadata.state == KeyState::GracePeriod
-                    || prev_metadata.state == KeyState::Expired
-                {
+                if prev_metadata.state == KeyState::GracePeriod {
                     // Check if still in grace period
                     if let Some(grace_end) = key.metadata.grace_period_end_height {
                         if current_height <= grace_end {
@@ -652,6 +682,15 @@ impl KeyRotationManager {
         for (_, managed_key) in keys.iter() {
             for (prev_keypair, prev_metadata) in &managed_key.previous_keys {
                 if &prev_metadata.key_id == key_id {
+                    if prev_metadata.state == KeyState::Revoked {
+                        return Err(KeyRotationError::InvalidKeyState(format!(
+                            "Key {} has been revoked",
+                            hex::encode(key_id)
+                        )));
+                    }
+                    if prev_metadata.state != KeyState::GracePeriod {
+                        return Err(KeyRotationError::GracePeriodExpired(hex::encode(key_id)));
+                    }
                     let current_height = self.get_current_height()?;
                     if let Some(grace_end) = managed_key.metadata.grace_period_end_height {
                         if current_height <= grace_end {
@@ -1059,5 +1098,66 @@ mod tests {
                 "previous_keys[{idx}] secret_key must be zeroed"
             );
         }
+    }
+
+    #[test]
+    fn test_rotate_sets_old_key_to_grace_period_and_blocks_revoked_verify() {
+        let manager = create_test_manager();
+        let old_key_id = manager.generate_and_register("alice".to_string()).unwrap();
+        let old_key = manager.get_key(&old_key_id).unwrap().unwrap();
+        let msg = b"supernova formal verification message";
+        let old_sig = old_key.keypair.sign(msg).unwrap();
+
+        // Normal rotation moves old key into explicit GracePeriod (specs/KeyRotation.tla)
+        manager.update_height(15).unwrap();
+        let migration = manager
+            .rotate_key(&old_key_id, RotationTrigger::Manual)
+            .unwrap();
+        let rotated = manager
+            .get_key(&migration.new_pubkey_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rotated.metadata.state, KeyState::Rotating);
+        assert_eq!(rotated.previous_keys[0].1.state, KeyState::GracePeriod);
+
+        // Old key verifies cleanly during grace period
+        assert!(manager
+            .verify_with_rotation(&old_key_id, msg, &old_sig)
+            .unwrap());
+
+        // After completion, old key transitions GracePeriod -> Expired
+        manager.update_height(25).unwrap();
+        manager.complete_rotation(&migration.new_pubkey_hash).unwrap();
+        let completed = manager
+            .get_key(&migration.new_pubkey_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.metadata.state, KeyState::Active);
+        assert_eq!(completed.previous_keys[0].1.state, KeyState::Expired);
+
+        // Emergency rotation revokes old keys and MUST reject verification (RevokedNeverVerifies)
+        let compromised_key_id = migration.new_pubkey_hash;
+        let compromised_sig = completed.keypair.sign(msg).unwrap();
+        let em = manager
+            .emergency_rotate(&compromised_key_id, RotationTrigger::KeyCompromise)
+            .unwrap();
+        let verify_revoked = manager.verify_with_rotation(&compromised_key_id, msg, &compromised_sig);
+        assert!(
+            matches!(verify_revoked, Err(KeyRotationError::InvalidKeyState(_))),
+            "revoked key must never verify signatures"
+        );
+
+        // A subsequent normal rotation + completion must preserve Revoked (never downgrade to Expired)
+        manager.update_height(40).unwrap();
+        let m2 = manager
+            .rotate_key(&em.new_pubkey_hash, RotationTrigger::BlockHeight)
+            .unwrap();
+        manager.update_height(50).unwrap();
+        manager.complete_rotation(&m2.new_pubkey_hash).unwrap();
+        let final_key = manager.get_key(&m2.new_pubkey_hash).unwrap().unwrap();
+        assert!(final_key
+            .previous_keys
+            .iter()
+            .any(|(_, m)| m.key_id == compromised_key_id && m.state == KeyState::Revoked));
     }
 }

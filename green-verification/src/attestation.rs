@@ -135,6 +135,13 @@ impl GreenAttestation {
         height: u64,
         params: &VerifyParams,
     ) -> Result<(), GreenError> {
+        // Epoch binding (EpochBoundAttestation in specs/GreenOracleRegistry.tla).
+        if self.committee_epoch != committee.epoch {
+            return Err(GreenError::CommitteeEpochMismatch {
+                attestation: self.committee_epoch,
+                committee: committee.epoch,
+            });
+        }
         // Freshness (cheap checks first).
         if self.expiry_height <= height {
             return Err(GreenError::ExpiredAttestation {

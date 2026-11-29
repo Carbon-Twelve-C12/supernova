@@ -147,9 +147,16 @@ impl ShutdownCoordinator {
     pub async fn shutdown(&self, signal: ShutdownSignal) -> Result<(), String> {
         let start_time = Instant::now();
 
-        // Update status
+        // Update status (reject re-entrant shutdown once already started —
+        // ShutdownPhaseMonotonic in specs/NodeShutdownAndMEV.tla).
         {
             let mut status = self.status.write().await;
+            if status.started_at != 0 {
+                return Err(format!(
+                    "Shutdown already in progress or completed (phase: {:?})",
+                    status.phase
+                ));
+            }
             status.phase = ShutdownPhase::Preparing;
             status.signal = format!("{:?}", signal);
             status.started_at = chrono::Utc::now().timestamp();
@@ -826,6 +833,36 @@ mod tests {
         assert!(result.is_err());
         let status = coordinator.get_status().await;
         assert!(!status.success);
+    }
+
+    #[tokio::test]
+    async fn test_reentrant_shutdown_rejected_preserves_phase() {
+        let mut node_config = NodeConfig::default();
+        node_config.network.max_inbound_connections = node_config
+            .network
+            .max_peers
+            .min(node_config.network.max_inbound_connections);
+        let node = Arc::new(
+            Node::new(node_config)
+                .await
+                .expect("Failed to create test node"),
+        );
+        let config = ShutdownConfig {
+            max_shutdown_time: Duration::from_secs(10),
+            component_timeout: Duration::from_secs(2),
+            persist_state: false,
+            ..Default::default()
+        };
+
+        let coordinator = ShutdownCoordinator::new(node, config);
+        let _ = coordinator.shutdown(ShutdownSignal::User).await;
+        let phase_after_first = coordinator.get_status().await.phase;
+
+        // Re-entrant call MUST be rejected and NEVER regress phase back to Preparing
+        // (ShutdownPhaseMonotonic in specs/NodeShutdownAndMEV.tla).
+        let second = coordinator.shutdown(ShutdownSignal::System).await;
+        assert!(second.is_err());
+        assert_eq!(coordinator.get_status().await.phase, phase_after_first);
     }
 }
 

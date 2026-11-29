@@ -462,6 +462,7 @@ impl Channel {
             },
             (Active, ForceClosed) => true,
             (ClosingNegotiation, Closed) => true,
+            (ClosingNegotiation, ForceClosed) => true,
             
             // Invalid transitions
             _ => false,
@@ -881,6 +882,14 @@ impl Channel {
 
     /// Settle an HTLC with a preimage
     pub fn settle_htlc(&mut self, htlc_id: u64, preimage: [u8; 32]) -> ChannelResult<()> {
+        // Enforce LightningChannel state machine: HTLCs may only settle on Active channels.
+        if self.state != ChannelState::Active {
+            return Err(ChannelError::InvalidState(format!(
+                "Cannot settle HTLC in state {:?}",
+                self.state
+            )));
+        }
+
         // Find the HTLC
         let htlc_index = self
             .pending_htlcs
@@ -950,6 +959,14 @@ impl Channel {
 
     /// Fail an HTLC
     pub fn fail_htlc(&mut self, htlc_id: u64, reason: &str) -> ChannelResult<()> {
+        // Enforce LightningChannel state machine: HTLCs may only fail on Active channels.
+        if self.state != ChannelState::Active {
+            return Err(ChannelError::InvalidState(format!(
+                "Cannot fail HTLC in state {:?}",
+                self.state
+            )));
+        }
+
         // Find the HTLC
         let htlc_index = self
             .pending_htlcs
@@ -1609,5 +1626,37 @@ mod tests {
         // Activation should fail due to overflow
         let result = channel.activate();
         assert!(result.is_err(), "Activation should fail due to balance overflow: {:?}", result);
+    }
+
+    #[test]
+    fn test_closing_negotiation_allows_force_close_and_htlc_requires_active() {
+        let mut channel = create_test_channel();
+        channel.create_funding_transaction(vec![], None, 1000).unwrap();
+        channel.sign_funding().unwrap();
+        channel.activate().unwrap();
+
+        // Add an HTLC, then force-close: settling/failing on ForceClosed must fail (HtlcOpsOnlyWhenActive)
+        let preimage = [7u8; 32];
+        let mut hasher = Sha256::new();
+        hasher.update(preimage);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&hasher.finalize());
+        let htlc_id = channel.add_htlc(hash, 10_000, 500, true).unwrap();
+        channel.create_commitment_transaction().unwrap();
+        channel.force_close().unwrap();
+        assert_eq!(channel.state, ChannelState::ForceClosed);
+        assert!(channel.settle_htlc(htlc_id, preimage).is_err());
+        assert!(channel.fail_htlc(htlc_id, "closed").is_err());
+
+        // Channel stuck in ClosingNegotiation must be able to ForceClose (no trapped funds)
+        let mut channel2 = create_test_channel();
+        channel2.create_funding_transaction(vec![], None, 1000).unwrap();
+        channel2.sign_funding().unwrap();
+        channel2.activate().unwrap();
+        channel2.create_commitment_transaction().unwrap();
+        channel2.initiate_close().unwrap();
+        assert_eq!(channel2.state, ChannelState::ClosingNegotiation);
+        channel2.force_close().unwrap();
+        assert_eq!(channel2.state, ChannelState::ForceClosed);
     }
 }

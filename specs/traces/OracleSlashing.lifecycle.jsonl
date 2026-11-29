@@ -1,0 +1,5 @@
+{"state":{"phase":"None","now":0,"graceEnd":0,"stake":100,"slashCount":0,"slashedEarly":false}}
+{"action":"Propose","state":{"phase":"Pending","now":0,"graceEnd":2,"stake":100,"slashCount":0}}
+{"action":"AdvanceClock","state":{"now":1}}
+{"action":"AdvanceClock","state":{"now":2}}
+{"action":"ExecuteSlash","state":{"phase":"Executed","stake":75,"slashCount":1,"slashedEarly":false}}

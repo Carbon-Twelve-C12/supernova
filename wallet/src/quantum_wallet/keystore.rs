@@ -57,6 +57,20 @@ pub enum KeystoreError {
     
     #[error("Serialization error: {0}")]
     SerializationError(String),
+
+    #[error("Keystore is already initialized")]
+    AlreadyInitialized,
+}
+
+/// Explicit lifecycle state of a quantum [`Keystore`] (verified by `specs/WalletKeystoreUtxo.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeystoreState {
+    /// No passphrase has been set yet; keystore cannot be unlocked or used for signing.
+    Uninitialized,
+    /// Passphrase is set and keystore is currently locked.
+    Locked,
+    /// Passphrase verified and keystore is currently unlocked.
+    Unlocked,
 }
 
 /// Quantum-resistant keypair
@@ -215,8 +229,15 @@ impl Keystore {
         }
     }
     
-    /// Initialize keystore with passphrase
+    /// Initialize keystore with passphrase.
+    ///
+    /// Rejects re-initialization once a passphrase has already been configured
+    /// (`NoAuthBypassReinit` invariant in `specs/WalletKeystoreUtxo.tla`).
     pub fn initialize(&mut self, passphrase: &str) -> Result<(), KeystoreError> {
+        if self.passphrase_hash.is_some() {
+            return Err(KeystoreError::AlreadyInitialized);
+        }
+
         // Hash passphrase using Argon2id (memory-hard, resistant to GPU/ASIC attacks)
         let salt = SaltString::generate(&mut OsRng);
         let argon2 = keystore_argon2()?;
@@ -278,6 +299,17 @@ impl Keystore {
         self.locked.read()
             .map(|l| *l)
             .unwrap_or(true)
+    }
+
+    /// Return the explicit lifecycle state of this keystore.
+    pub fn state(&self) -> KeystoreState {
+        if self.passphrase_hash.is_none() {
+            KeystoreState::Uninitialized
+        } else if self.is_locked() {
+            KeystoreState::Locked
+        } else {
+            KeystoreState::Unlocked
+        }
     }
     
     /// Generate a new address
@@ -564,6 +596,29 @@ mod tests {
             keystore.get_keypair(&watch_addr),
             Err(KeystoreError::KeyNotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_keystore_reinitialize_blocked_and_state_accessor() {
+        let mut keystore = Keystore::new();
+        assert_eq!(keystore.state(), KeystoreState::Uninitialized);
+
+        keystore.initialize("original_passphrase").unwrap();
+        assert_eq!(keystore.state(), KeystoreState::Unlocked);
+
+        keystore.lock().unwrap();
+        assert_eq!(keystore.state(), KeystoreState::Locked);
+
+        // Re-initializing a locked keystore MUST fail (NoAuthBypassReinit in specs/WalletKeystoreUtxo.tla)
+        assert!(matches!(
+            keystore.initialize("attacker_passphrase"),
+            Err(KeystoreError::AlreadyInitialized)
+        ));
+        assert_eq!(keystore.state(), KeystoreState::Locked);
+
+        // Original passphrase still unlocks cleanly
+        keystore.unlock("original_passphrase").unwrap();
+        assert_eq!(keystore.state(), KeystoreState::Unlocked);
     }
 }
 

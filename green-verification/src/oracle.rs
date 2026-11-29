@@ -70,8 +70,16 @@ impl OracleRegistry {
 
     /// Bond a new oracle into the pool.
     ///
-    /// PURE state transition. Rejects a bond below the minimum.
+    /// PURE state transition. Rejects a bond below the minimum, duplicate
+    /// registration of an existing oracle (which would erase slashing/unbonding
+    /// history), or pre-unbonding stakes (`specs/GreenOracleRegistry.tla`).
     pub fn bond(&mut self, stake: OracleStake) -> Result<(), GreenError> {
+        if self.by_id.contains_key(&stake.oracle_id) {
+            return Err(GreenError::AlreadyBonded);
+        }
+        if stake.unbonding_at.is_some() {
+            return Err(GreenError::AlreadyUnbonding);
+        }
         if stake.bond < self.min_bond {
             return Err(GreenError::InsufficientBond {
                 have: stake.bond,
@@ -84,10 +92,13 @@ impl OracleRegistry {
 
     /// Begin unbonding an oracle at `height`.
     ///
-    /// NOTE: the unbonding *delay* (> fraud-proof window) is enforced at the
-    /// consensus/withdrawal layer in a later phase; here we only record intent.
+    /// Rejects repeated unbonding calls so the fraud-proof unbonding window
+    /// cannot be reset or backdated (`UnbondingImmutable` in `specs/GreenOracleRegistry.tla`).
     pub fn begin_unbond(&mut self, id: &OracleId, height: u64) -> Result<(), GreenError> {
         let stake = self.by_id.get_mut(id).ok_or(GreenError::NotBonded)?;
+        if stake.unbonding_at.is_some() {
+            return Err(GreenError::AlreadyUnbonding);
+        }
         stake.unbonding_at = Some(height);
         Ok(())
     }
@@ -563,5 +574,33 @@ mod tests {
         let mut b = ReportBuilder::new(committee, builder_digest);
         let err = b.add_signature(osig).unwrap_err();
         assert_eq!(err, GreenError::InvalidSignature);
+    }
+
+    #[test]
+    fn duplicate_bond_and_double_unbond_rejected() {
+        let (mut reg, keys) = bonded_pool(1, MIN_ORACLE_BOND + 100);
+        let (id, sk) = &keys[0];
+
+        // Slash, then attempt to re-bond to wipe slashing history -> AlreadyBonded
+        reg.slash(id, 50).unwrap();
+        let re_bond_err = reg
+            .bond(OracleStake {
+                oracle_id: *id,
+                ml_dsa_pubkey: sk.public_key(),
+                did: None,
+                bond: MIN_ORACLE_BOND * 2,
+                bonded_at: 10,
+                unbonding_at: None,
+                slashed: 0,
+            })
+            .unwrap_err();
+        assert_eq!(re_bond_err, GreenError::AlreadyBonded);
+        assert_eq!(reg.by_id[id].slashed, 50);
+
+        // First unbond records height; second unbond must NOT overwrite/backdate it
+        reg.begin_unbond(id, 100).unwrap();
+        let second_unbond = reg.begin_unbond(id, 50).unwrap_err();
+        assert_eq!(second_unbond, GreenError::AlreadyUnbonding);
+        assert_eq!(reg.by_id[id].unbonding_at, Some(100));
     }
 }

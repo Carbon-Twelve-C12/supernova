@@ -1,0 +1,7 @@
+{"state":{"currentState":"Active","prevState":"None","height":0,"graceEnd":0,"revokedVerified":false}}
+{"action":"StartRotation","state":{"currentState":"Rotating","prevState":"GracePeriod","graceEnd":2}}
+{"action":"VerifyWithOldKey","state":{"revokedVerified":false}}
+{"action":"AdvanceHeight","state":{"height":1}}
+{"action":"AdvanceHeight","state":{"height":2}}
+{"action":"CompleteRotation","state":{"currentState":"Active","prevState":"Expired","graceEnd":0}}
+{"action":"EmergencyRotate","state":{"currentState":"Active","prevState":"Revoked","graceEnd":0,"revokedVerified":false}}

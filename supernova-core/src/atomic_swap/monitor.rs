@@ -511,10 +511,19 @@ impl CrossChainMonitor {
                     }
                 }
 
-                // Update swap state
+                // Update swap state only if not already in a terminal outcome
                 let mut swaps = self.active_swaps.write().await;
                 if let Some(swap) = swaps.get_mut(swap_id) {
-                    swap.state = SwapState::Claimed;
+                    if !matches!(
+                        swap.state,
+                        SwapState::Claimed
+                            | SwapState::Completed
+                            | SwapState::Refunded
+                            | SwapState::Failed(_)
+                    ) {
+                        swap.state = SwapState::Claimed;
+                        let _ = swap.nova_htlc.update_state(crate::atomic_swap::HTLCState::Claimed);
+                    }
                 }
 
                 // Emit event for listeners
@@ -569,6 +578,19 @@ impl CrossChainMonitor {
         swap: &SwapSession,
         secret: [u8; 32],
     ) -> Result<(), MonitorError> {
+        if matches!(
+            swap.state,
+            SwapState::Claimed
+                | SwapState::Completed
+                | SwapState::Refunded
+                | SwapState::Failed(_)
+        ) {
+            return Err(MonitorError::ClaimFailed(format!(
+                "Cannot claim swap in terminal state {:?}",
+                swap.state
+            )));
+        }
+
         log::info!(
             "Triggering Supernova claim for swap {}",
             hex::encode(&swap.setup.swap_id)
@@ -595,10 +617,21 @@ impl CrossChainMonitor {
                 Ok(tx_id) => {
                     log::info!("Submitted Supernova claim tx: {}", tx_id);
 
-                    // Update swap state
+                    // Update swap state atomically if still non-terminal
                     let mut swaps = self.active_swaps.write().await;
                     if let Some(swap) = swaps.get_mut(&swap.setup.swap_id) {
-                        swap.state = SwapState::Claimed;
+                        if !matches!(
+                            swap.state,
+                            SwapState::Claimed
+                                | SwapState::Completed
+                                | SwapState::Refunded
+                                | SwapState::Failed(_)
+                        ) {
+                            swap.state = SwapState::Claimed;
+                            let _ = swap
+                                .nova_htlc
+                                .update_state(crate::atomic_swap::HTLCState::Claimed);
+                        }
                     }
                 }
                 Err(e) => {
@@ -618,6 +651,19 @@ impl CrossChainMonitor {
 
     /// Trigger automatic refund on Supernova
     async fn trigger_supernova_refund(&self, swap: &SwapSession) -> Result<(), MonitorError> {
+        if matches!(
+            swap.state,
+            SwapState::Claimed
+                | SwapState::Completed
+                | SwapState::Refunded
+                | SwapState::Failed(_)
+        ) {
+            return Err(MonitorError::RefundFailed(format!(
+                "Cannot refund swap in terminal state {:?}",
+                swap.state
+            )));
+        }
+
         log::info!(
             "Triggering Supernova refund for swap {}",
             hex::encode(&swap.setup.swap_id)
@@ -643,10 +689,21 @@ impl CrossChainMonitor {
                 Ok(tx_id) => {
                     log::info!("Submitted Supernova refund tx: {}", tx_id);
 
-                    // Update swap state
+                    // Update swap state atomically if still non-terminal
                     let mut swaps = self.active_swaps.write().await;
                     if let Some(swap) = swaps.get_mut(&swap.setup.swap_id) {
-                        swap.state = SwapState::Refunded;
+                        if !matches!(
+                            swap.state,
+                            SwapState::Claimed
+                                | SwapState::Completed
+                                | SwapState::Refunded
+                                | SwapState::Failed(_)
+                        ) {
+                            swap.state = SwapState::Refunded;
+                            let _ = swap
+                                .nova_htlc
+                                .update_state(crate::atomic_swap::HTLCState::Refunded);
+                        }
                     }
                 }
                 Err(e) => {

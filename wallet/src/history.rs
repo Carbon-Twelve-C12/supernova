@@ -24,11 +24,28 @@ pub enum TransactionDirection {
 }
 
 /// Transaction status
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransactionStatus {
     Pending,
     Confirmed(u32), // Number of confirmations
     Failed,
+}
+
+impl TransactionStatus {
+    /// Returns `true` if transitioning from `self` to `next` is a legal
+    /// transaction lifecycle transition.
+    pub fn can_transition_to(&self, next: &TransactionStatus) -> bool {
+        match (self, next) {
+            (TransactionStatus::Pending, TransactionStatus::Pending) => true,
+            (TransactionStatus::Pending, TransactionStatus::Confirmed(n)) => *n >= 1,
+            (TransactionStatus::Pending, TransactionStatus::Failed) => true,
+            (TransactionStatus::Confirmed(old), TransactionStatus::Confirmed(new)) => {
+                *new >= 1 && *new >= *old
+            }
+            (TransactionStatus::Failed, TransactionStatus::Failed) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Transaction record with metadata
@@ -78,6 +95,9 @@ impl TransactionHistory {
         status: TransactionStatus,
     ) -> Result<(), HistoryError> {
         if let Some(record) = self.transactions.get_mut(hash) {
+            if !record.status.can_transition_to(&status) {
+                return Err(HistoryError::InvalidTransactionData);
+            }
             record.status = status;
             self.save()?;
             Ok(())
@@ -295,5 +315,48 @@ mod tests {
         assert_eq!(history.get_total_received(), 0);
         assert_eq!(history.get_total_fees(), 10);
         assert_eq!(history.get_net_flow(), -1000);
+    }
+
+    #[test]
+    fn test_transaction_status_invalid_transitions_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = TransactionHistory::new(dir.path().join("history.json")).unwrap();
+        history
+            .add_transaction(TransactionRecord {
+                hash: "tx1".to_string(),
+                timestamp: Utc::now(),
+                direction: TransactionDirection::Sent,
+                amount: 500,
+                fee: 5,
+                status: TransactionStatus::Pending,
+                label: None,
+                category: None,
+                tags: vec![],
+            })
+            .unwrap();
+
+        // Confirmed(0) is invalid
+        assert!(history
+            .update_transaction_status("tx1", TransactionStatus::Confirmed(0))
+            .is_err());
+
+        // Pending -> Confirmed(2) -> Confirmed(6) is valid
+        history
+            .update_transaction_status("tx1", TransactionStatus::Confirmed(2))
+            .unwrap();
+        history
+            .update_transaction_status("tx1", TransactionStatus::Confirmed(6))
+            .unwrap();
+
+        // Confirmed(6) -> Pending / Failed / Confirmed(3) must be rejected
+        assert!(history
+            .update_transaction_status("tx1", TransactionStatus::Pending)
+            .is_err());
+        assert!(history
+            .update_transaction_status("tx1", TransactionStatus::Failed)
+            .is_err());
+        assert!(history
+            .update_transaction_status("tx1", TransactionStatus::Confirmed(3))
+            .is_err());
     }
 }

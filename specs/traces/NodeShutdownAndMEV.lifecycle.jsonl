@@ -1,0 +1,10 @@
+{"state":{"shutdownPhase":"Running","phaseRegressed":false,"mevState":"Empty","commitTime":0,"tick":0}}
+{"action":"CommitTx","state":{"mevState":"Committed","commitTime":0}}
+{"action":"EarlyRevealAttempt","state":{"mevState":"Committed","commitTime":0}}
+{"action":"AdvanceTick","state":{"tick":1}}
+{"action":"AdvanceTick","state":{"tick":2}}
+{"action":"ValidReveal","state":{"mevState":"Revealed"}}
+{"action":"StartShutdown","state":{"shutdownPhase":"Preparing","phaseRegressed":false}}
+{"action":"AdvanceToStopping","state":{"shutdownPhase":"Stopping","phaseRegressed":false}}
+{"action":"AdvanceToFlushing","state":{"shutdownPhase":"Flushing","phaseRegressed":false}}
+{"action":"CompleteShutdown","state":{"shutdownPhase":"Complete","phaseRegressed":false}}

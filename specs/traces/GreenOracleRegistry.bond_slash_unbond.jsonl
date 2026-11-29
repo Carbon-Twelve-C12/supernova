@@ -1,0 +1,5 @@
+{"state":{"registered":false,"bond":0,"slashed":0,"unbondingAt":0,"height":1,"badEpochAccepted":false}}
+{"action":"BondOracle","state":{"registered":true,"bond":10,"slashed":0,"unbondingAt":0}}
+{"action":"SlashOracle","state":{"bond":6,"slashed":4}}
+{"action":"AdvanceHeight","state":{"height":2}}
+{"action":"BeginUnbond","state":{"unbondingAt":2,"firstUnbondAt":2}}

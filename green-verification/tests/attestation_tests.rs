@@ -177,3 +177,19 @@ fn mwh_over_bound_is_rejected() {
     let err = att.verify(&committee, 500, &params()).unwrap_err();
     assert!(matches!(err, GreenError::MwhExceedsBound { .. }));
 }
+
+#[test]
+fn mismatched_committee_epoch_is_rejected() {
+    let (keys, committee) = build_committee();
+    let mut att = base_attestation();
+    att.committee_epoch = committee.epoch + 1;
+    att.signatures = sign_with(&att, &keys, M);
+    let err = att.verify(&committee, 500, &params()).unwrap_err();
+    assert_eq!(
+        err,
+        GreenError::CommitteeEpochMismatch {
+            attestation: committee.epoch + 1,
+            committee: committee.epoch,
+        }
+    );
+}

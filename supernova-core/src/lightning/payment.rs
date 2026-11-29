@@ -356,6 +356,18 @@ impl PaymentProcessor {
             .get_mut(&htlc_id)
             .ok_or(PaymentError::HtlcNotFound(htlc_id))?;
 
+        // Enforce HTLC state machine: only Pending HTLCs may be fulfilled.
+        match &htlc.state {
+            HtlcState::Pending => {}
+            HtlcState::TimedOut => return Err(PaymentError::PaymentExpired),
+            HtlcState::Fulfilled(_) | HtlcState::Failed(_) => {
+                return Err(PaymentError::InvalidState(format!(
+                    "Cannot fulfill HTLC {} from state {:?}",
+                    htlc_id, htlc.state
+                )));
+            }
+        }
+
         // Verify preimage matches payment hash. Constant-time compare keeps
         // the stored payment_hash opaque to settle-timing probes.
         let preimage_obj = PaymentPreimage::new(preimage);
@@ -367,17 +379,20 @@ impl PaymentProcessor {
 
         htlc.state = HtlcState::Fulfilled(preimage);
 
-        // Update payment status if this was the final HTLC
+        // Update payment status only if still Pending (do not overwrite terminal states)
         let payment_hash = PaymentHash::new(htlc.payment_hash);
         if let Some(payment) = self.payments.get_mut(&payment_hash) {
-            payment.status = PaymentStatus::Succeeded;
-            payment.completed_at = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
-            payment.payment_preimage = Some(preimage_obj);
+            if payment.status == PaymentStatus::Pending {
+                payment.status = PaymentStatus::Succeeded;
+                payment.completed_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                );
+                payment.payment_preimage = Some(preimage_obj);
+                payment.failure_reason = None;
+            }
         }
 
         info!(
@@ -396,19 +411,29 @@ impl PaymentProcessor {
             .get_mut(&htlc_id)
             .ok_or(PaymentError::HtlcNotFound(htlc_id))?;
 
+        // Enforce HTLC state machine: only Pending HTLCs may transition to Failed.
+        if !matches!(htlc.state, HtlcState::Pending) {
+            return Err(PaymentError::InvalidState(format!(
+                "Cannot fail HTLC {} from state {:?}",
+                htlc_id, htlc.state
+            )));
+        }
+
         htlc.state = HtlcState::Failed(reason.to_string());
 
-        // Update payment status
+        // Update payment status only if still Pending (never overwrite Succeeded/Cancelled)
         let payment_hash = PaymentHash::new(htlc.payment_hash);
         if let Some(payment) = self.payments.get_mut(&payment_hash) {
-            payment.status = PaymentStatus::Failed(reason.to_string());
-            payment.completed_at = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
-            payment.failure_reason = Some(reason.to_string());
+            if payment.status == PaymentStatus::Pending {
+                payment.status = PaymentStatus::Failed(reason.to_string());
+                payment.completed_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                );
+                payment.failure_reason = Some(reason.to_string());
+            }
         }
 
         warn!("Failed HTLC {}: reason={}", htlc_id, reason);
@@ -588,6 +613,9 @@ pub enum PaymentError {
 
     #[error("Quantum signature error: {0}")]
     QuantumSignatureError(String),
+
+    #[error("Invalid payment/HTLC state: {0}")]
+    InvalidState(String),
 }
 
 #[cfg(test)]
@@ -635,5 +663,39 @@ mod tests {
         // Verify that the hash of the preimage matches
         let computed_hash = preimage.payment_hash();
         assert_eq!(payment_hash, computed_hash);
+    }
+
+    #[test]
+    fn test_htlc_terminal_state_guards() {
+        let mut processor = PaymentProcessor::new(None);
+        let preimage = PaymentPreimage::new_random();
+        let payment_hash = preimage.payment_hash();
+        let htlc_id = processor
+            .add_htlc(payment_hash.into_inner(), 1000, 100, true)
+            .unwrap();
+
+        processor
+            .fulfill_htlc(htlc_id, preimage.into_inner())
+            .unwrap();
+        // Second fulfill or fail after fulfill must be rejected
+        assert!(matches!(
+            processor.fulfill_htlc(htlc_id, preimage.into_inner()),
+            Err(PaymentError::InvalidState(_))
+        ));
+        assert!(matches!(
+            processor.fail_htlc(htlc_id, "late fail"),
+            Err(PaymentError::InvalidState(_))
+        ));
+
+        // Failed HTLC cannot later be fulfilled
+        let preimage2 = PaymentPreimage::new_random();
+        let htlc2 = processor
+            .add_htlc(preimage2.payment_hash().into_inner(), 1000, 100, true)
+            .unwrap();
+        processor.fail_htlc(htlc2, "route failed").unwrap();
+        assert!(matches!(
+            processor.fulfill_htlc(htlc2, preimage2.into_inner()),
+            Err(PaymentError::InvalidState(_))
+        ));
     }
 }

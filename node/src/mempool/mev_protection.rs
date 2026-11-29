@@ -149,13 +149,16 @@ impl MEVProtection {
 
         let mut commitments = self.commitments.write().await;
 
-        // Find and verify commitment
-        let committed = commitments.remove(&commitment).ok_or_else(|| {
-            MempoolError::InvalidTransaction("No matching commitment found".to_string())
-        })?;
+        // Find and verify commitment BEFORE removing so early reveals preserve it
+        // (EarlyRevealPreservesCommitment in specs/NodeShutdownAndMEV.tla).
+        let (elapsed, declared_fee) = {
+            let committed = commitments.get(&commitment).ok_or_else(|| {
+                MempoolError::InvalidTransaction("No matching commitment found".to_string())
+            })?;
+            (committed.commit_time.elapsed(), committed.declared_fee)
+        };
 
         // Verify timing
-        let elapsed = committed.commit_time.elapsed();
         let min_wait = Duration::from_secs(self.config.commit_phase_duration);
         let max_wait = min_wait + Duration::from_secs(self.config.reveal_phase_duration);
 
@@ -165,6 +168,9 @@ impl MEVProtection {
             ));
         }
 
+        // Commitment is now either expired or ready to consume; remove it once.
+        commitments.remove(&commitment);
+
         if elapsed > max_wait {
             return Err(MempoolError::InvalidTransaction(
                 "Reveal too late".to_string(),
@@ -173,7 +179,7 @@ impl MEVProtection {
 
         // Verify declared fee matches actual fee
         let actual_fee = self.calculate_transaction_fee(&transaction)?;
-        if actual_fee < committed.declared_fee {
+        if actual_fee < declared_fee {
             return Err(MempoolError::InvalidTransaction(
                 "Actual fee less than declared".to_string(),
             ));
@@ -387,5 +393,33 @@ mod tests {
             0, // lock_time
         )
         // In real implementation, set fee properly through input/output values
+    }
+
+    #[tokio::test]
+    async fn test_early_reveal_preserves_commitment() {
+        let config = MEVProtectionConfig {
+            commit_phase_duration: 60,
+            reveal_phase_duration: 60,
+            ..Default::default()
+        };
+        let mev_protection = MEVProtection::new(config);
+
+        let tx = create_test_transaction();
+        let tx_hash = [9u8; 32];
+        let nonce = vec![7u8; 16];
+        let commitment = mev_protection.calculate_commitment(&tx, &nonce).unwrap();
+
+        mev_protection
+            .submit_commitment(tx_hash, 0, commitment, None)
+            .await
+            .unwrap();
+
+        // Attempting reveal before commit_phase_duration MUST fail AND preserve commitment
+        // (EarlyRevealPreservesCommitment in specs/NodeShutdownAndMEV.tla).
+        let early = mev_protection.reveal_transaction(tx, nonce).await;
+        assert!(early.is_err());
+        let stats = mev_protection.get_statistics().await;
+        assert_eq!(stats.pending_commitments, 1);
+        assert_eq!(stats.revealed_transactions, 0);
     }
 }

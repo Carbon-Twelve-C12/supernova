@@ -1,0 +1,6 @@
+{"state":{"coordinator":"Idle","workerState":"Idle","stopSignal":false,"pauseSignal":false,"activeSessions":0}}
+{"action":"StartMining","state":{"coordinator":"Mining","workerState":"Running","activeSessions":1}}
+{"action":"PauseWorker","state":{"workerState":"Paused","pauseSignal":true}}
+{"action":"StopMining","state":{"coordinator":"Stopping","stopSignal":true}}
+{"action":"WorkerExit","state":{"coordinator":"Stopped","workerState":"Exited","activeSessions":0}}
+{"action":"StartMining","state":{"coordinator":"Mining","workerState":"Running","stopSignal":false,"pauseSignal":false,"activeSessions":1}}

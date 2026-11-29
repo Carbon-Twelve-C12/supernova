@@ -1,0 +1,49 @@
+name: Formal Verification (everystate)
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'specs/**'
+      - 'scripts/verify-specs.sh'
+      - 'supernova-core/src/environmental/oracle_registry.rs'
+      - 'supernova-core/src/crypto/key_rotation.rs'
+      - 'supernova-core/src/lightning/**'
+      - 'supernova-core/src/atomic_swap/**'
+      - 'wallet/src/quantum_wallet/**'
+      - 'wallet/src/backup_warning.rs'
+      - 'wallet/src/history.rs'
+      - 'miner/src/mining/**'
+      - 'green-verification/src/**'
+      - 'node/src/shutdown.rs'
+      - 'node/src/mempool/mev_protection.rs'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'specs/**'
+      - 'scripts/verify-specs.sh'
+      - 'supernova-core/src/environmental/oracle_registry.rs'
+      - 'supernova-core/src/crypto/key_rotation.rs'
+      - 'supernova-core/src/lightning/**'
+      - 'supernova-core/src/atomic_swap/**'
+      - 'wallet/src/quantum_wallet/**'
+      - 'wallet/src/backup_warning.rs'
+      - 'wallet/src/history.rs'
+      - 'miner/src/mining/**'
+      - 'green-verification/src/**'
+      - 'node/src/shutdown.rs'
+      - 'node/src/mempool/mev_protection.rs'
+
+jobs:
+  everystate:
+    name: Model-Check Specs & Trace Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install everystate
+        run: npm install -g everystate
+      - name: Run all TLA+ specs, mutation proofs, and trace conformance checks
+        run: ./scripts/verify-specs.sh

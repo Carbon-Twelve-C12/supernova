@@ -715,9 +715,12 @@ impl EnhancedInvoice {
         self.invoice.is_expired()
     }
 
-    /// Mark the invoice as paid
+    /// Mark the invoice as paid (only valid from `InvoiceState::Open`)
     pub fn mark_as_paid(&mut self) {
-        self.state = InvoiceState::Paid;
+        if self.state == InvoiceState::Open {
+            self.state = InvoiceState::Paid;
+            self.invoice.mark_settled();
+        }
     }
 
     /// Mark the invoice as expired
@@ -1138,5 +1141,34 @@ mod invoice_lifecycle_tests {
             invoice.verify_signature(),
             Err(InvoiceError::InvalidSignature(_))
         ));
+    }
+
+    #[test]
+    fn enhanced_invoice_mark_as_paid_syncs_and_guards_terminal_states() {
+        let mut paid_inv = EnhancedInvoice::new(
+            PaymentHash::new([1u8; 32]),
+            1_000,
+            "test paid".to_string(),
+            3600,
+            0,
+        )
+        .unwrap();
+        paid_inv.mark_as_paid();
+        assert_eq!(paid_inv.state(), &InvoiceState::Paid);
+        assert!(paid_inv.invoice.is_settled());
+
+        let mut canceled_inv = EnhancedInvoice::new(
+            PaymentHash::new([2u8; 32]),
+            1_000,
+            "test canceled".to_string(),
+            3600,
+            0,
+        )
+        .unwrap();
+        canceled_inv.cancel();
+        assert_eq!(canceled_inv.state(), &InvoiceState::Canceled);
+        canceled_inv.mark_as_paid();
+        assert_eq!(canceled_inv.state(), &InvoiceState::Canceled);
+        assert!(!canceled_inv.invoice.is_settled());
     }
 }

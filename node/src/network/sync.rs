@@ -1674,7 +1674,7 @@ impl ChainSync {
 
         // Verify proof of work and difficulty for each header
         for header in headers {
-            if !self.verify_header_pow(header) {
+            if !Self::verify_header_pow(header) {
                 return Ok(false);
             }
         }
@@ -1682,16 +1682,16 @@ impl ChainSync {
         Ok(true)
     }
 
-    /// Verify proof of work for a header
-    fn verify_header_pow(&self, header: &BlockHeader) -> bool {
-        let hash = header.hash();
-        let target = header.target();
-
-        // Convert hash to a comparable value (using first 4 bytes as u32)
-        let hash_value = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
-
-        // Check that hash is below target (lower value = more difficult)
-        true
+    /// Verify proof of work for a header.
+    ///
+    /// Checks that the header's hash satisfies its declared target using the full
+    /// 256-bit comparison in `BlockHeader::meets_target`. This previously returned
+    /// `true` unconditionally, so header-sync accepted forged proof-of-work; a peer
+    /// could feed a chain of zero-work headers. The header's declared difficulty
+    /// (`bits`) is validated against the required retarget value downstream in
+    /// `validate_block` once the corresponding full block is connected.
+    fn verify_header_pow(header: &BlockHeader) -> bool {
+        header.meets_target()
     }
 
     /// Get the current chain height
@@ -1991,6 +1991,38 @@ mod tests {
             self.best_hash = block.hash();
             Ok(true)
         }
+    }
+
+    #[test]
+    fn test_verify_header_pow_rejects_forged_and_accepts_valid() {
+        // A header whose hash does NOT satisfy its declared (hard) target must be
+        // rejected. Before the fix, verify_header_pow returned `true` regardless,
+        // so a chain of zero-work headers would be accepted during sync.
+        let hard = BlockHeader::new(1, [0u8; 32], [0u8; 32], 1_700_000_000, 0x1d00ffff, 0);
+        assert!(
+            !hard.meets_target(),
+            "test precondition: nonce=0 should not meet the hard target"
+        );
+        assert!(
+            !ChainSync::verify_header_pow(&hard),
+            "insufficient proof-of-work must be rejected"
+        );
+
+        // A header mined against the easy regtest floor must be accepted.
+        let mut easy = BlockHeader::new(1, [1u8; 32], [2u8; 32], 1_700_000_000, 0x207fffff, 0);
+        let mut mined = false;
+        for nonce in 0..1_000_000u32 {
+            easy.nonce = nonce;
+            if easy.meets_target() {
+                mined = true;
+                break;
+            }
+        }
+        assert!(mined, "a nonce meeting the easy floor should be found quickly");
+        assert!(
+            ChainSync::verify_header_pow(&easy),
+            "valid proof-of-work must be accepted"
+        );
     }
 
     #[tokio::test]

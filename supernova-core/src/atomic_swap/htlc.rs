@@ -215,9 +215,9 @@ impl SupernovaHTLC {
         signature: &MLDSASignature,
         _current_height: u64,
     ) -> Result<bool, HTLCError> {
-        // Check state
+        // Check state (both Funded and Expired HTLCs may be refunded after timeout)
         match self.state {
-            HTLCState::Funded => {}
+            HTLCState::Funded | HTLCState::Expired => {}
             HTLCState::Claimed => return Err(HTLCError::AlreadyClaimed),
             HTLCState::Refunded => return Err(HTLCError::AlreadyRefunded),
             _ => return Ok(false),
@@ -276,12 +276,13 @@ impl SupernovaHTLC {
 
     /// Update the state of the HTLC
     pub fn update_state(&mut self, new_state: HTLCState) -> Result<(), HTLCError> {
-        // Validate state transition
+        // Validate state transition (verified by specs/AtomicSwapHTLC.tla)
         match (&self.state, &new_state) {
             (HTLCState::Created, HTLCState::Funded) => {}
             (HTLCState::Funded, HTLCState::Claimed) => {}
             (HTLCState::Funded, HTLCState::Refunded) => {}
             (HTLCState::Funded, HTLCState::Expired) => {}
+            (HTLCState::Expired, HTLCState::Refunded) => {}
             _ => {
                 return Err(HTLCError::InvalidStateTransition {
                     from: format!("{:?}", self.state),

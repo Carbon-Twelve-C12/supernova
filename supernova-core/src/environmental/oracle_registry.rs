@@ -258,6 +258,19 @@ impl Default for SlashingCondition {
     }
 }
 
+/// Explicit lifecycle state of a slashing proposal (verified by `specs/OracleSlashing.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlashingProposalState {
+    /// Proposal created and awaiting grace period expiry or contestation.
+    Pending,
+    /// Proposal has received contestation votes during the grace period.
+    Contested,
+    /// Slashing penalty was applied to the oracle (terminal).
+    Executed,
+    /// Slashing proposal was overturned by governance vote (terminal).
+    Overturned,
+}
+
 /// Slashing proposal (for contested slashes)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlashingProposal {
@@ -279,8 +292,33 @@ pub struct SlashingProposal {
     pub contested: bool,
     /// Contest votes
     pub contest_votes: Vec<GovernanceVote>,
-    /// Executed
+    /// Executed (true once proposal reaches a terminal state: Executed or Overturned)
     pub executed: bool,
+    /// Whether the proposal was overturned by governance vote rather than slashed
+    #[serde(default)]
+    pub overturned: bool,
+}
+
+impl SlashingProposal {
+    /// Return the explicit lifecycle state of this slashing proposal.
+    pub fn state(&self) -> SlashingProposalState {
+        if self.executed {
+            if self.overturned {
+                SlashingProposalState::Overturned
+            } else {
+                SlashingProposalState::Executed
+            }
+        } else if self.contested {
+            SlashingProposalState::Contested
+        } else {
+            SlashingProposalState::Pending
+        }
+    }
+
+    /// Returns `true` if this proposal has reached a terminal state (`Executed` or `Overturned`).
+    pub fn is_terminal(&self) -> bool {
+        self.executed
+    }
 }
 
 /// Evidence for slashing
@@ -525,12 +563,17 @@ impl OracleRegistry {
             }
         }
 
-        // Check if application already pending
+        // Check if application already pending or in voting
         {
             let applications = self.applications.read()
                 .map_err(|_| RegistryError::LockPoisoned)?;
             for app in applications.values() {
-                if app.applicant_id == applicant_id && app.status == ApplicationStatus::Pending {
+                if app.applicant_id == applicant_id
+                    && matches!(
+                        app.status,
+                        ApplicationStatus::Pending | ApplicationStatus::Voting
+                    )
+                {
                     return Err(RegistryError::ApplicationPending {
                         application_id: app.application_id.clone(),
                     });
@@ -625,6 +668,11 @@ impl OracleRegistry {
                 application_id: application_id.to_string(),
             })?;
 
+        // Only allow votes while application is actively in Voting state
+        if application.status != ApplicationStatus::Voting {
+            return Err(RegistryError::VotingPeriodEnded);
+        }
+
         // Check if voting period is active
         if application.is_voting_ended() {
             return Err(RegistryError::VotingPeriodEnded);
@@ -669,6 +717,20 @@ impl OracleRegistry {
             .ok_or_else(|| RegistryError::ApplicationNotFound {
                 application_id: application_id.to_string(),
             })?;
+
+        // Terminal state guards: never re-evaluate Rejected/Expired applications,
+        // and never overwrite an already-registered oracle's slashing/suspension history.
+        match application.status {
+            ApplicationStatus::Rejected | ApplicationStatus::Expired => return Ok(false),
+            ApplicationStatus::Approved => {
+                let oracles = self.oracles.read()
+                    .map_err(|_| RegistryError::LockPoisoned)?;
+                if oracles.contains_key(&application.applicant_id) {
+                    return Ok(true);
+                }
+            }
+            ApplicationStatus::Pending | ApplicationStatus::Voting => {}
+        }
 
         // Check if voting period ended (skip for auto-approved)
         if self.config.governance_enabled && !application.is_voting_ended() {
@@ -800,6 +862,7 @@ impl OracleRegistry {
             contested: false,
             contest_votes: vec![],
             executed: false,
+            overturned: false,
         };
 
         // Store proposal
@@ -865,6 +928,12 @@ impl OracleRegistry {
                 application_id: proposal_id.to_string(),
             })?;
 
+        // Terminal proposals (Executed or Overturned) cannot be contested
+        // (verified by specs/OracleSlashing.tla).
+        if proposal.is_terminal() {
+            return Err(RegistryError::VotingPeriodEnded);
+        }
+
         // Check grace period
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -903,14 +972,22 @@ impl OracleRegistry {
                 application_id: proposal_id.to_string(),
             })?;
 
-        // Check grace period
+        // Prevent double-slashing / re-execution of terminal proposals
+        // (SlashedAtMostOnce invariant in specs/OracleSlashing.tla).
+        if proposal.is_terminal() {
+            return Err(RegistryError::OracleSlashed {
+                oracle_id: proposal.oracle_id.clone(),
+            });
+        }
+
+        // Enforce contest grace period unconditionally before executing slash
+        // (NeverSlashedBeforeGrace invariant in specs/OracleSlashing.tla).
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
-        if now < proposal.grace_period_ends && !proposal.contest_votes.is_empty() {
-            // If contested, need to wait for voting
+        if now < proposal.grace_period_ends {
             return Err(RegistryError::VotingPeriodActive);
         }
 
@@ -932,8 +1009,9 @@ impl OracleRegistry {
             };
 
             if uphold_percent < 50.0 {
-                // Slash overturned
+                // Slash overturned (terminal state, zero stake deducted)
                 proposal.executed = true;
+                proposal.overturned = true;
                 info!("Slashing proposal {} overturned by vote", proposal_id);
                 return Ok(0);
             }
@@ -1363,5 +1441,92 @@ mod tests {
         assert_eq!(stats.total_oracles, 1);
         assert_eq!(stats.active_oracles, 1);
         assert_eq!(stats.total_stake, 15_000);
+    }
+
+    #[test]
+    fn test_slashing_double_execute_and_grace_period_enforced() {
+        // 1. Grace period is strictly enforced even when uncontested (NeverSlashedBeforeGrace)
+        let registry_with_grace = OracleRegistry::new(RegistryConfig {
+            governance_enabled: false,
+            slashing_grace_period_secs: 3600,
+            ..Default::default()
+        });
+        registry_with_grace
+            .submit_application(
+                "oracle_grace".to_string(),
+                15_000,
+                HashSet::new(),
+                "Grace test".to_string(),
+                vec![],
+            )
+            .unwrap();
+        let pid = registry_with_grace
+            .propose_slash(
+                "oracle_grace",
+                SlashingConditionType::FalseData,
+                vec![],
+                "reporter".to_string(),
+            )
+            .unwrap();
+        let early_err = registry_with_grace.execute_slash(&pid);
+        assert!(
+            matches!(early_err, Err(RegistryError::VotingPeriodActive)),
+            "uncontested slash must not execute before grace_period_ends"
+        );
+
+        // 2. Executed slash cannot execute a second time (SlashedAtMostOnce)
+        let registry = OracleRegistry::new(RegistryConfig {
+            governance_enabled: false,
+            slashing_grace_period_secs: 0,
+            ..Default::default()
+        });
+        let app_id = registry
+            .submit_application(
+                "oracle_once".to_string(),
+                20_000,
+                HashSet::new(),
+                "Once test".to_string(),
+                vec![],
+            )
+            .unwrap();
+        let proposal_id = registry
+            .propose_slash(
+                "oracle_once",
+                SlashingConditionType::FalseData,
+                vec![],
+                "reporter".to_string(),
+            )
+            .unwrap();
+
+        let first = registry.execute_slash(&proposal_id).unwrap();
+        assert!(first > 0);
+        let stake_after_first = registry
+            .get_oracle("oracle_once")
+            .unwrap()
+            .unwrap()
+            .info
+            .stake_amount;
+
+        let second = registry.execute_slash(&proposal_id);
+        assert!(
+            matches!(second, Err(RegistryError::OracleSlashed { .. })),
+            "second execute_slash on same proposal must be rejected"
+        );
+        assert_eq!(
+            registry
+                .get_oracle("oracle_once")
+                .unwrap()
+                .unwrap()
+                .info
+                .stake_amount,
+            stake_after_first,
+            "stake must not change on rejected double-slash"
+        );
+
+        // 3. Re-calling finalize_application must NOT wipe slashing history
+        assert!(registry.finalize_application(&app_id).unwrap());
+        let oracle_after_refinalize = registry.get_oracle("oracle_once").unwrap().unwrap();
+        assert_eq!(oracle_after_refinalize.info.stake_amount, stake_after_first);
+        assert_eq!(oracle_after_refinalize.total_penalties, first);
     }
 }
