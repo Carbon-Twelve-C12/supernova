@@ -184,9 +184,8 @@ impl Node {
         let mempool_config = crate::mempool::MempoolConfig::from(config.mempool.clone());
         let mempool = Arc::new(TransactionPool::new(mempool_config));
 
-        // Initialize network with persistent peer ID
-        // Use explicit ./data directory for peer identity storage
-        let data_dir = PathBuf::from("./data");
+        // Initialize network with persistent peer ID stored alongside configured DB path
+        let data_dir = config.storage.db_path.clone();
         
         // Ensure data directory exists
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
@@ -273,11 +272,18 @@ impl Node {
         
         let network = Arc::new(network);
 
-        // Spawn network event processing task
+        // Spawn network event processing task (handles tx/block relay and IBD sync)
         let mempool_clone = Arc::clone(&mempool);
         let chain_state_clone = Arc::clone(&chain_state);
+        let sync_command_tx = command_tx.clone();
         tokio::spawn(async move {
-            Self::process_network_events(event_rx, mempool_clone, chain_state_clone).await;
+            Self::process_network_events(
+                event_rx,
+                mempool_clone,
+                chain_state_clone,
+                sync_command_tx,
+            )
+            .await;
         });
 
         // Initialize testnet manager if enabled
@@ -572,11 +578,12 @@ impl Node {
         tracing::info!("Broadcasting transaction: {:?}", tx.hash());
     }
 
-    /// Process network events (transactions and blocks from peers)
+    /// Process network events (transactions, blocks, peer status, and IBD sync)
     async fn process_network_events(
         mut event_rx: mpsc::Receiver<crate::network::NetworkEvent>,
         mempool: Arc<TransactionPool>,
         chain_state: Arc<RwLock<ChainState>>,
+        command_tx: mpsc::Sender<crate::network::NetworkCommand>,
     ) {
         tracing::info!("Network event processing task started");
         
@@ -692,6 +699,165 @@ impl Node {
                         }
                         Err(e) => {
                             tracing::error!("Task join error processing block: {}", e);
+                        }
+                    }
+                }
+                crate::network::NetworkEvent::NewPeer(_)
+                | crate::network::NetworkEvent::PeerConnected(_) => {
+                    let status = match chain_state.read() {
+                        Ok(chain) => Some((
+                            chain.get_height(),
+                            chain.get_best_block_hash(),
+                            chain.get_total_difficulty(),
+                        )),
+                        Err(_) => None,
+                    };
+                    if let Some((height, best_hash, total_difficulty)) = status {
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::AnnounceStatus {
+                                version: 1,
+                                height,
+                                best_hash,
+                                total_difficulty,
+                            })
+                            .await;
+                    }
+                }
+                crate::network::NetworkEvent::PeerStatus {
+                    peer_id,
+                    height: peer_height,
+                    ..
+                } => {
+                    const MAX_SYNC_BATCH: u64 = 128;
+                    let our_height = match chain_state.read() {
+                        Ok(chain) => Some(chain.get_height()),
+                        Err(_) => None,
+                    };
+                    if let Some(our_height) = our_height {
+                        if peer_height > our_height {
+                            let start_height = our_height.saturating_add(1);
+                            let end_height = our_height
+                                .saturating_add(MAX_SYNC_BATCH)
+                                .min(peer_height);
+                            tracing::info!(
+                                "Peer {} ahead (peer={}, local={}); requesting headers {}..={}",
+                                peer_id,
+                                peer_height,
+                                our_height,
+                                start_height,
+                                end_height
+                            );
+                            let _ = command_tx
+                                .send(crate::network::NetworkCommand::RequestHeaders {
+                                    start_height,
+                                    end_height,
+                                    preferred_peer: Some(peer_id),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                crate::network::NetworkEvent::BlockHeaders {
+                    headers,
+                    from_peer,
+                    ..
+                } => {
+                    const MAX_BLOCK_REQUEST_BATCH: usize = 128;
+                    let mut needed_hashes: Vec<[u8; 32]> = Vec::new();
+                    let chain_guard = chain_state.read();
+                    for header in &headers {
+                        if !header.meets_target() {
+                            tracing::warn!(
+                                "Rejecting header batch from peer {:?}: header at height {} fails PoW",
+                                from_peer,
+                                header.height
+                            );
+                            needed_hashes.clear();
+                            break;
+                        }
+                        let hash = header.hash();
+                        let already_have = match &chain_guard {
+                            Ok(chain) => chain.get_block(&hash).is_some(),
+                            Err(_) => true,
+                        };
+                        if !already_have {
+                            needed_hashes.push(hash);
+                            if needed_hashes.len() >= MAX_BLOCK_REQUEST_BATCH {
+                                break;
+                            }
+                        }
+                    }
+                    drop(chain_guard);
+
+                    if !needed_hashes.is_empty() {
+                        tracing::info!(
+                            "Requesting {} missing block(s) from peer {:?}",
+                            needed_hashes.len(),
+                            from_peer
+                        );
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::RequestBlocks {
+                                block_hashes: needed_hashes,
+                                preferred_peer: from_peer,
+                            })
+                            .await;
+                    }
+                }
+                crate::network::NetworkEvent::BlocksReceived {
+                    mut blocks,
+                    from_peer,
+                    ..
+                } => {
+                    blocks.sort_by_key(|b| b.height());
+                    for block in blocks {
+                        let block_hash = block.hash();
+                        let already_have = match chain_state.read() {
+                            Ok(chain) => chain.get_block(&block_hash).is_some(),
+                            Err(_) => true,
+                        };
+                        if already_have {
+                            continue;
+                        }
+                        if !block.validate() {
+                            tracing::warn!(
+                                "Received invalid sync block {} from peer {:?}",
+                                hex::encode(&block_hash[..8]),
+                                from_peer
+                            );
+                            break;
+                        }
+                        let chain_clone = Arc::clone(&chain_state);
+                        let block_clone = block.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            tokio::runtime::Handle::current().block_on(async move {
+                                match chain_clone.write() {
+                                    Ok(mut chain) => chain.add_block(&block_clone).await,
+                                    Err(e) => Err(crate::storage::StorageError::DatabaseError(
+                                        format!("Lock poisoned: {}", e),
+                                    )),
+                                }
+                            })
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                for tx in block.transactions() {
+                                    mempool.remove_transaction(&tx.hash());
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    "Failed to apply sync block {} at height {}: {}",
+                                    hex::encode(&block_hash[..8]),
+                                    block.height(),
+                                    e
+                                );
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::error!("Task join error applying sync block: {}", e);
+                                break;
+                            }
                         }
                     }
                 }

@@ -101,13 +101,3 @@ jobs:
           for tag in ${TAGS}; do
             cosign sign --yes "${tag}@${DIGEST}"
           done
-
-      - name: Update Docker Hub Description
-        if: github.event_name != 'pull_request' && contains(github.ref, 'refs/tags/') && success() && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != ''
-        uses: peter-evans/dockerhub-description@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: carbon-twelve-c12/supernova
-          short-description: "Supernova Blockchain Node - A production-grade PoW blockchain implementation in Rust"
-          readme-filepath: ./docker/README.md

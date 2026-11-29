@@ -1,0 +1,5 @@
+[profile.default]
+# Surface slow tests after 30s and terminate hung/deadlocked tests after 60s
+# so CI never stalls for hours and pinpoints the exact hanging test name.
+slow-timeout = { period = "30s", terminate-after = 2 }
+fail-fast = false
