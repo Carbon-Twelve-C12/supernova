@@ -12,7 +12,11 @@
 
 ---
 
-Supernova is a PoW blockchain written in Rust, built to address three critical challenges: quantum computing threats, environmental sustainability, and scalable transactions. The protocol implements NIST-standardized post-quantum cryptography throughout the entire stack.
+Supernova is a fair-launch, open-source Proof-of-Work blockchain written in Rust, built to address three critical challenges: quantum computing threats, environmental sustainability, and scalable transactions. The protocol implements NIST-standardized post-quantum cryptography throughout the entire stack.
+
+### Fair Launch & Open-Source Stewardship
+- **100% Fair Proof-of-Work Distribution:** `42,000,000 NOVA` hard cap (`50 NOVA` initial block reward, halving every `420,000` blocks). **0% premine, 0% VC/investor allocation, 0% foundation reserve, and 0% mandatory protocol coinbase tax** — 100% of block rewards go directly to miners.
+- **No Foundation:** There is no Supernova Foundation, board, or corporate entity. At mainnet launch, Supernova is developed and maintained openly by its **Independent Creator & Sole Maintainer**, with consensus rules enforced purely by independent full nodes.
 
 ## Key Features
 
@@ -24,8 +28,8 @@ Supernova is a PoW blockchain written in Rust, built to address three critical c
 
 ### Carbon-Negative Mining
 - On-chain emissions calculation and energy-source classification
-- Block reward bonuses for renewable energy
-- Environmental treasury accounting logic
+- Bonded green-oracle REC verification and green-mining telemetry
+- Voluntary / opt-in carbon offset accounting (no mandatory protocol tax)
 
 ### Lightning Network (In Progress)
 - Quantum-secure channel state machine

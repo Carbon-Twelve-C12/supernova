@@ -16,15 +16,15 @@ Supernova is pioneering environmentally conscious blockchain technology with com
 - **Regional Specificity**: Accurate emissions data for all major mining regions
 
 ### 2. Green Mining Incentives
-- **25-75% Bonus Rewards**: Scaled based on renewable energy usage
+- **Telemetry & Market Incentives**: Verified renewable energy attribution and fee-market prioritization without inflating the consensus block subsidy cap
 - **Automated Verification**: Real-time renewable energy certificate validation
-- **Manual Review System**: Quarterly Foundation review for large installations (>10MW)
-- **Transparent Tracking**: All green incentives recorded on-chain
+- **Manual Review System**: Quarterly independent verifier / protocol maintainer review for large installations (>10MW)
+- **Transparent Tracking**: All green verification attestations recorded transparently
 
 ### 3. Net-Negative Capability
-- **Carbon Credit Integration**: Automated purchase and retirement of credits
-- **Environmental Treasury**: 2% of transaction fees allocated to offsets
-- **Verified Impact**: All offsets tracked and validated on-chain
+- **Carbon Credit Integration**: Voluntary / opt-in purchase and retirement of verified carbon credits
+- **Voluntary Environmental Offset Accounting**: 0% mandatory coinbase tax (100% of block rewards go directly to miners); miners, pools, and users may voluntarily allocate funds to public carbon-offset addresses
+- **Verified Impact**: All offsets tracked and validated transparently
 - **Transparent Reporting**: Real-time carbon footprint dashboard
 
 ## Technical Implementation
@@ -69,7 +69,7 @@ pub struct ManualVerification {
     pub capacity_mw: f64,
     pub renewable_sources: Vec<RenewableSource>,
     pub verification_documents: Vec<Document>,
-    pub foundation_signature: DigitalSignature,
+    pub verifier_signature: DigitalSignature,
     pub next_review_date: Timestamp,
 }
 ```
@@ -113,19 +113,13 @@ pub fn calculate_carbon_footprint(&self) -> CarbonFootprint {
 3. **Manual Review**: Quarterly audits for large installations
 4. **Smart Metering**: Direct integration with energy providers
 
-### 3. Environmental Treasury
+### 3. Voluntary Environmental Offset Accounting
 
-**Fund Allocation**:
-- 40% - Direct carbon credit purchases
-- 30% - Renewable energy development
-- 20% - Environmental research grants
-- 10% - Operational and audit costs
+Supernova imposes **0% mandatory coinbase tax** (100% of block rewards go directly to miners; no foundation or custodial treasury exists at launch). Miners, pools, and applications can opt in to voluntary carbon-offset and REC retirement accounting:
 
-**Governance**:
-- Transparent on-chain voting
-- Quarterly impact reports
-- Community proposals for fund usage
-- External audit requirements
+- Direct verified carbon credit retirements
+- Renewable Energy Certificate (REC) purchases
+- Public, auditable on-chain retirement receipts and impact telemetry
 
 ### 4. Lightning Network Green Routing
 
@@ -163,7 +157,7 @@ pub struct GreenRoute {
 - Byzantine fault tolerance
 
 **Manual Verification** (Phase 4 Addition):
-- Quarterly Foundation reviews
+- Quarterly independent verifier / maintainer reviews
 - Digital signature requirements
 - Priority queue for large operations
 - Transparent audit trail

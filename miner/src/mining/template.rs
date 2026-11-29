@@ -20,9 +20,8 @@ pub struct TreasuryAllocationConfig;
 impl TreasuryAllocationConfig {
     /// Treasury allocation percentage (whole percent).
     ///
-    /// SECURITY FIX (P2-010): 5% of block reward goes to environmental treasury.
-    /// Mirrors [`supernova_core::governance::TREASURY_ALLOCATION_PERCENT`];
-    /// kept here for convenience in miner code paths.
+    /// Mirrors [`supernova_core::governance::TREASURY_ALLOCATION_PERCENT`]
+    /// (`0` for fair-launch mainnet: 100% of block rewards go to miners).
     pub const TREASURY_ALLOCATION_PERCENT: u64 = GOVERNANCE_TREASURY_PERCENT;
 
     /// Minimum treasury output amount (prevents dust).
@@ -323,15 +322,16 @@ impl BlockTemplate {
                     expected_treasury, actual_treasury
                 ));
             }
+        }
 
-            // Validation 6: Total outputs must not exceed reward.
-            let total_outputs: u64 = outputs.iter().map(|o| o.amount()).sum();
-            if total_outputs > expected_reward {
-                return Err(format!(
-                    "Total coinbase outputs {} exceed expected reward {}",
-                    total_outputs, expected_reward
-                ));
-            }
+        // Validation 6: Total outputs must never exceed expected reward
+        // (enforced unconditionally, including under 0% fair-launch tax).
+        let total_outputs: u64 = outputs.iter().map(|o| o.amount()).sum();
+        if total_outputs > expected_reward {
+            return Err(format!(
+                "Total coinbase outputs {} exceed expected reward {}",
+                total_outputs, expected_reward
+            ));
         }
 
         Ok(())

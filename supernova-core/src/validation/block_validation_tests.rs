@@ -14,21 +14,25 @@ mod tests {
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Reward outputs that satisfy the consensus treasury rule:
-    /// `outputs[0]` is the miner reward and `outputs[1]` is the
-    /// `TREASURY_ALLOCATION_PERCENT`% treasury output paying the
-    /// regtest treasury P2WSH script.
+    /// Reward outputs that satisfy the consensus coinbase rule:
+    /// `outputs[0]` is the miner reward; when `TREASURY_ALLOCATION_PERCENT > 0`,
+    /// `outputs[1]` carries the treasury P2WSH output (under fair-launch 0% tax,
+    /// 100% of the reward goes to the miner in a single output).
     fn coinbase_outputs_with_treasury() -> Vec<TransactionOutput> {
         const TOTAL: u64 = 5_000_000_000; // matches `Transaction::new_coinbase`
         let treasury = TOTAL * TREASURY_ALLOCATION_PERCENT / 100;
         let miner = TOTAL - treasury;
-        vec![
-            TransactionOutput::new(
-                miner,
-                vec![0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac],
-            ),
-            TransactionOutput::new(treasury, treasury_script_pubkey(NetworkType::Regtest)),
-        ]
+        let mut outputs = vec![TransactionOutput::new(
+            miner,
+            vec![0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac],
+        )];
+        if treasury > 0 {
+            outputs.push(TransactionOutput::new(
+                treasury,
+                treasury_script_pubkey(NetworkType::Regtest),
+            ));
+        }
+        outputs
     }
 
     /// Build a coinbase transaction whose outputs satisfy the consensus

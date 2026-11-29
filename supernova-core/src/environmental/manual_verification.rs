@@ -1,5 +1,5 @@
 // Manual Verification System for Renewable Energy Certificates
-// Implements quarterly manual review process by Supernova Foundation staff
+// Implements quarterly manual review process by authorized environmental reviewers / protocol maintainer
 // Combines automated validation with human oversight for complex cases
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
@@ -13,7 +13,7 @@ use crate::environmental::{
     types::{EnergySourceType, Region},
 };
 
-/// Manual verification request for Foundation review
+/// Manual verification request for authorized environmental review
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualVerificationRequest {
     /// Unique request ID
@@ -40,7 +40,7 @@ pub struct ManualVerificationRequest {
     /// Priority level
     pub priority: PriorityLevel,
 
-    /// Assigned reviewer (Foundation staff)
+    /// Assigned reviewer (authorized verifier / protocol maintainer)
     pub assigned_reviewer: Option<String>,
 
     /// Review deadline

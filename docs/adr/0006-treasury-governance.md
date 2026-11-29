@@ -1,8 +1,10 @@
 # ADR-0006: Treasury governance scheme
 
-**Status:** Accepted
-**Date ratified:** 2026-04 (Phase 1 A1, commit `9f7fc10`)
+**Status:** Superseded for Mainnet 1.0 (Fair-Launch 0% Mandatory Coinbase Tax)
+**Date ratified:** 2026-04 (Phase 1 A1, commit `9f7fc10`); amended 2026-11 for fair-launch mainnet
 **Scope:** Governance / consensus
+
+> **Mainnet Fair-Launch Amendment:** Supernova launches as a pure Bitcoin-style fair Proof-of-Work network with **zero premine, no foundation, and `TREASURY_ALLOCATION_PERCENT = 0`**. `100%` of every block subsidy and transaction fee goes directly to the block miner, and environmental/carbon-offset funding is strictly voluntary/opt-in rather than a mandatory protocol tax. This eliminates single-party or foundation treasury custody risk at genesis. The P2WSH script helpers in `supernova-core/src/governance/treasury.rs` remain preserved as a non-breaking API solely for voluntary offset tooling or any future community-ratified protocol upgrade.
 
 ---
 

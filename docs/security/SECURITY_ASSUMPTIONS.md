@@ -90,9 +90,10 @@ corresponding mitigation in the threat model.
 
 1. **F-1 Soft-fork activation.** Upgrades activate via super-majority
    version-bit signalling; no unilateral change of consensus rules.
-2. **F-2 Treasury multisig threshold.** The treasury is a post-quantum
-   multisig requiring at least 3-of-5 independent signers drawn from
-   diverse organisational and geographic jurisdictions.
+2. **F-2 Fair-launch zero-tax policy.** At mainnet 1.0 launch,
+   `TREASURY_ALLOCATION_PERCENT = 0` (zero premine, zero mandatory coinbase tax,
+   no foundation custody). Any future protocol-level treasury activation would
+   require explicit community consensus and post-quantum multi-party custody.
 3. **F-3 Checkpoint issuance.** Weak-subjectivity checkpoints are
    published with multiple independent signatures; a single compromised
    signer cannot move checkpoint state.

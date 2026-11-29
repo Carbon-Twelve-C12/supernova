@@ -282,7 +282,7 @@ supernova is **ready for testnet deployment** with:
 - Real-time renewable energy verification
 
 ### 4. Manual Verification System
-- Quarterly Foundation review for large installations
+- Quarterly independent verifier / maintainer review for large installations
 - Digital signature verification
 - Priority processing for >10MW operations
 - Transparent audit trail

@@ -1,10 +1,14 @@
-//! Treasury address governance — consensus-critical allocation target.
+//! Treasury address governance — optional / consensus-configurable allocation target.
 //!
-//! Every coinbase transaction must direct
-//! [`TREASURY_ALLOCATION_PERCENT`] of its total reward to the script
-//! returned by [`treasury_script_pubkey`] for the active network.
-//! Miners building blocks and validators checking them must use the same
-//! function, so this module is the single source of truth.
+//! Supernova launches as a **fair, decentralized Proof-of-Work network** with
+//! zero premine and [`TREASURY_ALLOCATION_PERCENT`] set to `0` (100% of every
+//! block reward goes directly to the mining validator; environmental and
+//! carbon-offset funding is strictly voluntary/opt-in rather than a mandatory
+//! consensus tax).
+//!
+//! The P2WSH script helpers in this module are preserved as a stable,
+//! network-aware API for voluntary environmental offset addresses or any
+//! future community-ratified protocol upgrade.
 //!
 //! # Script format
 //!
@@ -15,20 +19,19 @@
 //!
 //! | Network | 32-byte hash source                                              |
 //! |---------|------------------------------------------------------------------|
-//! | Mainnet | [`MAINNET_TREASURY_PENDING_GENESIS`] sentinel, replaced at launch |
+//! | Mainnet | [`MAINNET_TREASURY_PENDING_GENESIS`] sentinel (unused at 0% cut) |
 //! | Testnet | `SHA3-256(TESTNET_TREASURY_TAG)` — deterministic placeholder     |
 //! | Regtest | `[0u8; 32]` — predictable for integration tests                  |
-//!
-//! When mainnet governance produces the real m-of-n SPHINCS+ multisig
-//! redeem script, update [`MAINNET_TREASURY_PENDING_GENESIS`] to the
-//! `SHA3-256` hash of that script. That is the only constant to change;
-//! the rest of the pipeline is script-agnostic.
 
 use crate::config::NetworkType;
 use sha3::{Digest, Sha3_256};
 
-/// Treasury share of the block reward, in whole percent.
-pub const TREASURY_ALLOCATION_PERCENT: u64 = 5;
+/// Mandatory protocol treasury share of the block reward, in whole percent.
+///
+/// Set to `0` for fair-launch mainnet: 100% of the block subsidy and
+/// transaction fees go directly to the block producer, with zero premine and
+/// zero mandatory developer or foundation tax.
+pub const TREASURY_ALLOCATION_PERCENT: u64 = 0;
 
 /// Byte length of a SegWit v0 P2WSH script (`0x00 0x20 || 32-byte hash`).
 pub const TREASURY_SCRIPT_LEN: usize = 34;

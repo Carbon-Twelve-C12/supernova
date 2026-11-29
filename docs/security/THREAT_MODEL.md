@@ -155,13 +155,11 @@ key_rotation,hash}.rs`, `quantum_validation/src/*`.
 | Difficulty manipulation via selective timestamping | T | Colluding miners push timestamps to maximum window | Clamp in `difficulty.rs` caps single-period change; median of last N blocks, not raw |
 | Fork-resolution race → state divergence | T / D | Two valid chains arrive simultaneously | Atomic invalidation set with explicit locking (`blockchain/invalidation.rs`); recursive mark-descendants guarded by single writer |
 | Division-by-zero in difficulty math | D | Malformed header → panic | All divisions use `checked_div` / `saturating_*`; clippy gate `arithmetic_side_effects` under Phase 2 remediation |
-| Coinbase / treasury misallocation | E | Miner keeps treasury share | Consensus-level validation: coinbase must pay treasury address (`miner/src/mining/template.rs`); Phase 1 A1 replaces placeholder with multisig |
+| Coinbase / inflation misallocation | E | Miner mints more than `block_subsidy(height) + fees` | Consensus-level validation caps coinbase total outputs (`supernova-core/src/validation/block.rs` & `miner/src/mining/template.rs`); fair-launch `TREASURY_ALLOCATION_PERCENT = 0` routes 100% of rewards to miners with zero protocol tax |
 
 ### 4.2 Residual / open
 
-- **Treasury multisig genesis.** Treasury address placeholder is still the
-  dev constant; **Phase 1 A1** replaces with a governance-controlled m-of-n
-  SPHINCS+ multisig before mainnet.
+- **No mandatory treasury custody at genesis.** Under the fair-launch amendment to ADR-0006 (`TREASURY_ALLOCATION_PERCENT = 0`), there is no mandatory coinbase treasury cut or foundation wallet at mainnet launch, closing the treasury-custody attack surface.
 - **Stale-block denial.** An adversary that briefly acquires >50 % can still
   orphan honest blocks; out of scope for protocol, in scope for operator
   monitoring (`docs/operations/runbooks/`).
@@ -343,16 +341,16 @@ rate-limiting. Operators SHOULD run NTP.
 
 ---
 
-## 13. Governance / treasury
+## 13. Governance / fair-launch coinbase policy
 
-**Surface:** `miner/src/mining/template.rs`, planned
+**Surface:** `miner/src/mining/template.rs`,
 `supernova-core/src/governance/treasury.rs`.
 
 | Threat | Category | Vector | Mitigation |
 |---|---|---|---|
-| Single-party treasury seizure | E | One private key signs treasury spends | m-of-n SPHINCS+ multisig (n ≥ 5); on-chain revealed only on spend (Phase 1 A1) |
-| Governance vote manipulation | E | Re-used keys / sybil voting | PQ-signed governance proposals; weight capped per identity |
-| Coinbase allocation bypass | T / E | Miner constructs coinbase omitting treasury | Consensus-level validation rejects block |
+| Single-party treasury seizure | E | One private key controls protocol-taxed treasury funds | **Eliminated at mainnet launch** — `TREASURY_ALLOCATION_PERCENT = 0` (0% mandatory coinbase tax, zero premine, no foundation custody; see ADR-0006 amendment) |
+| Governance capture / unilateral fork | E | Maintainer pushes unratified consensus change | Full nodes independently enforce consensus rules; upgrades require voluntary node-operator adoption |
+| Coinbase inflation | T / E | Miner constructs coinbase exceeding `block_subsidy(height) + fees` | Consensus-level validation strictly rejects any over-issuance |
 
 ---
 
@@ -422,7 +420,7 @@ See `PRODUCTION_READINESS_ASSESSMENT.md` for the authoritative per-finding
 status. Summary:
 
 - P0 (Critical): **3/3 closed**
-- P1 (High):     **4/5 closed** (treasury multisig pending — Phase 1 A1)
+- P1 (High):     **5/5 closed** (fair-launch `TREASURY_ALLOCATION_PERCENT = 0` removes mandatory treasury custody at genesis — see ADR-0006 amendment)
 - P2 (Medium):   **12/12 closed** per RC4 audit
 - Panic safety:  Phase 2 in progress (Phase 2a/2b/2c merged)
 - External audit: Phase 6 — auditor not yet selected

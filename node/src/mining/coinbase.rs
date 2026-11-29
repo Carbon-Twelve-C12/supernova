@@ -25,8 +25,9 @@ pub enum CoinbaseError {
 const INITIAL_BLOCK_REWARD: u64 = 50_00000000; // 50 NOVA (in attonovas)
 const HALVING_INTERVAL: u64 = 420_000; // Blocks between halvings (50 NOVA start -> 42M total)
 
-/// Environmental treasury allocation percentage
-const TREASURY_PERCENTAGE: f64 = 0.025; // 2.5% of block reward to treasury
+/// Mandatory coinbase treasury allocation percentage.
+/// Fair-launch policy: 0% mandatory protocol tax (100% of block rewards go to miners).
+const TREASURY_PERCENTAGE: f64 = 0.0;
 
 /// Build coinbase transaction for a new block
 ///
@@ -201,28 +202,22 @@ mod tests {
     #[test]
     fn test_treasury_allocation() {
         use wallet::quantum_wallet::keystore::KeyPair;
-        
+
         let miner_keypair = KeyPair::generate(None).unwrap();
         let treasury_keypair = KeyPair::generate(None).unwrap();
-        
+
         let coinbase = build_coinbase_transaction(
             100,
             &miner_keypair.address,
             1_00000000, // 1 NOVA in fees
             &treasury_keypair.address,
-        ).unwrap();
-        
-        // Should have 2 outputs (miner + treasury)
-        assert_eq!(coinbase.outputs().len(), 2);
-        
-        // Calculate expected amounts
+        )
+        .unwrap();
+
+        // Fair-launch 0% mandatory coinbase tax: 100% of block reward + fees go to miner.
+        assert_eq!(coinbase.outputs().len(), 1);
         let total = 50_00000000 + 1_00000000; // 51 NOVA total
-        let treasury_expected = (total as f64 * 0.025) as u64; // 2.5%
-        let miner_expected = total - treasury_expected;
-        
-        // Verify outputs
-        assert_eq!(coinbase.outputs()[0].value(), miner_expected);
-        assert_eq!(coinbase.outputs()[1].value(), treasury_expected);
+        assert_eq!(coinbase.outputs()[0].value(), total);
     }
     
     #[test]
