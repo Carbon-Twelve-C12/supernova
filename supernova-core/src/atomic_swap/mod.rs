@@ -10,6 +10,7 @@ pub mod cache;
 pub mod crypto;
 pub mod error;
 pub mod htlc;
+pub mod liquidity_router;
 pub mod metrics;
 pub mod monitor;
 pub mod websocket;
@@ -30,6 +31,10 @@ pub use api::{
 pub use cache::{AtomicSwapCache, CacheConfig};
 pub use error::{AtomicSwapError, HTLCError, SwapError};
 pub use htlc::{FeeStructure, HTLCState, ParticipantInfo, SupernovaHTLC, TimeLock};
+pub use liquidity_router::{
+    BtcToNovaMigrationPlan, LiquidityQuote, LiquidityRouter, RouterError,
+    DEFAULT_BTC_TIMEOUT_SECS, DEFAULT_NOVA_TIMEOUT_SECS, MIN_TIMELOCK_SAFETY_MARGIN_SECS,
+};
 pub use metrics::init_metrics;
 pub use monitor::{CrossChainMonitor, SwapSummary};
 

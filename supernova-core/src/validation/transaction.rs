@@ -198,6 +198,7 @@ impl TransactionValidator {
                     SignatureSchemeType::Dilithium
                     | SignatureSchemeType::Falcon
                     | SignatureSchemeType::SphincsPlus
+                    | SignatureSchemeType::SlhDsaVault
                     | SignatureSchemeType::Hybrid => {
                         // Acceptable quantum-resistant schemes
                     }
@@ -347,13 +348,36 @@ impl TransactionValidator {
             // against the transaction hash. For now, we'll use the transaction's own verify method.
             let message_hash = tx.hash();
 
+            if sig_data.scheme == SignatureSchemeType::SlhDsaVault {
+                return match crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
+                    &sig_data.public_key,
+                    &message_hash,
+                    &sig_data.data,
+                ) {
+                    Ok(true) => Ok(ValidationResult::Valid),
+                    Ok(false) => Ok(ValidationResult::Invalid(
+                        ValidationError::InvalidSignature(
+                            "SLH-DSA-256s Cold Vault signature verification failed".to_string(),
+                        ),
+                    )),
+                    Err(e) => Ok(ValidationResult::Invalid(
+                        ValidationError::InvalidSignature(format!(
+                            "SLH-DSA-256s Cold Vault signature error: {}",
+                            e
+                        )),
+                    )),
+                };
+            }
+
             // Convert SignatureSchemeType to our internal SignatureType
             let sig_type = match sig_data.scheme {
                 SignatureSchemeType::Legacy => SignatureType::Secp256k1,
                 SignatureSchemeType::Ed25519 => SignatureType::Ed25519,
                 SignatureSchemeType::Dilithium => SignatureType::Dilithium,
                 SignatureSchemeType::Falcon => SignatureType::Falcon,
-                SignatureSchemeType::SphincsPlus => SignatureType::Sphincs,
+                SignatureSchemeType::SphincsPlus | SignatureSchemeType::SlhDsaVault => {
+                    SignatureType::Sphincs
+                }
                 SignatureSchemeType::Hybrid => SignatureType::Hybrid,
             };
 

@@ -396,14 +396,14 @@ impl QuantumSecurityAuditor {
     fn validate_key_sizes(&self) -> KeySizeValidation {
         KeySizeValidation {
             dilithium2_public_key: 1312,
-            dilithium2_secret_key: 2528,
+            dilithium2_secret_key: 2560,
             dilithium2_signature: 2420,
             dilithium3_public_key: 1952,
-            dilithium3_secret_key: 4000,
-            dilithium3_signature: 3293,
+            dilithium3_secret_key: 4032,
+            dilithium3_signature: 3309,
             dilithium5_public_key: 2592,
-            dilithium5_secret_key: 4864,
-            dilithium5_signature: 4595,
+            dilithium5_secret_key: 4896,
+            dilithium5_signature: 4627,
             all_sizes_valid: true,
         }
     }

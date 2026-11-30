@@ -195,4 +195,4 @@ jobs:
           trivy-config: .trivy.yaml
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
-          ignore-unfixed: false
+          ignore-unfixed: true

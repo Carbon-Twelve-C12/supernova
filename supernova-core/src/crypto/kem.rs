@@ -1,17 +1,20 @@
 //! Key Encapsulation Mechanism (KEM) for post-quantum key exchange
 //!
 //! This module provides post-quantum secure key encapsulation using
-//! NIST-approved ML-KEM (Kyber) algorithm.
-//!
-//! SECURITY FIX (P0-001): Replaced placeholder implementation with actual
-//! pqcrypto-kyber implementation. This provides quantum-resistant key exchange
-//! for P2P communication layer.
+//! finalized NIST FIPS 203 ML-KEM-768 (pure Rust, zero unsafe).
 
-use pqcrypto_kyber::kyber768;
-use pqcrypto_traits::kem::{Ciphertext, PublicKey, SecretKey, SharedSecret};
+use fips203::ml_kem_768;
+use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_512};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// NIST FIPS 203 ML-KEM-768 wire sizes.
+pub const ML_KEM_768_EK_LEN: usize = ml_kem_768::EK_LEN;
+pub const ML_KEM_768_DK_LEN: usize = ml_kem_768::DK_LEN;
+pub const ML_KEM_768_CT_LEN: usize = ml_kem_768::CT_LEN;
+pub const ML_KEM_SHARED_SECRET_LEN: usize = fips203::SSK_LEN;
 
 /// KEM errors
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -68,23 +71,25 @@ impl std::fmt::Debug for KemKeyPair {
 }
 
 impl KemKeyPair {
-    /// Generate a new KEM key pair using ML-KEM (Kyber-768)
-    ///
-    /// SECURITY FIX (P0-001): Implements actual Kyber-768 key generation
-    /// instead of placeholder random bytes. Uses NIST-standardized ML-KEM
-    /// for quantum-resistant key exchange.
-    ///
-    /// # Returns
-    /// * `Ok(KemKeyPair)` - Successfully generated key pair
-    /// * `Err(KemError)` - Key generation failed
+    /// Generate a new KEM key pair using finalized NIST FIPS 203 ML-KEM-768.
     pub fn generate() -> Result<Self, KemError> {
-        // Generate Kyber-768 keypair (NIST Level 3 security)
-        let (public_key, secret_key) = kyber768::keypair();
+        let (ek, dk) = ml_kem_768::KG::try_keygen()
+            .map_err(|e| KemError::KeyGenerationFailed(e.to_string()))?;
 
         Ok(Self {
-            public_key: public_key.as_bytes().to_vec(),
-            secret_key: secret_key.as_bytes().to_vec(),
+            public_key: ek.into_bytes().to_vec(),
+            secret_key: dk.into_bytes().to_vec(),
         })
+    }
+
+    /// Deterministically generate an ML-KEM-768 key pair from two 32-byte seeds
+    /// `(d, z)` per NIST FIPS 203 `ML-KEM.KeyGen_internal`.
+    pub fn generate_from_seed(d: [u8; 32], z: [u8; 32]) -> Self {
+        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+        Self {
+            public_key: ek.into_bytes().to_vec(),
+            secret_key: dk.into_bytes().to_vec(),
+        }
     }
 
     /// Get public key bytes
@@ -98,100 +103,97 @@ impl KemKeyPair {
     }
 }
 
-/// Encapsulate a shared secret using ML-KEM (Kyber-768)
-///
-/// SECURITY FIX (P0-001): Implements actual Kyber-768 encapsulation
-/// instead of placeholder random bytes. This provides quantum-resistant
-/// key exchange for P2P communication.
-///
-/// # Arguments
-/// * `public_key` - Recipient's public key bytes
-///
-/// # Returns
-/// * `Ok((ciphertext, shared_secret))` - Successfully encapsulated
-/// * `Err(KemError)` - Encapsulation failed
-///
-/// # Attack Vector Mitigation
-/// Original placeholder generated random bytes without cryptographic security.
-/// This fix ensures actual ML-KEM encapsulation provides IND-CCA2 security.
+/// Encapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-768.
 pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KemError> {
-    // Validate public key size (Kyber-768 public key is 1184 bytes)
-    if public_key.len() != kyber768::public_key_bytes() {
-        return Err(KemError::InvalidPublicKey(format!(
+    let ek_bytes: [u8; ML_KEM_768_EK_LEN] = public_key.try_into().map_err(|_| {
+        KemError::InvalidPublicKey(format!(
             "Expected {} bytes, got {}",
-            kyber768::public_key_bytes(),
+            ML_KEM_768_EK_LEN,
             public_key.len()
-        )));
-    }
+        ))
+    })?;
 
-    // Parse public key
-    let pk = kyber768::PublicKey::from_bytes(public_key)
-        .map_err(|e| KemError::InvalidPublicKey(format!("Failed to parse public key: {:?}", e)))?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes)
+        .map_err(|e| KemError::InvalidPublicKey(format!("Failed to parse ML-KEM-768 key: {}", e)))?;
 
-    // Encapsulate shared secret
-    // SECURITY FIX: pqcrypto returns (SharedSecret, Ciphertext) - correct order
-    let (shared_secret, ciphertext) = kyber768::encapsulate(&pk);
+    let (shared_secret, ciphertext) = ek
+        .try_encaps()
+        .map_err(|e| KemError::KeyGenerationFailed(format!("ML-KEM-768 encaps failed: {}", e)))?;
 
     Ok((
-        ciphertext.as_bytes().to_vec(),
-        shared_secret.as_bytes().to_vec(),
+        ciphertext.into_bytes().to_vec(),
+        shared_secret.into_bytes().to_vec(),
     ))
 }
 
-/// Decapsulate a shared secret using ML-KEM (Kyber-768)
-///
-/// SECURITY FIX (P0-001): Implements actual Kyber-768 decapsulation
-/// instead of placeholder random bytes. This provides quantum-resistant
-/// key exchange for P2P communication.
-///
-/// # Arguments
-/// * `secret_key` - Recipient's secret key bytes
-/// * `ciphertext` - Encapsulated ciphertext bytes
-///
-/// # Returns
-/// * `Ok(shared_secret)` - Successfully decapsulated
-/// * `Err(KemError)` - Decapsulation failed (invalid ciphertext or key)
-///
-/// # Attack Vector Mitigation
-/// Original placeholder generated random bytes without cryptographic security.
-/// This fix ensures actual ML-KEM decapsulation provides IND-CCA2 security.
+/// Decapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-768.
 pub fn decapsulate(secret_key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemError> {
-    // Validate secret key size (Kyber-768 secret key is 2400 bytes)
-    if secret_key.len() != kyber768::secret_key_bytes() {
-        return Err(KemError::InvalidSecretKey(format!(
+    let dk_bytes: [u8; ML_KEM_768_DK_LEN] = secret_key.try_into().map_err(|_| {
+        KemError::InvalidSecretKey(format!(
             "Invalid secret key size: expected {} bytes, got {}",
-            kyber768::secret_key_bytes(),
+            ML_KEM_768_DK_LEN,
             secret_key.len()
-        )));
-    }
+        ))
+    })?;
 
-    // Validate ciphertext size (Kyber-768 ciphertext is 1088 bytes)
-    if ciphertext.len() != kyber768::ciphertext_bytes() {
-        return Err(KemError::InvalidCiphertext(format!(
+    let ct_bytes: [u8; ML_KEM_768_CT_LEN] = ciphertext.try_into().map_err(|_| {
+        KemError::InvalidCiphertext(format!(
             "Invalid ciphertext size: expected {} bytes, got {}",
-            kyber768::ciphertext_bytes(),
+            ML_KEM_768_CT_LEN,
             ciphertext.len()
+        ))
+    })?;
+
+    let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_bytes).map_err(|e| {
+        KemError::InvalidSecretKey(format!("Failed to parse ML-KEM-768 secret key: {}", e))
+    })?;
+
+    let ct = ml_kem_768::CipherText::try_from_bytes(ct_bytes).map_err(|e| {
+        KemError::InvalidCiphertext(format!("Failed to parse ML-KEM-768 ciphertext: {}", e))
+    })?;
+
+    let shared_secret = dk
+        .try_decaps(&ct)
+        .map_err(|e| KemError::DecapsulationFailed(format!("ML-KEM-768 decaps failed: {}", e)))?;
+
+    Ok(shared_secret.into_bytes().to_vec())
+}
+
+/// Derive a 32-byte hybrid post-quantum P2P session key by combining a
+/// classical ECDH/Noise secret with a NIST FIPS 203 ML-KEM-768 shared secret
+/// and handshake transcript context via domain-separated SHA3-512.
+///
+/// The resulting key remains confidential as long as *either* the classical
+/// key exchange *or* ML-KEM-768 remains unbroken (IND-CCA2 hybrid combiner).
+pub fn derive_hybrid_p2p_session_key(
+    classical_secret: &[u8],
+    ml_kem_secret: &[u8],
+    transcript_context: &[u8],
+) -> Result<[u8; 32], KemError> {
+    if ml_kem_secret.len() != ML_KEM_SHARED_SECRET_LEN {
+        return Err(KemError::InvalidCiphertext(format!(
+            "ML-KEM shared secret must be {} bytes, got {}",
+            ML_KEM_SHARED_SECRET_LEN,
+            ml_kem_secret.len()
         )));
     }
-
-    // Parse secret key
-    let sk = kyber768::SecretKey::from_bytes(secret_key)
-        .map_err(|e| KemError::InvalidSecretKey(format!("Failed to parse secret key: {:?}", e)))?;
-
-    // Parse ciphertext
-    let ct = kyber768::Ciphertext::from_bytes(ciphertext)
-        .map_err(|e| KemError::InvalidCiphertext(format!("Failed to parse ciphertext: {:?}", e)))?;
-
-    // Decapsulate shared secret
-    let shared_secret = kyber768::decapsulate(&ct, &sk);
-
-    Ok(shared_secret.as_bytes().to_vec())
+    let mut hasher = Sha3_512::new();
+    hasher.update(b"supernova-p2p-hybrid-x25519-mlkem768-v1");
+    hasher.update((classical_secret.len() as u32).to_be_bytes());
+    hasher.update(classical_secret);
+    hasher.update((ml_kem_secret.len() as u32).to_be_bytes());
+    hasher.update(ml_kem_secret);
+    hasher.update((transcript_context.len() as u32).to_be_bytes());
+    hasher.update(transcript_context);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pqcrypto_kyber::kyber768;
 
 #[test]
 fn test_kem_debug_redacts_secret_key() {
@@ -215,16 +217,16 @@ fn test_kem_key_generation() {
     // SECURITY FIX (P0-001): Verify key generation produces valid Kyber-768 keys
     let keypair = KemKeyPair::generate().expect("Key generation should succeed");
 
-    // Verify key sizes match Kyber-768 specification
+    // Verify key sizes match NIST FIPS 203 ML-KEM-768 specification
     assert_eq!(
         keypair.public_key.len(),
-        kyber768::public_key_bytes(),
-        "Public key size must match Kyber-768 specification"
+        ML_KEM_768_EK_LEN,
+        "Public key size must match ML-KEM-768 specification"
     );
     assert_eq!(
         keypair.secret_key.len(),
-        kyber768::secret_key_bytes(),
-        "Secret key size must match Kyber-768 specification"
+        ML_KEM_768_DK_LEN,
+        "Secret key size must match ML-KEM-768 specification"
     );
 
     // Verify keys are not all zeros (were actually generated)
@@ -250,15 +252,15 @@ fn test_kem_encapsulation_decapsulation() {
     // Verify ciphertext size
     assert_eq!(
         ciphertext.len(),
-        kyber768::ciphertext_bytes(),
-        "Ciphertext size must match Kyber-768 specification"
+        ML_KEM_768_CT_LEN,
+        "Ciphertext size must match ML-KEM-768 specification"
     );
 
-    // Verify shared secret size (Kyber-768 produces 32 bytes)
+    // Verify shared secret size (ML-KEM-768 produces 32 bytes)
     assert_eq!(
         shared_secret1.len(),
-        kyber768::shared_secret_bytes(),
-        "Shared secret size must match Kyber-768 specification"
+        ML_KEM_SHARED_SECRET_LEN,
+        "Shared secret size must match ML-KEM-768 specification"
     );
 
     // Decapsulate shared secret

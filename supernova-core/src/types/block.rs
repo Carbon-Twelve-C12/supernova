@@ -9,6 +9,12 @@ use tracing::error;
 /// Maximum consensus block size in bytes (4 MiB, accommodating post-quantum signatures).
 pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
+/// Maximum consensus block weight in weight units (16,000,000 WU under 4:1 PQ witness discount).
+pub const MAX_BLOCK_WEIGHT: u64 = crate::types::weight::MAX_BLOCK_WEIGHT;
+
+/// Canonical BIP-141 witness commitment header (`OP_RETURN 0x24 0xaa21a9ed`).
+pub const WITNESS_COMMITMENT_HEADER: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+
 // Placeholder network protocol types for compilation compatibility
 pub mod network_protocol {
 
@@ -371,10 +377,98 @@ impl Block {
         calculated == self.header.merkle_root
     }
 
+    /// Calculate the SegWit-style Witness Merkle Root over `[wtxid_0 (=0), wtxid_1, ...]`.
+    ///
+    /// Commits to every post-quantum signature and witness stack in the block while
+    /// keeping `header.merkle_root` strictly over non-malleable `txid`s.
+    pub fn calculate_witness_merkle_root(&self) -> Hash256 {
+        if self.transactions.is_empty() {
+            return [0u8; 32];
+        }
+        let mut wtxids: Vec<Hash256> = Vec::with_capacity(self.transactions.len());
+        // Coinbase wtxid is fixed to [0u8; 32] per BIP-141.
+        wtxids.push([0u8; 32]);
+        for tx in &self.transactions[1..] {
+            wtxids.push(tx.wtxid());
+        }
+        MerkleTree::new(&wtxids).root_hash()
+    }
+
+    /// Build the canonical coinbase `OP_RETURN` witness commitment script:
+    /// `[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed || SHA3-256(witness_root || witness_nonce)]` (38 bytes).
+    pub fn witness_commitment_script(&self, witness_nonce: &[u8; 32]) -> Vec<u8> {
+        use sha3::{Digest, Sha3_256};
+        let witness_root = self.calculate_witness_merkle_root();
+        let mut hasher = Sha3_256::new();
+        hasher.update(witness_root);
+        hasher.update(witness_nonce);
+        let commitment = hasher.finalize();
+
+        let mut script = Vec::with_capacity(38);
+        script.extend_from_slice(&WITNESS_COMMITMENT_HEADER);
+        script.extend_from_slice(&commitment);
+        script
+    }
+
+    /// Verify the coinbase witness commitment if a commitment output is present.
+    ///
+    /// When the coinbase contains a `WITNESS_COMMITMENT_HEADER` output (last matching
+    /// output per BIP-141), the committed 32-byte digest MUST equal
+    /// `SHA3-256(witness_merkle_root || witness_nonce)` where `witness_nonce` is the
+    /// 32-byte coinbase witness item (or `[0u8; 32]` if absent).
+    pub fn verify_witness_commitment(&self) -> bool {
+        let Some(coinbase) = self.transactions.first() else {
+            return false;
+        };
+        let commitment_output = coinbase.outputs().iter().rev().find(|out| {
+            out.script_pubkey().len() == 38
+                && out.script_pubkey().starts_with(&WITNESS_COMMITMENT_HEADER)
+        });
+        let Some(out) = commitment_output else {
+            // Legacy / pre-SegWit blocks without a commitment output remain valid.
+            return true;
+        };
+        let mut nonce = [0u8; 32];
+        if let Some(first_input) = coinbase.inputs().first() {
+            if let Some(w0) = first_input.witness().first() {
+                if w0.len() == 32 {
+                    nonce.copy_from_slice(w0);
+                } else {
+                    return false;
+                }
+            }
+        }
+        let expected = self.witness_commitment_script(&nonce);
+        out.script_pubkey() == expected.as_slice()
+    }
+
+    /// Total block weight in weight units (sum of `tx.weight()`).
+    pub fn block_weight(&self) -> u64 {
+        self.transactions
+            .iter()
+            .fold(0u64, |acc, tx| acc.saturating_add(tx.weight().value()))
+    }
+
+    /// Produce a witness-pruned archival copy of this block.
+    ///
+    /// Strips all post-quantum `signature_data` and per-input `witness` stacks
+    /// while preserving `header.merkle_root` and every transaction's `txid()` bit-for-bit.
+    pub fn prune_witnesses(&self) -> Block {
+        let pruned_txs: Vec<Transaction> = self
+            .transactions
+            .iter()
+            .map(|tx| tx.strip_witness())
+            .collect();
+        Block {
+            header: self.header.clone(),
+            transactions: pruned_txs,
+        }
+    }
+
     /// Validate the block structure and proof of work
     pub fn validate(&self) -> bool {
-        // Enforce consensus block size ceiling (4 MiB)
-        if self.size() > MAX_BLOCK_SIZE {
+        // Enforce consensus block size ceiling (4 MiB) and weight ceiling (16M WU)
+        if self.size() > MAX_BLOCK_SIZE || self.block_weight() > MAX_BLOCK_WEIGHT {
             return false;
         }
 
@@ -385,6 +479,11 @@ impl Block {
 
         // Verify Merkle root
         if !self.verify_merkle_root() {
+            return false;
+        }
+
+        // Verify SegWit witness commitment if present
+        if !self.verify_witness_commitment() {
             return false;
         }
 
@@ -739,5 +838,107 @@ mod tests {
 
         // Verify the Merkle root is now invalid
         assert!(!block.verify_merkle_root());
+    }
+
+    #[test]
+    fn test_segwit_witness_commitment_pruning_and_versioned_outputs() {
+        use crate::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel, SlhDsaVaultKeyPair};
+        use crate::types::transaction::{SignatureSchemeType, TransactionSignatureData};
+        use crate::types::witness_program::OutputDescriptor;
+
+        // 1. Build a v2 transaction spending a v2 SLH-DSA-256s Cold Vault output
+        let vault_kp = SlhDsaVaultKeyPair::from_seed(&[0x55u8; 32]);
+        let vault_desc = OutputDescriptor::p2pq_slhdsa_cold_vault(&vault_kp.public_key).unwrap();
+        let prevout = TransactionOutput::new(100_000, vault_desc.to_script_pubkey());
+
+        let mldsa_kp = MLDSAPrivateKey::from_seed(&[0x77u8; 32], MLDSASecurityLevel::Level3);
+        let dest_desc = OutputDescriptor::p2pq_mldsa65(&mldsa_kp.public_key().bytes).unwrap();
+
+        let mut spend_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0xAAu8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(99_000, dest_desc.to_script_pubkey())],
+            0,
+        );
+        let unsigned_txid = spend_tx.txid();
+
+        let sig_bytes = vault_kp.sign(&spend_tx.signature_hash()).unwrap();
+        spend_tx.set_signature_data(TransactionSignatureData {
+            scheme: SignatureSchemeType::SlhDsaVault,
+            security_level: 5,
+            data: sig_bytes,
+            public_key: vault_kp.public_key.clone(),
+        });
+
+        // Non-malleability: signing MUST NOT change txid, while wtxid differs from txid
+        assert_eq!(spend_tx.txid(), unsigned_txid);
+        assert_ne!(spend_tx.wtxid(), spend_tx.txid());
+
+        // 4:1 witness discount: vbytes must be dramatically smaller than raw serialized bytes
+        let raw_bytes = bincode::serialized_size(&spend_tx).unwrap();
+        assert!(spend_tx.vbytes() * 2 < raw_bytes);
+
+        // Consensus authorization with versioned SLH-DSA Cold Vault output succeeds
+        assert!(spend_tx
+            .verify_authorization(|txid, vout| {
+                if *txid == [0xAAu8; 32] && vout == 0 {
+                    Some(prevout.clone())
+                } else {
+                    None
+                }
+            })
+            .is_ok());
+
+        // 2. Build a block with BIP-141 witness commitment in coinbase
+        let witness_nonce = [0x11u8; 32];
+        let mut coinbase = Transaction::new_coinbase();
+        let mut block = Block::new_with_params(
+            2,
+            [0u8; 32],
+            vec![coinbase.clone(), spend_tx.clone()],
+            0x1d00ffff,
+        );
+        let commitment_script = block.witness_commitment_script(&witness_nonce);
+        coinbase = Transaction::new(
+            2,
+            vec![TransactionInput::new_with_witness(
+                [0u8; 32],
+                0xffffffff,
+                vec![],
+                0xffffffff,
+                vec![witness_nonce.to_vec()],
+            )],
+            vec![
+                TransactionOutput::new(50_000_000, vec![]),
+                TransactionOutput::new(0, commitment_script),
+            ],
+            0,
+        );
+        block.transactions[0] = coinbase;
+        block.header.merkle_root = block.calculate_merkle_root();
+
+        assert!(block.verify_merkle_root());
+        assert!(block.verify_witness_commitment());
+
+        // 3. Archival witness pruning preserves header.merkle_root bit-for-bit & slashes size >80%
+        let pruned = block.prune_witnesses();
+        assert!(pruned.verify_merkle_root());
+        let full_size = bincode::serialized_size(&block).unwrap();
+        let pruned_size = bincode::serialized_size(&pruned).unwrap();
+        assert!(
+            pruned_size * 5 < full_size,
+            "pruned block ({}B) should be >80% smaller than full PQ block ({}B)",
+            pruned_size,
+            full_size
+        );
+
+        // 4. Tampering with a witness invalidates the coinbase witness commitment
+        let mut tampered_block = block.clone();
+        if let Some(sig) = tampered_block.transactions[1].signature_data().cloned() {
+            let mut bad_sig = sig;
+            bad_sig.data[0] ^= 0xFF;
+            tampered_block.transactions[1].set_signature_data(bad_sig);
+        }
+        assert!(!tampered_block.verify_witness_commitment());
     }
 }

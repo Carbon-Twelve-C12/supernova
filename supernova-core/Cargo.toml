@@ -44,7 +44,7 @@ lazy_static = "1.4"
 sysinfo = "0.29"
 merlin = "3.0"
 curve25519-dalek = { version = "4.0", features = ["serde"] }
-libp2p = { version = "0.52", features = ["tcp", "noise", "yamux", "dns", "gossipsub", "tokio"] }
+libp2p = { version = "0.56", features = ["tcp", "noise", "yamux", "dns", "gossipsub", "tokio"] }
 futures = "0.3"
 async-trait = "0.1"
 uuid = { version = "1.6", features = ["v4", "serde"] }
@@ -61,12 +61,15 @@ crossterm = "0.27"
 dashmap = "5.4"
 bytes = "1.0"
 pqcrypto-traits = "0.3"
-# RUSTSEC-2026-0593: disable default `avx2` backend so x86_64 and ARM64 nodes
-# execute the identical portable Dilithium verifier without consensus divergence.
-pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
-pqcrypto-sphincsplus = "0.7"
+# Finalized NIST FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), and FIPS 203 (ML-KEM)
+# pure-Rust implementations — replaces archived Round-3 pqcrypto-dilithium,
+# pqcrypto-sphincsplus, and pqcrypto-kyber (eliminates RUSTSEC-2026-0593 and
+# unlocks deterministic BIP39 -> ML-DSA.KeyGen_internal HD derivation).
+fips204 = { workspace = true }
+fips205 = { workspace = true }
+fips203 = { workspace = true }
+# Falcon remains on pqcrypto-falcon until NIST FIPS 206 (FN-DSA) is finalized.
 pqcrypto-falcon = "0.3"
-pqcrypto-kyber = "0.8"
 ed25519-dalek = "2.0"
 siphasher = "0.3"
 memmap2 = "0.7"

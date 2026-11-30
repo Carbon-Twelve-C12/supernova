@@ -1,10 +1,6 @@
 use crate::crypto::quantum::{ClassicalScheme, QuantumError, QuantumParameters, QuantumScheme};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use hex;
-use pqcrypto_sphincsplus::{
-    sphincsshake128fsimple, sphincsshake192fsimple, sphincsshake256fsimple,
-};
-use pqcrypto_traits::sign::{DetachedSignature, PublicKey as PqPublicKey};
 use rand;
 use secp256k1::ecdsa::Signature as Secp256k1Signature;
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
@@ -427,62 +423,14 @@ impl SignatureScheme for SphincsScheme {
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, SignatureError> {
-        // Verify using the appropriate SPHINCS+ variant based on security level.
-        //
-        // The numeric `security_level` MUST be mapped through
-        // `SecurityLevel::from(u8)` — the same conversion used by
-        // `QuantumKeyPair::sign`/`verify` and `generate_sphincs` in
-        // `crypto::quantum` — so that signing and verification agree on the
-        // variant. A raw numeric match (e.g. 2 => 192f) would diverge from the
-        // canonical mapping (2 => Low => 128f) and break the round-trip.
-        use crate::validation::SecurityLevel;
-        match SecurityLevel::from(self.security_level) {
-            SecurityLevel::Low => {
-                // Low/128-bit security: SPHINCS+-SHAKE-128f-simple
-                let pk = sphincsshake128fsimple::PublicKey::from_bytes(public_key).map_err(
-                    |_| SignatureError::InvalidKey("Invalid SPHINCS+ public key".to_string()),
-                )?;
-                let sig =
-                    sphincsshake128fsimple::DetachedSignature::from_bytes(signature).map_err(
-                        |_| {
-                            SignatureError::InvalidSignature(
-                                "Invalid SPHINCS+ signature".to_string(),
-                            )
-                        },
-                    )?;
-                Ok(sphincsshake128fsimple::verify_detached_signature(&sig, message, &pk).is_ok())
-            }
-            SecurityLevel::Medium => {
-                // Medium/192-bit security: SPHINCS+-SHAKE-192f-simple
-                let pk = sphincsshake192fsimple::PublicKey::from_bytes(public_key).map_err(
-                    |_| SignatureError::InvalidKey("Invalid SPHINCS+ public key".to_string()),
-                )?;
-                let sig =
-                    sphincsshake192fsimple::DetachedSignature::from_bytes(signature).map_err(
-                        |_| {
-                            SignatureError::InvalidSignature(
-                                "Invalid SPHINCS+ signature".to_string(),
-                            )
-                        },
-                    )?;
-                Ok(sphincsshake192fsimple::verify_detached_signature(&sig, message, &pk).is_ok())
-            }
-            _ => {
-                // High/256-bit security (default): SPHINCS+-SHAKE-256f-simple
-                let pk = sphincsshake256fsimple::PublicKey::from_bytes(public_key).map_err(
-                    |_| SignatureError::InvalidKey("Invalid SPHINCS+ public key".to_string()),
-                )?;
-                let sig =
-                    sphincsshake256fsimple::DetachedSignature::from_bytes(signature).map_err(
-                        |_| {
-                            SignatureError::InvalidSignature(
-                                "Invalid SPHINCS+ signature".to_string(),
-                            )
-                        },
-                    )?;
-                Ok(sphincsshake256fsimple::verify_detached_signature(&sig, message, &pk).is_ok())
-            }
-        }
+        // Verify using finalized NIST FIPS 205 SLH-DSA via `crypto::quantum`,
+        // ensuring a single canonical mapping from `security_level` to parameter set.
+        let params = QuantumParameters {
+            scheme: QuantumScheme::SphincsPlus,
+            security_level: self.security_level,
+        };
+        crate::crypto::quantum::verify_quantum_signature(public_key, message, signature, params)
+            .map_err(SignatureError::from)
     }
 
     // Using the default batch_verify implementation from the trait

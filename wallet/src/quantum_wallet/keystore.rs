@@ -1,23 +1,34 @@
 // Quantum Key Management System
-// Secure storage and management of ML-DSA keypairs
+// Secure storage, deterministic BIP39 HD derivation, and management of
+// finalized NIST FIPS 204 ML-DSA (65/87) and NIST FIPS 205 SLH-DSA-SHAKE-256s
+// Cold Vault keypairs.
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Algorithm, Argon2, Params, Version,
 };
-use pqcrypto_dilithium::dilithium5;
-use pqcrypto_traits::sign::{
-    DetachedSignature, PublicKey as PqPublicKey, SecretKey as PqSecretKey,
+use bip39::{Language, Mnemonic};
+use fips204::traits::{
+    KeyGen as MlDsaKeyGen, SerDes as MlDsaSerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier,
+};
+use fips204::{ml_dsa_65, ml_dsa_87};
+use fips205::slh_dsa_shake_256s;
+use fips205::traits::{
+    KeyGen as SlhDsaKeyGen, SerDes as SlhDsaSerDes, Signer as SlhDsaSigner,
+    Verifier as SlhDsaVerifier,
 };
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_512};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use zeroize::Zeroize;
 
 use super::address::Address;
-use super::hd_derivation::QuantumHDConfig;
+use super::hd_derivation::{QuantumHDConfig, QuantumHDDerivation};
 
 /// Construct an Argon2id hasher with the project-wide OWASP-aligned parameters
 /// (64 MiB, t=3, p=4) drawn from `QuantumHDConfig`, rather than the library
@@ -73,12 +84,24 @@ pub enum KeystoreState {
     Unlocked,
 }
 
+/// Post-quantum signature scheme for a wallet keypair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum KeyScheme {
+    /// NIST FIPS 204 ML-DSA-87 (NIST Level 5 — default high-security wallet key)
+    #[default]
+    MlDsa87,
+    /// NIST FIPS 204 ML-DSA-65 (NIST Level 3 — compact standard spend key)
+    MlDsa65,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-256s (Hash-only Level 5 Cold Vault — zero lattice assumptions)
+    SlhDsa256sColdVault,
+}
+
 /// Quantum-resistant keypair
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeyPair {
-    /// ML-DSA public key (~1952 bytes for Dilithium5)
+    /// Post-quantum public key (ML-DSA-87: 2592B, ML-DSA-65: 1952B, SLH-DSA-256s: 64B)
     pub public_key: Vec<u8>,
-    /// ML-DSA secret key (~4864 bytes for Dilithium5)
+    /// Post-quantum secret key (ML-DSA-87: 4896B, ML-DSA-65: 4032B, SLH-DSA-256s: 128B)
     pub secret_key: Vec<u8>,
     /// Derived address
     pub address: Address,
@@ -86,6 +109,12 @@ pub struct KeyPair {
     pub label: Option<String>,
     /// Creation timestamp
     pub created_at: u64,
+    /// Signature scheme (defaults to MlDsa87 for backward compatibility with persisted keystores)
+    #[serde(default)]
+    pub scheme: KeyScheme,
+    /// Optional HD derivation index if derived from a BIP39 master seed
+    #[serde(default)]
+    pub hd_index: Option<u32>,
 }
 
 // Manual Debug impl: never expose the raw secret key bytes. A derived Debug
@@ -102,65 +131,173 @@ impl std::fmt::Debug for KeyPair {
             .field("address", &self.address)
             .field("label", &self.label)
             .field("created_at", &self.created_at)
+            .field("scheme", &self.scheme)
+            .field("hd_index", &self.hd_index)
             .finish()
     }
 }
 
+/// Expand a 32-byte seed into domain-separated `(sk_seed, sk_prf, pk_seed)` for FIPS 205 SLH-DSA-256s.
+fn expand_slh_dsa_256s_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let derive = |tag: &[u8]| -> [u8; 32] {
+        let mut h = Sha3_512::new();
+        h.update(b"supernova-wallet-fips205-slhdsa-256s-v1");
+        h.update(tag);
+        h.update(seed);
+        let d = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d[..32]);
+        out
+    };
+    (derive(b"sk_seed"), derive(b"sk_prf"), derive(b"pk_seed"))
+}
+
 impl KeyPair {
-    /// Generate a new quantum-resistant keypair
+    /// Generate a new quantum-resistant keypair (NIST FIPS 204 ML-DSA-87) from OS entropy.
     pub fn generate(label: Option<String>) -> Result<Self, KeystoreError> {
-        // Generate ML-DSA (Dilithium5) keypair for maximum security
-        let (pk, sk) = dilithium5::keypair();
-        
-        let public_key = pk.as_bytes().to_vec();
-        let secret_key = sk.as_bytes().to_vec();
-        
-        // Derive address from public key using SHA3-512
+        Self::generate_with_scheme(KeyScheme::MlDsa87, label)
+    }
+
+    /// Generate a new quantum-resistant keypair for the requested NIST FIPS 204/205 scheme.
+    pub fn generate_with_scheme(
+        scheme: KeyScheme,
+        label: Option<String>,
+    ) -> Result<Self, KeystoreError> {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let res = Self::from_seed(&seed, scheme, label, None);
+        seed.zeroize();
+        res
+    }
+
+    /// Deterministically derive a keypair from a 32-byte seed (`xi`) using
+    /// NIST FIPS 204 `ML-DSA.KeyGen_internal` or NIST FIPS 205 `SLH-DSA.KeyGen_internal`.
+    pub fn from_seed(
+        seed: &[u8; 32],
+        scheme: KeyScheme,
+        label: Option<String>,
+        hd_index: Option<u32>,
+    ) -> Result<Self, KeystoreError> {
+        let (public_key, secret_key) = match scheme {
+            KeyScheme::MlDsa87 => {
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
+            }
+            KeyScheme::MlDsa65 => {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
+            }
+            KeyScheme::SlhDsa256sColdVault => {
+                let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_256s_seed(seed);
+                let (pk, sk) = slh_dsa_shake_256s::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
+            }
+        };
+
         let address = Address::from_public_key(&public_key)
             .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?;
-        
+
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?
             .as_secs();
-        
+
         Ok(Self {
             public_key,
             secret_key,
             address,
             label,
             created_at,
+            scheme,
+            hd_index,
         })
     }
-    
-    /// Sign a message using ML-DSA
+
+    /// Sign a message using this keypair's finalized NIST FIPS 204/205 scheme.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, KeystoreError> {
-        // Reconstruct secret key from bytes
-        let sk = dilithium5::SecretKey::from_bytes(&self.secret_key)
-            .map_err(|_| KeystoreError::GenerationFailed("Invalid secret key".to_string()))?;
-        
-        // Sign the message
-        let signature = dilithium5::detached_sign(message, &sk);
-        
-        Ok(signature.as_bytes().to_vec())
+        match self.scheme {
+            KeyScheme::MlDsa87 => {
+                let sk_arr: [u8; ml_dsa_87::SK_LEN] = self
+                    .secret_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid ML-DSA-87 secret key length".to_string()))?;
+                let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr)
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid ML-DSA-87 secret key".to_string()))?;
+                let sig = sk
+                    .try_sign(message, b"")
+                    .map_err(|e| KeystoreError::GenerationFailed(format!("ML-DSA-87 sign failed: {}", e)))?;
+                Ok(sig.to_vec())
+            }
+            KeyScheme::MlDsa65 => {
+                let sk_arr: [u8; ml_dsa_65::SK_LEN] = self
+                    .secret_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid ML-DSA-65 secret key length".to_string()))?;
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid ML-DSA-65 secret key".to_string()))?;
+                let sig = sk
+                    .try_sign(message, b"")
+                    .map_err(|e| KeystoreError::GenerationFailed(format!("ML-DSA-65 sign failed: {}", e)))?;
+                Ok(sig.to_vec())
+            }
+            KeyScheme::SlhDsa256sColdVault => {
+                let sk_arr: [u8; slh_dsa_shake_256s::SK_LEN] = self
+                    .secret_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid SLH-DSA-256s secret key length".to_string()))?;
+                let sk = slh_dsa_shake_256s::PrivateKey::try_from_bytes(sk_arr)
+                    .map_err(|_| KeystoreError::GenerationFailed("Invalid SLH-DSA-256s secret key".to_string()))?;
+                let sig = Box::new(
+                    sk.try_sign(message, b"", true)
+                        .map_err(|e| KeystoreError::GenerationFailed(format!("SLH-DSA-256s sign failed: {}", e)))?,
+                );
+                Ok(sig.to_vec())
+            }
+        }
     }
-    
-    /// Verify a signature
+
+    /// Verify a signature (dispatches cleanly by public-key/signature wire lengths across
+    /// ML-DSA-87, ML-DSA-65, and SLH-DSA-SHAKE-256s).
     pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        // Reconstruct public key
-        let pk = match dilithium5::PublicKey::from_bytes(public_key) {
-            Ok(pk) => pk,
-            Err(_) => return false,
-        };
-        
-        // Reconstruct signature
-        let sig = match dilithium5::DetachedSignature::from_bytes(signature) {
-            Ok(sig) => sig,
-            Err(_) => return false,
-        };
-        
-        // Verify
-        dilithium5::verify_detached_signature(&sig, message, &pk).is_ok()
+        match public_key.len() {
+            ml_dsa_87::PK_LEN => {
+                let Ok(pk_arr) = <[u8; ml_dsa_87::PK_LEN]>::try_from(public_key) else {
+                    return false;
+                };
+                let Ok(sig_arr) = <[u8; ml_dsa_87::SIG_LEN]>::try_from(signature) else {
+                    return false;
+                };
+                ml_dsa_87::PublicKey::try_from_bytes(pk_arr)
+                    .map(|pk| pk.verify(message, &sig_arr, b""))
+                    .unwrap_or(false)
+            }
+            ml_dsa_65::PK_LEN => {
+                let Ok(pk_arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(public_key) else {
+                    return false;
+                };
+                let Ok(sig_arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(signature) else {
+                    return false;
+                };
+                ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+                    .map(|pk| pk.verify(message, &sig_arr, b""))
+                    .unwrap_or(false)
+            }
+            slh_dsa_shake_256s::PK_LEN => {
+                let Ok(pk_arr) = <[u8; slh_dsa_shake_256s::PK_LEN]>::try_from(public_key) else {
+                    return false;
+                };
+                let Ok(sig_arr) = <&[u8; slh_dsa_shake_256s::SIG_LEN]>::try_from(signature) else {
+                    return false;
+                };
+                slh_dsa_shake_256s::PublicKey::try_from_bytes(pk_arr)
+                    .map(|pk| pk.verify(message, sig_arr, b""))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -172,12 +309,13 @@ impl Drop for KeyPair {
 }
 
 impl Keystore {
-    /// Zero out sensitive material so the passphrase hash does not linger in
-    /// freed heap memory (Security Review Checklist: "Key zeroization after use").
+    /// Zero out sensitive material so the passphrase hash and HD master seed
+    /// do not linger in freed heap memory (Security Review Checklist: "Key zeroization after use").
     fn zeroize_secrets(&mut self) {
         if let Some(hash) = self.passphrase_hash.as_mut() {
             hash.zeroize();
         }
+        self.hd_derivation = None;
     }
 }
 
@@ -187,16 +325,15 @@ impl Drop for Keystore {
     }
 }
 
-/// Secure keystore for managing quantum keypairs
+/// Secure keystore for managing post-quantum keypairs.
 ///
-/// NOTE: This keystore is NOT hierarchical-deterministic. Each address is an
-/// independent ML-DSA keypair generated from fresh OS entropy (see
-/// `generate_address` / `KeyPair::generate`). There is no master seed from
-/// which keys can be re-derived: pqcrypto-dilithium exposes no seeded keygen,
-/// so `QuantumHDDerivation` cannot be wired in without a key-generation-model
-/// change. Recovery therefore depends entirely on the encrypted, persisted
-/// keypairs (see `storage.rs`) — there is no seed phrase that reconstructs
-/// funds, and operators must back up the keystore itself.
+/// Supports TWO modes cleanly:
+/// 1. **Deterministic BIP39 Post-Quantum HD mode** (`generate_mnemonic_and_initialize` /
+///    `initialize_from_mnemonic`): derives every ML-DSA-65, ML-DSA-87, and SLH-DSA-256s
+///    Cold Vault address deterministically from a 24-word BIP39 recovery phrase via
+///    `QuantumHDDerivation` + NIST FIPS 204 `ML-DSA.KeyGen_internal` / FIPS 205 `SLH-DSA`.
+/// 2. **Independent-key mode** (`initialize`): generates standalone OS-entropy ML-DSA
+///    keypairs (for backward compatibility with persisted keypair-only wallets).
 pub struct Keystore {
     /// Active keypairs indexed by address
     keypairs: Arc<RwLock<HashMap<String, KeyPair>>>,
@@ -209,6 +346,12 @@ pub struct Keystore {
     
     /// Passphrase hash for verification (never store plaintext passphrase)
     passphrase_hash: Option<Vec<u8>>,
+
+    /// Optional deterministic BIP39 -> Quantum HD derivation engine
+    hd_derivation: Option<QuantumHDDerivation>,
+
+    /// Next deterministic HD derivation index
+    next_hd_index: AtomicU32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,7 +369,120 @@ impl Keystore {
             watch_addresses: Arc::new(RwLock::new(HashMap::new())),
             locked: Arc::new(RwLock::new(true)), // Locked by default
             passphrase_hash: None,
+            hd_derivation: None,
+            next_hd_index: AtomicU32::new(0),
         }
+    }
+
+    /// Generate a fresh 24-word (256-bit) BIP39 mnemonic, initialize the keystore
+    /// in deterministic post-quantum HD mode, and return the recovery phrase.
+    pub fn generate_mnemonic_and_initialize(
+        &mut self,
+        passphrase: &str,
+    ) -> Result<String, KeystoreError> {
+        if self.passphrase_hash.is_some() {
+            return Err(KeystoreError::AlreadyInitialized);
+        }
+        let mut entropy = [0u8; 32];
+        OsRng.fill_bytes(&mut entropy);
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)
+            .map_err(|e| KeystoreError::GenerationFailed(format!("BIP39 generation failed: {}", e)))?;
+        entropy.zeroize();
+        let phrase = mnemonic.to_string();
+        self.initialize_from_mnemonic(passphrase, &phrase, "")?;
+        Ok(phrase)
+    }
+
+    /// Initialize the keystore from an existing BIP39 mnemonic phrase (12/24 words)
+    /// and optional BIP39 passphrase, enabling deterministic recovery of all
+    /// ML-DSA-65, ML-DSA-87, and SLH-DSA-256s Cold Vault addresses.
+    ///
+    /// Rejects re-initialization once already configured (`NoAuthBypassReinit`).
+    pub fn initialize_from_mnemonic(
+        &mut self,
+        passphrase: &str,
+        mnemonic_phrase: &str,
+        mnemonic_passphrase: &str,
+    ) -> Result<(), KeystoreError> {
+        if self.passphrase_hash.is_some() {
+            return Err(KeystoreError::AlreadyInitialized);
+        }
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, mnemonic_phrase)
+            .map_err(|e| KeystoreError::GenerationFailed(format!("Invalid BIP39 mnemonic: {}", e)))?;
+        let mut bip39_seed = mnemonic.to_seed(mnemonic_passphrase);
+        let hd = QuantumHDDerivation::from_seed(bip39_seed.to_vec())
+            .map_err(|e| KeystoreError::GenerationFailed(format!("HD seed init failed: {}", e)))?;
+        bip39_seed.zeroize();
+
+        self.initialize(passphrase)?;
+        self.hd_derivation = Some(hd);
+        self.next_hd_index.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Returns true if this keystore has an active deterministic BIP39 PQ HD seed.
+    pub fn is_hd_enabled(&self) -> bool {
+        self.hd_derivation.is_some()
+    }
+
+    /// Deterministically derive (and store) a post-quantum address at `index`
+    /// for the specified scheme (`MlDsa65`, `MlDsa87`, or `SlhDsa256sColdVault`).
+    pub fn derive_hd_address(
+        &self,
+        index: u32,
+        scheme: KeyScheme,
+        label: Option<String>,
+    ) -> Result<Address, KeystoreError> {
+        if self.is_locked() {
+            return Err(KeystoreError::Locked);
+        }
+        let hd = self.hd_derivation.as_ref().ok_or_else(|| {
+            KeystoreError::GenerationFailed(
+                "Keystore was not initialized with a BIP39 HD mnemonic".to_string(),
+            )
+        })?;
+
+        let mut derived = hd
+            .derive_child_key(index)
+            .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?;
+
+        // Domain-separate by scheme so index `i` for ML-DSA-65, ML-DSA-87, and
+        // SLH-DSA-256s Cold Vault never reuse the same 32-byte keygen seed.
+        let scheme_tag: &[u8] = match scheme {
+            KeyScheme::MlDsa87 => b"mldsa87",
+            KeyScheme::MlDsa65 => b"mldsa65",
+            KeyScheme::SlhDsa256sColdVault => b"slhdsa256s-vault",
+        };
+        let mut h = Sha3_512::new();
+        h.update(b"supernova-hd-scheme-sep-v1");
+        h.update(scheme_tag);
+        h.update(derived);
+        let mut digest = h.finalize();
+        let mut xi = [0u8; 32];
+        xi.copy_from_slice(&digest[..32]);
+        derived.zeroize();
+        digest.zeroize();
+
+        let keypair = KeyPair::from_seed(&xi, scheme, label, Some(index))?;
+        xi.zeroize();
+
+        let address = keypair.address.clone();
+        self.keypairs
+            .write()
+            .map_err(|_| KeystoreError::EncryptionError("Lock poisoned".to_string()))?
+            .insert(address.to_string(), keypair);
+
+        Ok(address)
+    }
+
+    /// Derive the next sequential HD address for the requested scheme.
+    pub fn derive_next_address(
+        &self,
+        scheme: KeyScheme,
+        label: Option<String>,
+    ) -> Result<Address, KeystoreError> {
+        let idx = self.next_hd_index.fetch_add(1, Ordering::SeqCst);
+        self.derive_hd_address(idx, scheme, label)
     }
     
     /// Initialize keystore with passphrase.
@@ -620,6 +876,46 @@ mod tests {
         // Original passphrase still unlocks cleanly
         keystore.unlock("original_passphrase").unwrap();
         assert_eq!(keystore.state(), KeystoreState::Unlocked);
+    }
+
+    #[test]
+    fn test_bip39_deterministic_pq_hd_recovery_all_schemes() {
+        let mut ks1 = Keystore::new();
+        let mnemonic = ks1.generate_mnemonic_and_initialize("pass1").unwrap();
+        assert_eq!(mnemonic.split_whitespace().count(), 24);
+        assert!(ks1.is_hd_enabled());
+
+        let addr_mldsa65 = ks1.derive_hd_address(0, KeyScheme::MlDsa65, None).unwrap();
+        let addr_mldsa87 = ks1.derive_hd_address(0, KeyScheme::MlDsa87, None).unwrap();
+        let addr_vault = ks1
+            .derive_hd_address(0, KeyScheme::SlhDsa256sColdVault, Some("cold-bunker".into()))
+            .unwrap();
+
+        // Scheme domain separation ensures distinct keys at the same index
+        assert_ne!(addr_mldsa65, addr_mldsa87);
+        assert_ne!(addr_mldsa87, addr_vault);
+
+        // Recover into a brand-new keystore from the exact 24-word BIP39 mnemonic
+        let mut ks2 = Keystore::new();
+        ks2.initialize_from_mnemonic("different_local_pass", &mnemonic, "").unwrap();
+        let rec_mldsa65 = ks2.derive_hd_address(0, KeyScheme::MlDsa65, None).unwrap();
+        let rec_mldsa87 = ks2.derive_hd_address(0, KeyScheme::MlDsa87, None).unwrap();
+        let rec_vault = ks2
+            .derive_hd_address(0, KeyScheme::SlhDsa256sColdVault, None)
+            .unwrap();
+
+        assert_eq!(addr_mldsa65, rec_mldsa65);
+        assert_eq!(addr_mldsa87, rec_mldsa87);
+        assert_eq!(addr_vault, rec_vault);
+
+        // Verify real signing & verification across all 3 recovered schemes
+        for addr in [&rec_mldsa65, &rec_mldsa87, &rec_vault] {
+            let kp = ks2.get_keypair(&addr.to_string()).unwrap();
+            let msg = b"supernova-deterministic-bip39-pq-hd-test";
+            let sig = kp.sign(msg).unwrap();
+            assert!(KeyPair::verify(&kp.public_key, msg, &sig));
+            assert!(!KeyPair::verify(&kp.public_key, b"tampered", &sig));
+        }
     }
 }
 

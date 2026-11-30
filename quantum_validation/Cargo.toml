@@ -5,11 +5,10 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-# Quantum cryptography libraries
-# RUSTSEC-2026-0593: disable default `avx2` backend workspace-wide.
-pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
-pqcrypto-sphincsplus = "0.7"
-pqcrypto-traits = "0.3"
+# Finalized NIST post-quantum cryptography standards (FIPS 204 / 205 / 203)
+fips204 = { workspace = true }
+fips205 = { workspace = true }
+fips203 = { workspace = true }
 
 # Cryptographic dependencies
 sha2 = "0.10"

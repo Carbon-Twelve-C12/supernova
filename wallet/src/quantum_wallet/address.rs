@@ -149,66 +149,67 @@ impl fmt::Display for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pqcrypto_dilithium::dilithium5;
-    use pqcrypto_traits::sign::PublicKey;
-    
+    use fips204::ml_dsa_87;
+    use fips204::traits::{KeyGen as _, SerDes as _};
+
     #[test]
     fn test_address_from_public_key() {
-        // Generate test keypair
-        let (pk, _sk) = dilithium5::keypair();
-        let public_key = pk.as_bytes();
-        
+        // Generate test keypair (NIST FIPS 204 ML-DSA-87)
+        let (pk, _sk) = ml_dsa_87::KG::try_keygen().unwrap();
+        let public_key = pk.into_bytes();
+
         // Create address
-        let address = Address::from_public_key(public_key).unwrap();
-        
+        let address = Address::from_public_key(&public_key).unwrap();
+
         // Verify format
         assert!(address.to_string().starts_with("nova1"));
         assert!(address.to_string().len() > 50); // Bech32m encoded 32 bytes
     }
-    
+
     #[test]
     fn test_address_parsing() {
         // Generate test address
-        let (pk, _sk) = dilithium5::keypair();
-        let original = Address::from_public_key(pk.as_bytes()).unwrap();
-        
+        let (pk, _sk) = ml_dsa_87::KG::try_keygen().unwrap();
+        let original = Address::from_public_key(&pk.into_bytes()).unwrap();
+
         // Parse back from string
         let parsed = Address::from_str(&original.to_string()).unwrap();
-        
+
         // Should match
         assert_eq!(original, parsed);
         assert_eq!(original.pubkey_hash(), parsed.pubkey_hash());
     }
-    
+
     #[test]
     fn test_invalid_address_prefix() {
         let result = Address::from_str("btc1qinvalidprefix");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), AddressError::InvalidFormat(_)));
     }
-    
+
     #[test]
     fn test_address_validation() {
-        let (pk, _sk) = dilithium5::keypair();
-        let address = Address::from_public_key(pk.as_bytes()).unwrap();
-        
+        let (pk, _sk) = ml_dsa_87::KG::try_keygen().unwrap();
+        let address = Address::from_public_key(&pk.into_bytes()).unwrap();
+
         // Valid address
         assert!(Address::validate(&address.to_string()));
-        
+
         // Invalid addresses
         assert!(!Address::validate("invalid"));
         assert!(!Address::validate("btc1qinvalid"));
         assert!(!Address::validate("nova1invalid"));
     }
-    
+
     #[test]
     fn test_deterministic_address_from_same_pubkey() {
-        let (pk, _sk) = dilithium5::keypair();
-        
+        let (pk, _sk) = ml_dsa_87::KG::try_keygen().unwrap();
+        let pk_bytes = pk.into_bytes();
+
         // Generate address twice from same pubkey
-        let addr1 = Address::from_public_key(pk.as_bytes()).unwrap();
-        let addr2 = Address::from_public_key(pk.as_bytes()).unwrap();
-        
+        let addr1 = Address::from_public_key(&pk_bytes).unwrap();
+        let addr2 = Address::from_public_key(&pk_bytes).unwrap();
+
         // Should be identical
         assert_eq!(addr1, addr2);
         assert_eq!(addr1.to_string(), addr2.to_string());

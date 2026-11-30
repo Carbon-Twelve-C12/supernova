@@ -123,8 +123,10 @@ pub enum SignatureSchemeType {
     Dilithium,
     /// Post-quantum Falcon signatures
     Falcon,
-    /// Post-quantum SPHINCS+ signatures
+    /// Post-quantum SPHINCS+ / SLH-DSA fast signatures
     SphincsPlus,
+    /// Post-quantum NIST FIPS 205 SLH-DSA-SHAKE-256s Hash-Only Cold Vault signatures
+    SlhDsaVault,
     /// Hybrid scheme combining classical and quantum signatures
     Hybrid,
 }
@@ -331,25 +333,18 @@ impl Transaction {
         self.signature_data = None;
     }
 
-    /// Calculate the transaction hash.
+    /// Calculate the non-malleable transaction ID (`txid`).
     ///
-    /// `bincode::serialize` on a `Transaction` with the standard derives in
-    /// scope cannot fail at runtime — the only failure modes (unknown type,
-    /// custom-serializer error, size-limit overflow) don't apply. The
-    /// `unwrap_or_else` arm logs and falls back to an empty buffer to
-    /// satisfy the panic-free lint policy without `unsafe`; the resulting
-    /// hash would be a known SHA-256-of-empty constant
-    /// (`e3b0c4429…b7852b855`), which is recognisable on inspection.
-    /// Cascading a `Result<[u8; 32], _>` return is not viable: this method
-    /// is on the hot consensus path and called pervasively.
+    /// For v2+ transactions, BOTH `signature_data` AND all per-input `witness`
+    /// stacks are stripped before hashing (SegWit-style witness separation), so
+    /// the `txid` is strictly non-malleable and invariant under archival witness
+    /// pruning.
     pub fn hash(&self) -> [u8; 32] {
-        let serialized = if self.version >= 2 && self.signature_data.is_some() {
-            // For v2+ transactions with extended signatures, hash with the
-            // signature data stripped so the same hash can be used for
-            // signing and identity.
-            let mut tx_copy = self.clone();
-            tx_copy.signature_data = None;
-            bincode::serialize(&tx_copy).unwrap_or_else(|e| {
+        let serialized = if self.version >= 2
+            && (self.signature_data.is_some() || self.inputs.iter().any(|i| !i.witness.is_empty()))
+        {
+            let tx_stripped = self.strip_witness();
+            bincode::serialize(&tx_stripped).unwrap_or_else(|e| {
                 error!("Transaction (v2+) bincode::serialize failed (unreachable): {}", e);
                 Vec::new()
             })
@@ -366,6 +361,74 @@ impl Transaction {
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&result);
         hash
+    }
+
+    /// Alias for [`Transaction::hash`] emphasizing SegWit-style non-malleable `txid`.
+    pub fn txid(&self) -> [u8; 32] {
+        self.hash()
+    }
+
+    /// Calculate the Witness Transaction ID (`wtxid`) committing to the FULL
+    /// transaction including `signature_data` and all input `witness` stacks.
+    ///
+    /// Per BIP-141, coinbase transactions have a canonical `wtxid` of `[0u8; 32]`.
+    pub fn wtxid(&self) -> [u8; 32] {
+        if self.is_coinbase() {
+            return [0u8; 32];
+        }
+        let serialized = bincode::serialize(self).unwrap_or_else(|e| {
+            error!("Transaction wtxid bincode::serialize failed (unreachable): {}", e);
+            Vec::new()
+        });
+        let mut hasher = Sha256::new();
+        hasher.update(b"supernova-wtxid-v1");
+        hasher.update(&serialized);
+        let result = hasher.finalize();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&result);
+        hash
+    }
+
+    /// Return a witness-pruned copy of this transaction with `signature_data`
+    /// and all per-input `witness` stacks removed.
+    ///
+    /// Preserves the exact [`Transaction::txid`] and all UTXO-affecting fields
+    /// (inputs, outputs, amounts, output descriptors, locktime) while reducing
+    /// historical archival disk footprint by >80% for post-quantum transactions.
+    pub fn strip_witness(&self) -> Transaction {
+        let mut stripped = self.clone();
+        stripped.signature_data = None;
+        for input in &mut stripped.inputs {
+            input.witness.clear();
+        }
+        stripped
+    }
+
+    /// Serialized byte size of the non-witness base transaction.
+    pub fn base_size(&self) -> usize {
+        bincode::serialized_size(&self.strip_witness())
+            .map(|n| n as usize)
+            .unwrap_or(0)
+    }
+
+    /// Serialized byte size of post-quantum witness data (`signature_data` + input witnesses).
+    pub fn witness_size(&self) -> usize {
+        let total = bincode::serialized_size(self).map(|n| n as usize).unwrap_or(0);
+        total.saturating_sub(self.base_size())
+    }
+
+    /// Compute BIP-141-style transaction weight (`base_size * 4 + witness_size`)
+    /// applying the 4:1 witness discount for post-quantum signatures.
+    pub fn weight(&self) -> crate::types::weight::Weight {
+        crate::types::weight::WeightCalculator::from_base_and_witness(
+            self.base_size(),
+            self.witness_size(),
+        )
+    }
+
+    /// Compute virtual size in vbytes (`ceil(weight / 4)`).
+    pub fn vbytes(&self) -> u64 {
+        self.weight().to_vb()
     }
 
     /// Canonical message digest that a transaction's signature commits to
@@ -461,6 +524,14 @@ impl Transaction {
                 )
                 .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
             }
+            SignatureSchemeType::SlhDsaVault => {
+                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
+                    &sig.public_key,
+                    &message,
+                    &sig.data,
+                )
+                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
+            }
             SignatureSchemeType::Legacy => SignatureVerifier::new()
                 .verify(
                     SignatureType::Secp256k1,
@@ -483,6 +554,9 @@ impl Transaction {
         }
 
         // (2) Bind the signing key to every spent output (fail-closed).
+        // Supports BOTH legacy raw 32-byte pubkey_hash scripts AND forward-compatible
+        // Versioned Output Descriptors (v0 ML-DSA-65, v1 ML-DSA-87, v2 SLH-DSA Cold Vault,
+        // v4..v15 reserved soft-fork slots) with strict anti-downgrade scheme enforcement.
         let commitment = pubkey_commitment(&sig.public_key);
         for (i, input) in self.inputs.iter().enumerate() {
             let prevout = get_prevout(&input.prev_tx_hash, input.prev_output_index)
@@ -492,7 +566,26 @@ impl Transaction {
                         i
                     ))
                 })?;
-            if prevout.pub_key_script != commitment {
+            if prevout.pub_key_script.len() == 32 {
+                if prevout.pub_key_script != commitment {
+                    return Err(TransactionError::InvalidSignature(format!(
+                        "input {} is not authorized by the transaction's signing key",
+                        i
+                    )));
+                }
+            } else if let Ok(desc) =
+                crate::types::witness_program::OutputDescriptor::from_script_pubkey(
+                    &prevout.pub_key_script,
+                )
+            {
+                desc.verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
+                    .map_err(|e| {
+                        TransactionError::InvalidSignature(format!(
+                            "input {} failed versioned descriptor check: {}",
+                            i, e
+                        ))
+                    })?;
+            } else {
                 return Err(TransactionError::InvalidSignature(format!(
                     "input {} is not authorized by the transaction's signing key",
                     i
@@ -550,6 +643,14 @@ impl Transaction {
                     &message,
                     &sig.data,
                     params,
+                )
+                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
+            }
+            SignatureSchemeType::SlhDsaVault => {
+                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
+                    &sig.public_key,
+                    &message,
+                    &sig.data,
                 )
                 .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
             }
@@ -861,6 +962,14 @@ impl Transaction {
                 )
                 .unwrap_or_default()
             }
+            SignatureSchemeType::SlhDsaVault => {
+                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
+                    &signature_data.public_key,
+                    &message_hash,
+                    &signature_data.data,
+                )
+                .unwrap_or_default()
+            }
             SignatureSchemeType::Hybrid => {
                 // Implementation for hybrid verification is more complex and would require
                 // parsing the data to separate classical and quantum signatures
@@ -1100,10 +1209,30 @@ impl Transaction {
                 })?
             }
             SignatureSchemeType::SphincsPlus => {
-                // This is a placeholder - SPHINCS+ is not yet fully implemented
-                return Err(SignatureError::UnsupportedScheme(
-                    "SPHINCS+ not yet implemented".to_string(),
-                ));
+                let params = QuantumParameters {
+                    scheme: QuantumScheme::SphincsPlus,
+                    security_level,
+                };
+                let quantum_keypair = QuantumKeyPair {
+                    public_key: public_key.to_vec(),
+                    secret_key: private_key.to_vec(),
+                    parameters: params,
+                };
+                quantum_keypair.sign(&tx_hash).map_err(|e| {
+                    SignatureError::CryptoOperationFailed(format!("SLH-DSA signing failed: {}", e))
+                })?
+            }
+            SignatureSchemeType::SlhDsaVault => {
+                let vault = crate::crypto::quantum::SlhDsaVaultKeyPair {
+                    public_key: public_key.to_vec(),
+                    secret_key: private_key.to_vec(),
+                };
+                vault.sign(&tx_hash).map_err(|e| {
+                    SignatureError::CryptoOperationFailed(format!(
+                        "SLH-DSA-256s Cold Vault signing failed: {}",
+                        e
+                    ))
+                })?
             }
             SignatureSchemeType::Hybrid => {
                 // This is a placeholder - hybrid schemes are not yet fully implemented
@@ -1176,6 +1305,7 @@ impl Transaction {
                 SignatureSchemeType::Dilithium
                 | SignatureSchemeType::Falcon
                 | SignatureSchemeType::SphincsPlus
+                | SignatureSchemeType::SlhDsaVault
                 | SignatureSchemeType::Hybrid => {
                     // 10% bonus for quantum-resistant transactions
                     priority = priority.saturating_add(priority / 10);
@@ -1227,6 +1357,7 @@ impl Transaction {
                 SignatureSchemeType::Dilithium
                 | SignatureSchemeType::Falcon
                 | SignatureSchemeType::SphincsPlus
+                | SignatureSchemeType::SlhDsaVault
                 | SignatureSchemeType::Hybrid => true,
                 _ => false,
             }

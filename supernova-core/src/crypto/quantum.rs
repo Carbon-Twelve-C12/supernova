@@ -1,30 +1,63 @@
 // Quantum-resistant cryptography module
-// This implements post-quantum signature schemes for future-proofing the blockchain
+// Implements finalized NIST post-quantum signature standards:
+// - NIST FIPS 204: ML-DSA-44 / ML-DSA-65 / ML-DSA-87 (Module-Lattice Digital Signature)
+// - NIST FIPS 205: SLH-DSA-SHAKE-128f / 192f / 256f / 256s (Stateless Hash-Based Signature)
+// - Falcon (pre-FIPS 206) & Hybrid classical + ML-DSA modes
 
-use pqcrypto_dilithium::{dilithium2, dilithium3, dilithium5};
-use pqcrypto_traits::sign::{
-    DetachedSignature as SignDetachedSignatureTrait, PublicKey as SignPublicKeyTrait,
-    SecretKey as SignSecretKeyTrait,
+use fips204::traits::{
+    KeyGen as MlDsaKeyGen, SerDes as MlDsaSerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier,
+};
+use fips204::{ml_dsa_44, ml_dsa_65, ml_dsa_87};
+use fips205::traits::{
+    KeyGen as SlhDsaKeyGen, SerDes as SlhDsaSerDes, Signer as SlhDsaSigner,
+    Verifier as SlhDsaVerifier,
+};
+use fips205::{
+    slh_dsa_shake_128f, slh_dsa_shake_192f, slh_dsa_shake_256f, slh_dsa_shake_256s,
 };
 use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sha3::Sha3_512;
 use std::collections::HashSet;
 use std::fmt;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Canonical empty context string per NIST FIPS 204 §5.2 & FIPS 205 §10.2
+/// (pure ML-DSA / SLH-DSA for maximum hardware-wallet & HSM interoperability).
+const FIPS_PURE_CONTEXT: &[u8] = b"";
+
+/// Finalized NIST FIPS 204 ML-DSA byte sizes.
+pub const ML_DSA_44_PK_LEN: usize = ml_dsa_44::PK_LEN;
+pub const ML_DSA_44_SK_LEN: usize = ml_dsa_44::SK_LEN;
+pub const ML_DSA_44_SIG_LEN: usize = ml_dsa_44::SIG_LEN;
+pub const ML_DSA_65_PK_LEN: usize = ml_dsa_65::PK_LEN;
+pub const ML_DSA_65_SK_LEN: usize = ml_dsa_65::SK_LEN;
+pub const ML_DSA_65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const ML_DSA_87_PK_LEN: usize = ml_dsa_87::PK_LEN;
+pub const ML_DSA_87_SK_LEN: usize = ml_dsa_87::SK_LEN;
+pub const ML_DSA_87_SIG_LEN: usize = ml_dsa_87::SIG_LEN;
+
+/// Finalized NIST FIPS 205 SLH-DSA byte sizes (SHAKE parameter sets).
+pub const SLH_DSA_128F_PK_LEN: usize = slh_dsa_shake_128f::PK_LEN;
+pub const SLH_DSA_128F_SK_LEN: usize = slh_dsa_shake_128f::SK_LEN;
+pub const SLH_DSA_128F_SIG_LEN: usize = slh_dsa_shake_128f::SIG_LEN;
+pub const SLH_DSA_192F_PK_LEN: usize = slh_dsa_shake_192f::PK_LEN;
+pub const SLH_DSA_192F_SK_LEN: usize = slh_dsa_shake_192f::SK_LEN;
+pub const SLH_DSA_192F_SIG_LEN: usize = slh_dsa_shake_192f::SIG_LEN;
+pub const SLH_DSA_256F_PK_LEN: usize = slh_dsa_shake_256f::PK_LEN;
+pub const SLH_DSA_256F_SK_LEN: usize = slh_dsa_shake_256f::SK_LEN;
+pub const SLH_DSA_256F_SIG_LEN: usize = slh_dsa_shake_256f::SIG_LEN;
+/// Compact Level-5 hash-only Cold Vault parameter set (SLH-DSA-SHAKE-256s: 29,792-byte sig).
+pub const SLH_DSA_256S_PK_LEN: usize = slh_dsa_shake_256s::PK_LEN;
+pub const SLH_DSA_256S_SK_LEN: usize = slh_dsa_shake_256s::SK_LEN;
+pub const SLH_DSA_256S_SIG_LEN: usize = slh_dsa_shake_256s::SIG_LEN;
+
 // Log security warning on first use
 use std::sync::Once;
 static INIT: Once = Once::new();
 use crate::crypto::falcon_real::FalconError;
-
-// Adding SPHINCS+ dependencies
-use pqcrypto_sphincsplus::{
-    sphincsshake128fsimple,  // NIST Level 1 (128-bit) - Low security
-    sphincsshake192fsimple,  // NIST Level 3 (192-bit) - Medium security
-    sphincsshake256fsimple,  // NIST Level 5 (256-bit) - High security
-};
 
 use crate::validation::SecurityLevel;
 
@@ -200,90 +233,386 @@ pub enum MLDSASecurityLevel {
 impl Default for MLDSAPublicKey {
     fn default() -> Self {
         Self {
-            bytes: vec![0u8; 1312], // Dilithium3 public key size
+            bytes: vec![0u8; ML_DSA_65_PK_LEN], // ML-DSA-65 public key size (1952 bytes)
             security_level: MLDSASecurityLevel::default(),
         }
     }
 }
 
+/// Internal helper: expand a 32-byte master seed into three independent
+/// `N`-byte seeds `(sk_seed, sk_prf, pk_seed)` for deterministic NIST FIPS 205
+/// SLH-DSA key generation via domain-separated SHA3-512.
+fn expand_slh_dsa_seeds<const N: usize>(seed: &[u8; 32], domain: &[u8]) -> ([u8; N], [u8; N], [u8; N]) {
+    let mut h1 = Sha3_512::new();
+    h1.update(b"supernova-fips205-slhdsa-keygen-v1");
+    h1.update(domain);
+    h1.update(b"sk_seed");
+    h1.update(seed);
+    let d1 = h1.finalize();
+
+    let mut h2 = Sha3_512::new();
+    h2.update(b"supernova-fips205-slhdsa-keygen-v1");
+    h2.update(domain);
+    h2.update(b"sk_prf");
+    h2.update(seed);
+    let d2 = h2.finalize();
+
+    let mut h3 = Sha3_512::new();
+    h3.update(b"supernova-fips205-slhdsa-keygen-v1");
+    h3.update(domain);
+    h3.update(b"pk_seed");
+    h3.update(seed);
+    let d3 = h3.finalize();
+
+    let mut sk_seed = [0u8; N];
+    let mut sk_prf = [0u8; N];
+    let mut pk_seed = [0u8; N];
+    sk_seed.copy_from_slice(&d1[..N]);
+    sk_prf.copy_from_slice(&d2[..N]);
+    pk_seed.copy_from_slice(&d3[..N]);
+    (sk_seed, sk_prf, pk_seed)
+}
+
+/// Isolated non-inlined FIPS 205 SLH-DSA sign/verify helpers so large signature
+/// byte arrays (17 KB – 50 KB) never accumulate in a single stack frame on
+/// async worker threads or test threads.
+#[inline(never)]
+fn slh_dsa_128f_sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, QuantumError> {
+    let sk_arr: [u8; SLH_DSA_128F_SK_LEN] = secret_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-128f secret key length: expected {}, got {}",
+            SLH_DSA_128F_SK_LEN,
+            secret_key.len()
+        ))
+    })?;
+    let sk = slh_dsa_shake_128f::PrivateKey::try_from_bytes(sk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-128f secret key: {}", e)))?;
+    let sig = Box::new(
+        sk.try_sign(message, FIPS_PURE_CONTEXT, true)
+            .map_err(|e| QuantumError::SigningFailed(format!("SLH-DSA-128f sign failed: {}", e)))?,
+    );
+    Ok(sig.to_vec())
+}
+
+#[inline(never)]
+fn slh_dsa_192f_sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, QuantumError> {
+    let sk_arr: [u8; SLH_DSA_192F_SK_LEN] = secret_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-192f secret key length: expected {}, got {}",
+            SLH_DSA_192F_SK_LEN,
+            secret_key.len()
+        ))
+    })?;
+    let sk = slh_dsa_shake_192f::PrivateKey::try_from_bytes(sk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-192f secret key: {}", e)))?;
+    let sig = Box::new(
+        sk.try_sign(message, FIPS_PURE_CONTEXT, true)
+            .map_err(|e| QuantumError::SigningFailed(format!("SLH-DSA-192f sign failed: {}", e)))?,
+    );
+    Ok(sig.to_vec())
+}
+
+#[inline(never)]
+fn slh_dsa_256f_sign(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, QuantumError> {
+    let sk_arr: [u8; SLH_DSA_256F_SK_LEN] = secret_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-256f secret key length: expected {}, got {}",
+            SLH_DSA_256F_SK_LEN,
+            secret_key.len()
+        ))
+    })?;
+    let sk = slh_dsa_shake_256f::PrivateKey::try_from_bytes(sk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-256f secret key: {}", e)))?;
+    let sig = Box::new(
+        sk.try_sign(message, FIPS_PURE_CONTEXT, true)
+            .map_err(|e| QuantumError::SigningFailed(format!("SLH-DSA-256f sign failed: {}", e)))?,
+    );
+    Ok(sig.to_vec())
+}
+
+#[inline(never)]
+fn slh_dsa_128f_verify(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<bool, QuantumError> {
+    let pk_arr: [u8; SLH_DSA_128F_PK_LEN] = public_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-128f public key length: expected {}, got {}",
+            SLH_DSA_128F_PK_LEN,
+            public_key.len()
+        ))
+    })?;
+    let sig_arr: &[u8; SLH_DSA_128F_SIG_LEN] = signature.try_into().map_err(|_| {
+        QuantumError::InvalidSignature(format!(
+            "Invalid SLH-DSA-128f signature length: expected {}, got {}",
+            SLH_DSA_128F_SIG_LEN,
+            signature.len()
+        ))
+    })?;
+    let pk = slh_dsa_shake_128f::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-128f public key: {}", e)))?;
+    Ok(pk.verify(message, sig_arr, FIPS_PURE_CONTEXT))
+}
+
+#[inline(never)]
+fn slh_dsa_192f_verify(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<bool, QuantumError> {
+    let pk_arr: [u8; SLH_DSA_192F_PK_LEN] = public_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-192f public key length: expected {}, got {}",
+            SLH_DSA_192F_PK_LEN,
+            public_key.len()
+        ))
+    })?;
+    let sig_arr: &[u8; SLH_DSA_192F_SIG_LEN] = signature.try_into().map_err(|_| {
+        QuantumError::InvalidSignature(format!(
+            "Invalid SLH-DSA-192f signature length: expected {}, got {}",
+            SLH_DSA_192F_SIG_LEN,
+            signature.len()
+        ))
+    })?;
+    let pk = slh_dsa_shake_192f::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-192f public key: {}", e)))?;
+    Ok(pk.verify(message, sig_arr, FIPS_PURE_CONTEXT))
+}
+
+#[inline(never)]
+fn slh_dsa_256f_verify(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<bool, QuantumError> {
+    let pk_arr: [u8; SLH_DSA_256F_PK_LEN] = public_key.try_into().map_err(|_| {
+        QuantumError::InvalidKey(format!(
+            "Invalid SLH-DSA-256f public key length: expected {}, got {}",
+            SLH_DSA_256F_PK_LEN,
+            public_key.len()
+        ))
+    })?;
+    let sig_arr: &[u8; SLH_DSA_256F_SIG_LEN] = signature.try_into().map_err(|_| {
+        QuantumError::InvalidSignature(format!(
+            "Invalid SLH-DSA-256f signature length: expected {}, got {}",
+            SLH_DSA_256F_SIG_LEN,
+            signature.len()
+        ))
+    })?;
+    let pk = slh_dsa_shake_256f::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|e| QuantumError::InvalidKey(format!("Invalid SLH-DSA-256f public key: {}", e)))?;
+    Ok(pk.verify(message, sig_arr, FIPS_PURE_CONTEXT))
+}
+
+/// First-class NIST FIPS 205 `SLH-DSA-SHAKE-256s` Hash-Only Cold Vault keypair.
+///
+/// Relies **exclusively on SHAKE-256 / Keccak hash security** (zero lattice assumptions),
+/// giving long-term store-of-value holders a native cryptographic hedge against any
+/// future lattice breakthrough while keeping signatures compact (29,792 bytes vs 49,856 for 256f).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SlhDsaVaultKeyPair {
+    #[zeroize(skip)]
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+impl fmt::Debug for SlhDsaVaultKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlhDsaVaultKeyPair")
+            .field("public_key", &hex::encode(&self.public_key))
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SlhDsaVaultKeyPair {
+    /// Generate a fresh SLH-DSA-SHAKE-256s Cold Vault keypair from OS entropy.
+    pub fn generate() -> Result<Self, QuantumError> {
+        let (pk, sk) = slh_dsa_shake_256s::KG::try_keygen()
+            .map_err(|e| QuantumError::KeyGenerationFailed(format!("SLH-DSA-256s keygen: {}", e)))?;
+        Ok(Self {
+            public_key: pk.into_bytes().to_vec(),
+            secret_key: sk.into_bytes().to_vec(),
+        })
+    }
+
+    /// Deterministically derive an SLH-DSA-SHAKE-256s Cold Vault keypair from a 32-byte seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_seeds::<32>(seed, b"shake-256s-vault");
+        let (pk, sk) = slh_dsa_shake_256s::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
+        Self {
+            public_key: pk.into_bytes().to_vec(),
+            secret_key: sk.into_bytes().to_vec(),
+        }
+    }
+
+    /// Sign a message using hedged NIST FIPS 205 SLH-DSA-SHAKE-256s.
+    #[inline(never)]
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, QuantumError> {
+        let sk_arr: [u8; SLH_DSA_256S_SK_LEN] = self.secret_key.as_slice().try_into().map_err(|_| {
+            QuantumError::InvalidKey(format!(
+                "Invalid SLH-DSA-256s secret key length: expected {}, got {}",
+                SLH_DSA_256S_SK_LEN,
+                self.secret_key.len()
+            ))
+        })?;
+        let sk = slh_dsa_shake_256s::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+            QuantumError::InvalidKey(format!("Invalid SLH-DSA-256s secret key: {}", e))
+        })?;
+        let sig = Box::new(
+            sk.try_sign(message, FIPS_PURE_CONTEXT, true)
+                .map_err(|e| QuantumError::SigningFailed(format!("SLH-DSA-256s sign: {}", e)))?,
+        );
+        Ok(sig.to_vec())
+    }
+
+    /// Verify a NIST FIPS 205 SLH-DSA-SHAKE-256s signature.
+    #[inline(never)]
+    pub fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<bool, QuantumError> {
+        let pk_arr: [u8; SLH_DSA_256S_PK_LEN] = public_key.try_into().map_err(|_| {
+            QuantumError::InvalidKey(format!(
+                "Invalid SLH-DSA-256s public key length: expected {}, got {}",
+                SLH_DSA_256S_PK_LEN,
+                public_key.len()
+            ))
+        })?;
+        let sig_arr: &[u8; SLH_DSA_256S_SIG_LEN] = signature.try_into().map_err(|_| {
+            QuantumError::InvalidSignature(format!(
+                "Invalid SLH-DSA-256s signature length: expected {}, got {}",
+                SLH_DSA_256S_SIG_LEN,
+                signature.len()
+            ))
+        })?;
+        let pk = slh_dsa_shake_256s::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+            QuantumError::InvalidKey(format!("Invalid SLH-DSA-256s public key: {}", e))
+        })?;
+        Ok(pk.verify(message, sig_arr, FIPS_PURE_CONTEXT))
+    }
+}
+
 impl MLDSAPublicKey {
-    /// Verify a signature
+    /// Verify a signature using finalized NIST FIPS 204 ML-DSA.
     pub fn verify(&self, message: &[u8], signature: &MLDSASignature) -> Result<bool, QuantumError> {
-        // ML-DSA is the NIST standardized version of Dilithium
-        // We use the appropriate Dilithium implementation based on security level
         match self.security_level {
             MLDSASecurityLevel::Level2 => {
-                let pk = dilithium2::PublicKey::from_bytes(&self.bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA public key: {}", e))
-                })?;
-                let sig =
-                    dilithium2::DetachedSignature::from_bytes(&signature.bytes).map_err(|e| {
-                        QuantumError::InvalidSignature(format!("Invalid ML-DSA signature: {}", e))
+                let pk_arr: [u8; ML_DSA_44_PK_LEN] =
+                    self.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-44 public key length: expected {}, got {}",
+                            ML_DSA_44_PK_LEN,
+                            self.bytes.len()
+                        ))
                     })?;
-                Ok(dilithium2::verify_detached_signature(&sig, message, &pk).is_ok())
+                let sig_arr: [u8; ML_DSA_44_SIG_LEN] =
+                    signature.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidSignature(format!(
+                            "Invalid ML-DSA-44 signature length: expected {}, got {}",
+                            ML_DSA_44_SIG_LEN,
+                            signature.bytes.len()
+                        ))
+                    })?;
+                let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-44 public key: {}", e))
+                })?;
+                Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
             }
             MLDSASecurityLevel::Level3 => {
-                let pk = dilithium3::PublicKey::from_bytes(&self.bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA public key: {}", e))
-                })?;
-                let sig =
-                    dilithium3::DetachedSignature::from_bytes(&signature.bytes).map_err(|e| {
-                        QuantumError::InvalidSignature(format!("Invalid ML-DSA signature: {}", e))
+                let pk_arr: [u8; ML_DSA_65_PK_LEN] =
+                    self.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-65 public key length: expected {}, got {}",
+                            ML_DSA_65_PK_LEN,
+                            self.bytes.len()
+                        ))
                     })?;
-                Ok(dilithium3::verify_detached_signature(&sig, message, &pk).is_ok())
+                let sig_arr: [u8; ML_DSA_65_SIG_LEN] =
+                    signature.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidSignature(format!(
+                            "Invalid ML-DSA-65 signature length: expected {}, got {}",
+                            ML_DSA_65_SIG_LEN,
+                            signature.bytes.len()
+                        ))
+                    })?;
+                let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-65 public key: {}", e))
+                })?;
+                Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
             }
             MLDSASecurityLevel::Level5 => {
-                let pk = dilithium5::PublicKey::from_bytes(&self.bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA public key: {}", e))
-                })?;
-                let sig =
-                    dilithium5::DetachedSignature::from_bytes(&signature.bytes).map_err(|e| {
-                        QuantumError::InvalidSignature(format!("Invalid ML-DSA signature: {}", e))
+                let pk_arr: [u8; ML_DSA_87_PK_LEN] =
+                    self.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-87 public key length: expected {}, got {}",
+                            ML_DSA_87_PK_LEN,
+                            self.bytes.len()
+                        ))
                     })?;
-                Ok(dilithium5::verify_detached_signature(&sig, message, &pk).is_ok())
+                let sig_arr: [u8; ML_DSA_87_SIG_LEN] =
+                    signature.bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidSignature(format!(
+                            "Invalid ML-DSA-87 signature length: expected {}, got {}",
+                            ML_DSA_87_SIG_LEN,
+                            signature.bytes.len()
+                        ))
+                    })?;
+                let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-87 public key: {}", e))
+                })?;
+                Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
             }
         }
     }
 }
 
 impl MLDSAPrivateKey {
-    /// Generate a new ML-DSA private key
+    /// Deterministically derive a NIST FIPS 204 ML-DSA keypair from a 32-byte seed `xi`
+    /// (`ML-DSA.KeyGen_internal(xi)`).
+    pub fn from_seed(seed: &[u8; 32], security_level: MLDSASecurityLevel) -> Self {
+        match security_level {
+            MLDSASecurityLevel::Level2 => {
+                let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(seed);
+                Self {
+                    secret_bytes: sk.into_bytes().to_vec(),
+                    public_key: MLDSAPublicKey {
+                        bytes: pk.into_bytes().to_vec(),
+                        security_level,
+                    },
+                }
+            }
+            MLDSASecurityLevel::Level3 => {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+                Self {
+                    secret_bytes: sk.into_bytes().to_vec(),
+                    public_key: MLDSAPublicKey {
+                        bytes: pk.into_bytes().to_vec(),
+                        security_level,
+                    },
+                }
+            }
+            MLDSASecurityLevel::Level5 => {
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(seed);
+                Self {
+                    secret_bytes: sk.into_bytes().to_vec(),
+                    public_key: MLDSAPublicKey {
+                        bytes: pk.into_bytes().to_vec(),
+                        security_level,
+                    },
+                }
+            }
+        }
+    }
+
+    /// Generate a new NIST FIPS 204 ML-DSA private key using the provided RNG.
     pub fn generate<R: RngCore + CryptoRng>(
         rng: &mut R,
         security_level: MLDSASecurityLevel,
     ) -> Result<Self, QuantumError> {
-        match security_level {
-            MLDSASecurityLevel::Level2 => {
-                let (pk, sk) = dilithium2::keypair();
-                Ok(Self {
-                    secret_bytes: sk.as_bytes().to_vec(),
-                    public_key: MLDSAPublicKey {
-                        bytes: pk.as_bytes().to_vec(),
-                        security_level,
-                    },
-                })
-            }
-            MLDSASecurityLevel::Level3 => {
-                let (pk, sk) = dilithium3::keypair();
-                Ok(Self {
-                    secret_bytes: sk.as_bytes().to_vec(),
-                    public_key: MLDSAPublicKey {
-                        bytes: pk.as_bytes().to_vec(),
-                        security_level,
-                    },
-                })
-            }
-            MLDSASecurityLevel::Level5 => {
-                let (pk, sk) = dilithium5::keypair();
-                Ok(Self {
-                    secret_bytes: sk.as_bytes().to_vec(),
-                    public_key: MLDSAPublicKey {
-                        bytes: pk.as_bytes().to_vec(),
-                        security_level,
-                    },
-                })
-            }
-        }
+        let mut xi = [0u8; 32];
+        rng.fill_bytes(&mut xi);
+        let kp = Self::from_seed(&xi, security_level);
+        xi.zeroize();
+        Ok(kp)
     }
 
     /// Get the public key
@@ -291,34 +620,64 @@ impl MLDSAPrivateKey {
         self.public_key.clone()
     }
 
-    /// Sign a message
+    /// Sign a message using finalized NIST FIPS 204 ML-DSA.
     pub fn sign(&self, message: &[u8]) -> Result<MLDSASignature, QuantumError> {
         match self.public_key.security_level {
             MLDSASecurityLevel::Level2 => {
-                let sk = dilithium2::SecretKey::from_bytes(&self.secret_bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA secret key: {}", e))
+                let sk_arr: [u8; ML_DSA_44_SK_LEN] =
+                    self.secret_bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-44 secret key length: expected {}, got {}",
+                            ML_DSA_44_SK_LEN,
+                            self.secret_bytes.len()
+                        ))
+                    })?;
+                let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
                 })?;
-                let sig = dilithium2::detached_sign(message, &sk);
+                let sig = sk
+                    .try_sign(message, FIPS_PURE_CONTEXT)
+                    .map_err(|e| QuantumError::SigningFailed(format!("ML-DSA-44 sign: {}", e)))?;
                 Ok(MLDSASignature {
-                    bytes: sig.as_bytes().to_vec(),
+                    bytes: sig.to_vec(),
                 })
             }
             MLDSASecurityLevel::Level3 => {
-                let sk = dilithium3::SecretKey::from_bytes(&self.secret_bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA secret key: {}", e))
+                let sk_arr: [u8; ML_DSA_65_SK_LEN] =
+                    self.secret_bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-65 secret key length: expected {}, got {}",
+                            ML_DSA_65_SK_LEN,
+                            self.secret_bytes.len()
+                        ))
+                    })?;
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
                 })?;
-                let sig = dilithium3::detached_sign(message, &sk);
+                let sig = sk
+                    .try_sign(message, FIPS_PURE_CONTEXT)
+                    .map_err(|e| QuantumError::SigningFailed(format!("ML-DSA-65 sign: {}", e)))?;
                 Ok(MLDSASignature {
-                    bytes: sig.as_bytes().to_vec(),
+                    bytes: sig.to_vec(),
                 })
             }
             MLDSASecurityLevel::Level5 => {
-                let sk = dilithium5::SecretKey::from_bytes(&self.secret_bytes).map_err(|e| {
-                    QuantumError::InvalidKey(format!("Invalid ML-DSA secret key: {}", e))
+                let sk_arr: [u8; ML_DSA_87_SK_LEN] =
+                    self.secret_bytes.as_slice().try_into().map_err(|_| {
+                        QuantumError::InvalidKey(format!(
+                            "Invalid ML-DSA-87 secret key length: expected {}, got {}",
+                            ML_DSA_87_SK_LEN,
+                            self.secret_bytes.len()
+                        ))
+                    })?;
+                let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
                 })?;
-                let sig = dilithium5::detached_sign(message, &sk);
+                let sig = sk
+                    .try_sign(message, FIPS_PURE_CONTEXT)
+                    .map_err(|e| QuantumError::SigningFailed(format!("ML-DSA-87 sign: {}", e)))?;
                 Ok(MLDSASignature {
-                    bytes: sig.as_bytes().to_vec(),
+                    bytes: sig.to_vec(),
                 })
             }
         }
@@ -646,9 +1005,9 @@ impl QuantumParameters {
     pub fn expected_signature_length(&self) -> Result<usize, QuantumError> {
         match self.scheme {
             QuantumScheme::Dilithium => match SecurityLevel::from(self.security_level) {
-                SecurityLevel::Low => Ok(dilithium2::signature_bytes()),
-                SecurityLevel::Medium => Ok(dilithium3::signature_bytes()),
-                SecurityLevel::High => Ok(dilithium5::signature_bytes()),
+                SecurityLevel::Low => Ok(ML_DSA_44_SIG_LEN),
+                SecurityLevel::Medium => Ok(ML_DSA_65_SIG_LEN),
+                SecurityLevel::High => Ok(ML_DSA_87_SIG_LEN),
                 _ => Err(QuantumError::UnsupportedSecurityLevel(self.security_level)),
             },
             QuantumScheme::Falcon => {
@@ -656,16 +1015,16 @@ impl QuantumParameters {
                 Ok(falcon_security_level.signature_length())
             }
             QuantumScheme::SphincsPlus => match SecurityLevel::from(self.security_level) {
-                SecurityLevel::Low => Ok(sphincsshake128fsimple::signature_bytes()),
-                SecurityLevel::Medium => Ok(sphincsshake192fsimple::signature_bytes()),
-                SecurityLevel::High => Ok(sphincsshake256fsimple::signature_bytes()),
+                SecurityLevel::Low => Ok(SLH_DSA_128F_SIG_LEN),
+                SecurityLevel::Medium => Ok(SLH_DSA_192F_SIG_LEN),
+                SecurityLevel::High => Ok(SLH_DSA_256F_SIG_LEN),
                 _ => Err(QuantumError::UnsupportedSecurityLevel(self.security_level)),
             },
             QuantumScheme::Hybrid(classical) => {
                 // Hybrid signatures produced by `sign` are:
                 //   2-byte big-endian classical-length prefix
                 //   || classical signature
-                //   || detached Dilithium signature
+                //   || detached ML-DSA signature
                 // (see the Hybrid branch of `sign`). The classical part is
                 // DER-encoded for secp256k1, whose length is variable
                 // (typically ~70-72 bytes), so this is an UPPER BOUND on the
@@ -684,9 +1043,9 @@ impl QuantumParameters {
 
                 // Get quantum length and add
                 let quantum_len = match SecurityLevel::from(self.security_level) {
-                    SecurityLevel::Low => dilithium2::signature_bytes(),
-                    SecurityLevel::Medium => dilithium3::signature_bytes(),
-                    SecurityLevel::High => dilithium5::signature_bytes(),
+                    SecurityLevel::Low => ML_DSA_44_SIG_LEN,
+                    SecurityLevel::Medium => ML_DSA_65_SIG_LEN,
+                    SecurityLevel::High => ML_DSA_87_SIG_LEN,
                     _ => return Err(QuantumError::UnsupportedSecurityLevel(self.security_level)),
                 };
 
@@ -719,23 +1078,19 @@ impl QuantumKeyPair {
         }
     }
 
-    // Generate Dilithium key pair
+    // Generate NIST FIPS 204 ML-DSA key pair using the caller's RNG (supports deterministic RNGs)
     fn generate_dilithium<R: CryptoRng + RngCore>(
-        _rng: &mut R,
+        rng: &mut R,
         security_level: u8,
     ) -> Result<Self, QuantumError> {
-        match SecurityLevel::from(security_level) {
+        let mut xi = [0u8; 32];
+        rng.fill_bytes(&mut xi);
+        let result = match SecurityLevel::from(security_level) {
             SecurityLevel::Low => {
-                let (pk, sk) = dilithium2::keypair();
-                let public_key = DilithiumPublicKey {
-                    bytes: pk.as_bytes().to_vec(),
-                    security_level,
-                };
-                // SECURITY: Don't wrap in DilithiumSecretKey to avoid move issues
-                // The secret_key field of QuantumKeyPair is zeroized on drop
+                let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&xi);
                 Ok(Self {
-                    public_key: public_key.bytes,
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::Dilithium,
                         security_level,
@@ -743,15 +1098,10 @@ impl QuantumKeyPair {
                 })
             }
             SecurityLevel::Medium => {
-                let (pk, sk) = dilithium3::keypair();
-                let public_key = DilithiumPublicKey {
-                    bytes: pk.as_bytes().to_vec(),
-                    security_level,
-                };
-
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
                 Ok(Self {
-                    public_key: public_key.bytes,
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::Dilithium,
                         security_level,
@@ -759,15 +1109,10 @@ impl QuantumKeyPair {
                 })
             }
             SecurityLevel::High => {
-                let (pk, sk) = dilithium5::keypair();
-                let public_key = DilithiumPublicKey {
-                    bytes: pk.as_bytes().to_vec(),
-                    security_level,
-                };
-
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(&xi);
                 Ok(Self {
-                    public_key: public_key.bytes,
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::Dilithium,
                         security_level,
@@ -775,7 +1120,9 @@ impl QuantumKeyPair {
                 })
             }
             _ => Err(QuantumError::UnsupportedSecurityLevel(security_level)),
-        }
+        };
+        xi.zeroize();
+        result
     }
 
     // Generate Falcon key pair
@@ -809,20 +1156,20 @@ impl QuantumKeyPair {
         }
     }
 
-    // Generate SPHINCS+ key pair
+    // Generate NIST FIPS 205 SLH-DSA key pair using the caller's RNG
     fn generate_sphincs<R: CryptoRng + RngCore>(
-        _rng: &mut R,
+        rng: &mut R,
         security_level: u8,
     ) -> Result<Self, QuantumError> {
-        match SecurityLevel::from(security_level) {
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        let result = match SecurityLevel::from(security_level) {
             SecurityLevel::Low => {
-                // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for low security
-                // Use SHAKE-128, 128-bit security level (NIST Level 1), "simple" variant
-                let (pk, sk) = sphincsshake128fsimple::keypair();
-
+                let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_seeds::<16>(&seed, b"shake-128f");
+                let (pk, sk) = slh_dsa_shake_128f::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
                 Ok(Self {
-                    public_key: pk.as_bytes().to_vec(),
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::SphincsPlus,
                         security_level,
@@ -830,13 +1177,11 @@ impl QuantumKeyPair {
                 })
             }
             SecurityLevel::Medium => {
-                // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for medium security
-                // Use SHAKE-192, 192-bit security level (NIST Level 3), "simple" variant
-                let (pk, sk) = sphincsshake192fsimple::keypair();
-
+                let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_seeds::<24>(&seed, b"shake-192f");
+                let (pk, sk) = slh_dsa_shake_192f::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
                 Ok(Self {
-                    public_key: pk.as_bytes().to_vec(),
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::SphincsPlus,
                         security_level,
@@ -844,13 +1189,11 @@ impl QuantumKeyPair {
                 })
             }
             SecurityLevel::High => {
-                // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for high security
-                // Use SHAKE-256, 256-bit security level (NIST Level 5), "simple" variant
-                let (pk, sk) = sphincsshake256fsimple::keypair();
-
+                let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_seeds::<32>(&seed, b"shake-256f");
+                let (pk, sk) = slh_dsa_shake_256f::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
                 Ok(Self {
-                    public_key: pk.as_bytes().to_vec(),
-                    secret_key: sk.as_bytes().to_vec(),
+                    public_key: pk.into_bytes().to_vec(),
+                    secret_key: sk.into_bytes().to_vec(),
                     parameters: QuantumParameters {
                         scheme: QuantumScheme::SphincsPlus,
                         security_level,
@@ -858,34 +1201,42 @@ impl QuantumKeyPair {
                 })
             }
             _ => Err(QuantumError::UnsupportedSecurityLevel(security_level)),
-        }
+        };
+        seed.zeroize();
+        result
     }
 
-    // Generate hybrid key pair
+    // Generate hybrid key pair (classical + NIST FIPS 204 ML-DSA)
     fn generate_hybrid<R: CryptoRng + RngCore>(
         rng: &mut R,
         security_level: u8,
         classical: ClassicalScheme,
     ) -> Result<Self, QuantumError> {
-        // Generate quantum part - use Dilithium for the quantum component
+        // Generate quantum part - use finalized FIPS 204 ML-DSA
+        let mut xi = [0u8; 32];
+        rng.fill_bytes(&mut xi);
         let quantum_keypair = match security_level {
-            // Low security
+            // Low security (ML-DSA-44)
             1 | 2 => {
-                let (pk, sk) = dilithium2::keypair();
-                (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
+                let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&xi);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
             }
-            // Medium security (default)
+            // Medium security (ML-DSA-65, default)
             3 | 4 => {
-                let (pk, sk) = dilithium3::keypair();
-                (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
             }
-            // High security
+            // High security (ML-DSA-87)
             5 => {
-                let (pk, sk) = dilithium5::keypair();
-                (pk.as_bytes().to_vec(), sk.as_bytes().to_vec())
+                let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(&xi);
+                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
             }
-            _ => return Err(QuantumError::UnsupportedSecurityLevel(security_level)),
+            _ => {
+                xi.zeroize();
+                return Err(QuantumError::UnsupportedSecurityLevel(security_level));
+            }
         };
+        xi.zeroize();
 
         // Generate classical part
         let classical_keypair = match classical {
@@ -960,25 +1311,55 @@ impl QuantumKeyPair {
         match self.parameters.scheme {
             QuantumScheme::Dilithium => match SecurityLevel::from(self.parameters.security_level) {
                 SecurityLevel::Low => {
-                    let sk = dilithium2::SecretKey::from_bytes(&self.secret_key).map_err(|e| {
-                        QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                    let sk_arr: [u8; ML_DSA_44_SK_LEN] =
+                        self.secret_key.as_slice().try_into().map_err(|_| {
+                            QuantumError::InvalidKey(format!(
+                                "Invalid ML-DSA-44 secret key length: expected {}, got {}",
+                                ML_DSA_44_SK_LEN,
+                                self.secret_key.len()
+                            ))
+                        })?;
+                    let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
                     })?;
-                    let signature = dilithium2::detached_sign(message, &sk);
-                    Ok(signature.as_bytes().to_vec())
+                    let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
+                        QuantumError::SigningFailed(format!("ML-DSA-44 sign failed: {}", e))
+                    })?;
+                    Ok(signature.to_vec())
                 }
                 SecurityLevel::Medium => {
-                    let sk = dilithium3::SecretKey::from_bytes(&self.secret_key).map_err(|e| {
-                        QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                    let sk_arr: [u8; ML_DSA_65_SK_LEN] =
+                        self.secret_key.as_slice().try_into().map_err(|_| {
+                            QuantumError::InvalidKey(format!(
+                                "Invalid ML-DSA-65 secret key length: expected {}, got {}",
+                                ML_DSA_65_SK_LEN,
+                                self.secret_key.len()
+                            ))
+                        })?;
+                    let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
                     })?;
-                    let signature = dilithium3::detached_sign(message, &sk);
-                    Ok(signature.as_bytes().to_vec())
+                    let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
+                        QuantumError::SigningFailed(format!("ML-DSA-65 sign failed: {}", e))
+                    })?;
+                    Ok(signature.to_vec())
                 }
                 SecurityLevel::High => {
-                    let sk = dilithium5::SecretKey::from_bytes(&self.secret_key).map_err(|e| {
-                        QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                    let sk_arr: [u8; ML_DSA_87_SK_LEN] =
+                        self.secret_key.as_slice().try_into().map_err(|_| {
+                            QuantumError::InvalidKey(format!(
+                                "Invalid ML-DSA-87 secret key length: expected {}, got {}",
+                                ML_DSA_87_SK_LEN,
+                                self.secret_key.len()
+                            ))
+                        })?;
+                    let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
                     })?;
-                    let signature = dilithium5::detached_sign(message, &sk);
-                    Ok(signature.as_bytes().to_vec())
+                    let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
+                        QuantumError::SigningFailed(format!("ML-DSA-87 sign failed: {}", e))
+                    })?;
+                    Ok(signature.to_vec())
                 }
                 _ => Err(QuantumError::UnsupportedSecurityLevel(
                     self.parameters.security_level,
@@ -998,41 +1379,9 @@ impl QuantumKeyPair {
             }
             QuantumScheme::SphincsPlus => {
                 match SecurityLevel::from(self.parameters.security_level) {
-                    SecurityLevel::Low => {
-                        let sk = sphincsshake128fsimple::SecretKey::from_bytes(&self.secret_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ secret key: {}",
-                                    e
-                                ))
-                            })?;
-                        let signature = sphincsshake128fsimple::detached_sign(message, &sk);
-                        Ok(signature.as_bytes().to_vec())
-                    }
-                    SecurityLevel::Medium => {
-                        // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for medium security
-                        let sk = sphincsshake192fsimple::SecretKey::from_bytes(&self.secret_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ secret key: {}",
-                                    e
-                                ))
-                            })?;
-                        let signature = sphincsshake192fsimple::detached_sign(message, &sk);
-                        Ok(signature.as_bytes().to_vec())
-                    }
-                    SecurityLevel::High => {
-                        // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for high security
-                        let sk = sphincsshake256fsimple::SecretKey::from_bytes(&self.secret_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ secret key: {}",
-                                    e
-                                ))
-                            })?;
-                        let signature = sphincsshake256fsimple::detached_sign(message, &sk);
-                        Ok(signature.as_bytes().to_vec())
-                    }
+                    SecurityLevel::Low => slh_dsa_128f_sign(&self.secret_key, message),
+                    SecurityLevel::Medium => slh_dsa_192f_sign(&self.secret_key, message),
+                    SecurityLevel::High => slh_dsa_256f_sign(&self.secret_key, message),
                     _ => Err(QuantumError::UnsupportedSecurityLevel(
                         self.parameters.security_level,
                     )),
@@ -1082,12 +1431,12 @@ impl QuantumKeyPair {
                     )));
                 }
 
-                // Validate quantum key has minimum required length
+                // Validate quantum key has minimum required length (NIST FIPS 204 ML-DSA)
                 let quantum_sk_start = classical_end;
                 let min_quantum_key_len = match SecurityLevel::from(self.parameters.security_level) {
-                    SecurityLevel::Low => 2528,   // Dilithium2
-                    SecurityLevel::Medium => 4000, // Dilithium3
-                    SecurityLevel::High => 4864,    // Dilithium5
+                    SecurityLevel::Low => ML_DSA_44_SK_LEN,
+                    SecurityLevel::Medium => ML_DSA_65_SK_LEN,
+                    SecurityLevel::High => ML_DSA_87_SK_LEN,
                     _ => {
                         return Err(QuantumError::UnsupportedSecurityLevel(
                             self.parameters.security_level,
@@ -1158,28 +1507,40 @@ impl QuantumKeyPair {
                     }
                 };
 
-                // Generate quantum signature
+                // Generate quantum signature (NIST FIPS 204 ML-DSA)
                 let quantum_sig = match SecurityLevel::from(self.parameters.security_level) {
                     SecurityLevel::Low => {
-                        let sk = dilithium2::SecretKey::from_bytes(quantum_sk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                        let sk_arr: [u8; ML_DSA_44_SK_LEN] = quantum_sk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-44 secret key length".to_string())
                         })?;
-                        let sig = dilithium2::detached_sign(message, &sk);
-                        sig.as_bytes().to_vec()
+                        let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
+                        })?;
+                        sk.try_sign(message, FIPS_PURE_CONTEXT)
+                            .map_err(|e| QuantumError::SigningFailed(e.to_string()))?
+                            .to_vec()
                     }
                     SecurityLevel::Medium => {
-                        let sk = dilithium3::SecretKey::from_bytes(quantum_sk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                        let sk_arr: [u8; ML_DSA_65_SK_LEN] = quantum_sk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-65 secret key length".to_string())
                         })?;
-                        let sig = dilithium3::detached_sign(message, &sk);
-                        sig.as_bytes().to_vec()
+                        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
+                        })?;
+                        sk.try_sign(message, FIPS_PURE_CONTEXT)
+                            .map_err(|e| QuantumError::SigningFailed(e.to_string()))?
+                            .to_vec()
                     }
                     SecurityLevel::High => {
-                        let sk = dilithium5::SecretKey::from_bytes(quantum_sk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium secret key: {}", e))
+                        let sk_arr: [u8; ML_DSA_87_SK_LEN] = quantum_sk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-87 secret key length".to_string())
                         })?;
-                        let sig = dilithium5::detached_sign(message, &sk);
-                        sig.as_bytes().to_vec()
+                        let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
+                        })?;
+                        sk.try_sign(message, FIPS_PURE_CONTEXT)
+                            .map_err(|e| QuantumError::SigningFailed(e.to_string()))?
+                            .to_vec()
                     }
                     _ => {
                         return Err(QuantumError::UnsupportedSecurityLevel(
@@ -1206,61 +1567,67 @@ impl QuantumKeyPair {
             QuantumScheme::Dilithium => {
                 match SecurityLevel::from(self.parameters.security_level) {
                     SecurityLevel::Low => {
-                        let pk =
-                            dilithium2::PublicKey::from_bytes(&self.public_key).map_err(|e| {
+                        let pk_arr: [u8; ML_DSA_44_PK_LEN] =
+                            self.public_key.as_slice().try_into().map_err(|_| {
                                 QuantumError::InvalidKey(format!(
-                                    "Invalid Dilithium public key: {}",
-                                    e
+                                    "Invalid ML-DSA-44 public key length: expected {}, got {}",
+                                    ML_DSA_44_PK_LEN,
+                                    self.public_key.len()
                                 ))
                             })?;
-                        let sig =
-                            dilithium2::DetachedSignature::from_bytes(signature).map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Verify with dilithium2
-                        Ok(dilithium2::verify_detached_signature(&sig, message, &pk).is_ok())
+                        let sig_arr: [u8; ML_DSA_44_SIG_LEN] = signature.try_into().map_err(|_| {
+                            QuantumError::InvalidSignature(format!(
+                                "Invalid ML-DSA-44 signature length: expected {}, got {}",
+                                ML_DSA_44_SIG_LEN,
+                                signature.len()
+                            ))
+                        })?;
+                        let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-44 public key: {}", e))
+                        })?;
+                        Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
                     }
                     SecurityLevel::Medium => {
-                        let pk =
-                            dilithium3::PublicKey::from_bytes(&self.public_key).map_err(|e| {
+                        let pk_arr: [u8; ML_DSA_65_PK_LEN] =
+                            self.public_key.as_slice().try_into().map_err(|_| {
                                 QuantumError::InvalidKey(format!(
-                                    "Invalid Dilithium public key: {}",
-                                    e
+                                    "Invalid ML-DSA-65 public key length: expected {}, got {}",
+                                    ML_DSA_65_PK_LEN,
+                                    self.public_key.len()
                                 ))
                             })?;
-                        let sig =
-                            dilithium3::DetachedSignature::from_bytes(signature).map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Verify with dilithium3
-                        Ok(dilithium3::verify_detached_signature(&sig, message, &pk).is_ok())
+                        let sig_arr: [u8; ML_DSA_65_SIG_LEN] = signature.try_into().map_err(|_| {
+                            QuantumError::InvalidSignature(format!(
+                                "Invalid ML-DSA-65 signature length: expected {}, got {}",
+                                ML_DSA_65_SIG_LEN,
+                                signature.len()
+                            ))
+                        })?;
+                        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-65 public key: {}", e))
+                        })?;
+                        Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
                     }
                     SecurityLevel::High => {
-                        let pk =
-                            dilithium5::PublicKey::from_bytes(&self.public_key).map_err(|e| {
+                        let pk_arr: [u8; ML_DSA_87_PK_LEN] =
+                            self.public_key.as_slice().try_into().map_err(|_| {
                                 QuantumError::InvalidKey(format!(
-                                    "Invalid Dilithium public key: {}",
-                                    e
+                                    "Invalid ML-DSA-87 public key length: expected {}, got {}",
+                                    ML_DSA_87_PK_LEN,
+                                    self.public_key.len()
                                 ))
                             })?;
-                        let sig =
-                            dilithium5::DetachedSignature::from_bytes(signature).map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        // Verify with dilithium5
-                        Ok(dilithium5::verify_detached_signature(&sig, message, &pk).is_ok())
+                        let sig_arr: [u8; ML_DSA_87_SIG_LEN] = signature.try_into().map_err(|_| {
+                            QuantumError::InvalidSignature(format!(
+                                "Invalid ML-DSA-87 signature length: expected {}, got {}",
+                                ML_DSA_87_SIG_LEN,
+                                signature.len()
+                            ))
+                        })?;
+                        let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-87 public key: {}", e))
+                        })?;
+                        Ok(pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT))
                     }
                     _ => Err(QuantumError::UnsupportedSecurityLevel(
                         self.parameters.security_level,
@@ -1286,73 +1653,12 @@ impl QuantumKeyPair {
             }
             QuantumScheme::SphincsPlus => {
                 match SecurityLevel::from(self.parameters.security_level) {
-                    SecurityLevel::Low => {
-                        let pk = sphincsshake128fsimple::PublicKey::from_bytes(&self.public_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ public key: {}",
-                                    e
-                                ))
-                            })?;
-                        let sig = sphincsshake128fsimple::DetachedSignature::from_bytes(signature)
-                            .map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid SPHINCS+ signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        match sphincsshake128fsimple::verify_detached_signature(&sig, message, &pk)
-                        {
-                            Ok(_) => Ok(true),
-                            Err(_) => Ok(false),
-                        }
-                    }
+                    SecurityLevel::Low => slh_dsa_128f_verify(&self.public_key, message, signature),
                     SecurityLevel::Medium => {
-                        // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for medium security
-                        let pk = sphincsshake192fsimple::PublicKey::from_bytes(&self.public_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ public key: {}",
-                                    e
-                                ))
-                            })?;
-                        let sig = sphincsshake192fsimple::DetachedSignature::from_bytes(signature)
-                            .map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid SPHINCS+ signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        match sphincsshake192fsimple::verify_detached_signature(&sig, message, &pk)
-                        {
-                            Ok(_) => Ok(true),
-                            Err(_) => Ok(false),
-                        }
+                        slh_dsa_192f_verify(&self.public_key, message, signature)
                     }
                     SecurityLevel::High => {
-                        // SECURITY FIX (P0-006): Use correct SPHINCS+ variant for high security
-                        let pk = sphincsshake256fsimple::PublicKey::from_bytes(&self.public_key)
-                            .map_err(|e| {
-                                QuantumError::InvalidKey(format!(
-                                    "Invalid SPHINCS+ public key: {}",
-                                    e
-                                ))
-                            })?;
-                        let sig = sphincsshake256fsimple::DetachedSignature::from_bytes(signature)
-                            .map_err(|e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid SPHINCS+ signature: {}",
-                                    e
-                                ))
-                            })?;
-
-                        match sphincsshake256fsimple::verify_detached_signature(&sig, message, &pk)
-                        {
-                            Ok(_) => Ok(true),
-                            Err(_) => Ok(false),
-                        }
+                        slh_dsa_256f_verify(&self.public_key, message, signature)
                     }
                     _ => Err(QuantumError::UnsupportedSecurityLevel(
                         self.parameters.security_level,
@@ -1408,12 +1714,12 @@ impl QuantumKeyPair {
                     )));
                 }
 
-                // Validate quantum signature has minimum required length
+                // Validate quantum signature has minimum required length (NIST FIPS 204 ML-DSA)
                 let quantum_sig_start = classical_sig_end;
                 let min_quantum_sig_len = match SecurityLevel::from(self.parameters.security_level) {
-                    SecurityLevel::Low => 2420,   // Dilithium2
-                    SecurityLevel::Medium => 3293, // Dilithium3
-                    SecurityLevel::High => 4595,   // Dilithium5
+                    SecurityLevel::Low => ML_DSA_44_SIG_LEN,
+                    SecurityLevel::Medium => ML_DSA_65_SIG_LEN,
+                    SecurityLevel::High => ML_DSA_87_SIG_LEN,
                     _ => {
                         return Err(QuantumError::UnsupportedSecurityLevel(
                             self.parameters.security_level,
@@ -1565,52 +1871,52 @@ impl QuantumKeyPair {
                     }
                 };
 
-                // Verify quantum signature
+                // Verify quantum signature (NIST FIPS 204 ML-DSA)
                 let quantum_valid = match SecurityLevel::from(self.parameters.security_level) {
                     SecurityLevel::Low => {
-                        let pk = dilithium2::PublicKey::from_bytes(quantum_pk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium public key: {}", e))
+                        let pk_arr: [u8; ML_DSA_44_PK_LEN] = quantum_pk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-44 public key length".to_string())
                         })?;
-                        let sig = dilithium2::DetachedSignature::from_bytes(quantum_sig).map_err(
-                            |e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            },
-                        )?;
-
-                        dilithium2::verify_detached_signature(&sig, message, &pk).is_ok()
+                        let sig_arr: [u8; ML_DSA_44_SIG_LEN] =
+                            quantum_sig.try_into().map_err(|_| {
+                                QuantumError::InvalidSignature(
+                                    "Invalid ML-DSA-44 signature length".to_string(),
+                                )
+                            })?;
+                        let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-44 public key: {}", e))
+                        })?;
+                        pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT)
                     }
                     SecurityLevel::Medium => {
-                        let pk = dilithium3::PublicKey::from_bytes(quantum_pk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium public key: {}", e))
+                        let pk_arr: [u8; ML_DSA_65_PK_LEN] = quantum_pk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-65 public key length".to_string())
                         })?;
-                        let sig = dilithium3::DetachedSignature::from_bytes(quantum_sig).map_err(
-                            |e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            },
-                        )?;
-
-                        dilithium3::verify_detached_signature(&sig, message, &pk).is_ok()
+                        let sig_arr: [u8; ML_DSA_65_SIG_LEN] =
+                            quantum_sig.try_into().map_err(|_| {
+                                QuantumError::InvalidSignature(
+                                    "Invalid ML-DSA-65 signature length".to_string(),
+                                )
+                            })?;
+                        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-65 public key: {}", e))
+                        })?;
+                        pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT)
                     }
                     SecurityLevel::High => {
-                        let pk = dilithium5::PublicKey::from_bytes(quantum_pk).map_err(|e| {
-                            QuantumError::InvalidKey(format!("Invalid Dilithium public key: {}", e))
+                        let pk_arr: [u8; ML_DSA_87_PK_LEN] = quantum_pk.try_into().map_err(|_| {
+                            QuantumError::InvalidKey("Invalid ML-DSA-87 public key length".to_string())
                         })?;
-                        let sig = dilithium5::DetachedSignature::from_bytes(quantum_sig).map_err(
-                            |e| {
-                                QuantumError::InvalidSignature(format!(
-                                    "Invalid Dilithium signature: {}",
-                                    e
-                                ))
-                            },
-                        )?;
-
-                        dilithium5::verify_detached_signature(&sig, message, &pk).is_ok()
+                        let sig_arr: [u8; ML_DSA_87_SIG_LEN] =
+                            quantum_sig.try_into().map_err(|_| {
+                                QuantumError::InvalidSignature(
+                                    "Invalid ML-DSA-87 signature length".to_string(),
+                                )
+                            })?;
+                        let pk = ml_dsa_87::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+                            QuantumError::InvalidKey(format!("Invalid ML-DSA-87 public key: {}", e))
+                        })?;
+                        pk.verify(message, &sig_arr, FIPS_PURE_CONTEXT)
                     }
                     _ => {
                         return Err(QuantumError::UnsupportedSecurityLevel(
@@ -1625,34 +1931,33 @@ impl QuantumKeyPair {
         }
     }
 
-    /// Create key pair from seed
+    /// Deterministically derive a quantum keypair from a 64-byte seed.
+    ///
+    /// Uses domain-separated SHA3-512 to derive a 32-byte seed for NIST FIPS 204
+    /// `ML-DSA.KeyGen_internal` (`Dilithium`) and NIST FIPS 205 `SLH-DSA` (`SphincsPlus`).
     pub fn from_seed(seed: &[u8; 64], parameters: QuantumParameters) -> Result<Self, QuantumError> {
-        // Use seed to deterministically generate keys
-        use sha2::{Digest, Sha512};
+        use rand::SeedableRng;
+        use rand_chacha::ChaCha20Rng;
 
-        // Hash the seed to get deterministic randomness
-        let mut hasher = Sha512::new();
+        let mut hasher = Sha3_512::new();
+        hasher.update(b"supernova-quantum-keypair-from-seed-v2");
         hasher.update(seed);
         hasher.update([parameters.security_level]);
-        let hash = hasher.finalize();
+        let mut digest = hasher.finalize();
 
-        // Use the hash as entropy for key generation
-        // In production, use proper KDF
-        match parameters.scheme {
-            QuantumScheme::Dilithium => {
-                // For Dilithium, we need to use the library's key generation
-                // but seed it deterministically
-                use rand::SeedableRng;
-                use rand_chacha::ChaCha20Rng;
+        let mut seed_bytes = [0u8; 32];
+        seed_bytes.copy_from_slice(&digest[..32]);
+        digest.zeroize();
 
-                let mut seed_bytes = [0u8; 32];
-                seed_bytes.copy_from_slice(&hash[..32]);
+        let result = match parameters.scheme {
+            QuantumScheme::Dilithium | QuantumScheme::SphincsPlus => {
                 let mut rng = ChaCha20Rng::from_seed(seed_bytes);
-
                 Self::generate_with_rng(&mut rng, parameters)
             }
-            _ => Self::generate(parameters), // Fallback to random generation
-        }
+            _ => Self::generate(parameters),
+        };
+        seed_bytes.zeroize();
+        result
     }
 
     /// Convert key pair to bytes

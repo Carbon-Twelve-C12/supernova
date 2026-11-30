@@ -26,7 +26,7 @@ use libp2p::{
     kad::{store::MemoryStore, Behaviour as Kademlia},
     mdns::{self, tokio::Behaviour as Mdns},
     noise,
-    swarm::{Swarm, SwarmBuilder, SwarmEvent},
+    swarm::{Swarm, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId,
 };
 use sha2::{Digest, Sha256};
@@ -295,7 +295,7 @@ enum SwarmEventWrapper {
 impl SwarmEventWrapper {
     /// Convert a SwarmEvent to a wrapper that can be sent across threads
     fn from_event(
-        event: SwarmEvent<SupernovaBehaviourEvent, Box<dyn Error + Send>>,
+        event: SwarmEvent<SupernovaBehaviourEvent>,
     ) -> Result<Self, Box<dyn Error>> {
         match event {
             SwarmEvent::ConnectionEstablished {
@@ -389,6 +389,10 @@ pub struct P2PNetwork {
     require_identity_verification: bool,
     /// Identity verification system
     identity_system: Arc<IdentityVerificationSystem>,
+    /// Post-quantum hybrid (X25519 + NIST FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA) P2P config
+    quantum_p2p: Arc<supernova_core::network::quantum_p2p::QuantumP2PConfig>,
+    /// Active post-quantum hybrid AEAD sessions indexed by peer
+    pq_sessions: Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridPqSession>>>,
     /// Storage backend
     storage: Arc<dyn crate::storage::Storage>,
 }
@@ -522,6 +526,11 @@ impl P2PNetwork {
             }
         };
 
+        let quantum_p2p = Arc::new(
+            supernova_core::network::quantum_p2p::QuantumP2PConfig::new(3)
+                .map_err(|e| format!("Failed to initialize hybrid PQ P2P config: {}", e))?,
+        );
+
         Ok((
             Self {
                 local_peer_id,
@@ -553,11 +562,53 @@ impl P2PNetwork {
                     DEFAULT_CHALLENGE_DIFFICULTY,
                     true,
                 )),
+                quantum_p2p,
+                pq_sessions: Arc::new(RwLock::new(HashMap::new())),
                 storage,
             },
             command_sender,
             event_receiver,
         ))
+    }
+
+    /// Access this node's Hybrid X25519 + NIST FIPS 203 ML-KEM-768 P2P configuration.
+    pub fn quantum_p2p_config(&self) -> &Arc<supernova_core::network::quantum_p2p::QuantumP2PConfig> {
+        &self.quantum_p2p
+    }
+
+    /// Register an established forward-secret Hybrid PQ AEAD session for `peer_id`.
+    pub async fn register_pq_session(
+        &self,
+        peer_id: PeerId,
+        session: supernova_core::network::quantum_p2p::HybridPqSession,
+    ) {
+        self.pq_sessions.write().await.insert(peer_id, session);
+    }
+
+    /// Encrypt a payload for `peer_id` using its active Hybrid X25519 + ML-KEM-768 session.
+    pub async fn encrypt_for_peer(
+        &self,
+        peer_id: &PeerId,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, supernova_core::network::quantum_p2p::P2PError> {
+        let mut sessions = self.pq_sessions.write().await;
+        let session = sessions
+            .get_mut(peer_id)
+            .ok_or(supernova_core::network::quantum_p2p::P2PError::PeerNotFound)?;
+        session.encrypt_frame(plaintext)
+    }
+
+    /// Decrypt and replay-check a frame from `peer_id` under its Hybrid PQ session.
+    pub async fn decrypt_from_peer(
+        &self,
+        peer_id: &PeerId,
+        frame: &[u8],
+    ) -> Result<Vec<u8>, supernova_core::network::quantum_p2p::P2PError> {
+        let mut sessions = self.pq_sessions.write().await;
+        let session = sessions
+            .get_mut(peer_id)
+            .ok_or(supernova_core::network::quantum_p2p::P2PError::PeerNotFound)?;
+        session.decrypt_frame(frame)
     }
     
     /// Extract port number from listen address configuration
@@ -736,25 +787,31 @@ impl P2PNetwork {
 
             let mdns = Mdns::new(mdns::Config::default(), self.local_peer_id)?;
 
-            // Configure Identify protocol with our version info
+            // Configure Identify protocol advertising Hybrid X25519 + ML-KEM-768 P2P support
             info!("Configuring Identify protocol:");
-            info!("  ├─ Protocol Version: /supernova/1.0.0");
-            info!("  └─ Agent Version: supernova/1.0.0");
+            info!(
+                "  ├─ Protocol Version: {}",
+                supernova_core::network::quantum_p2p::HYBRID_PQ_P2P_PROTOCOL_VERSION
+            );
+            info!("  └─ Agent Version: supernova/1.0.0+fips203-mlkem768");
 
             let identify = Identify::new(
-                identify::Config::new("/supernova/1.0.0".to_string(), id_keys.public())
-                    .with_agent_version("supernova/1.0.0".to_string()),
+                identify::Config::new(
+                    supernova_core::network::quantum_p2p::HYBRID_PQ_P2P_PROTOCOL_VERSION.to_string(),
+                    id_keys.public(),
+                )
+                .with_agent_version("supernova/1.0.0+fips203-mlkem768".to_string()),
             );
 
             // Create behaviour
             let behaviour =
                 SupernovaBehaviour::new(self.local_peer_id, gossipsub, kademlia, mdns, identify);
 
-            // Create swarm with extended idle timeout to prevent premature connection drops
+            // Create swarm with libp2p 0.56 Swarm::new + extended 60s idle connection timeout
             info!("Configuring swarm with 60-second idle connection timeout");
-            let mut swarm = SwarmBuilder::with_tokio_executor(transport, behaviour, self.local_peer_id)
-                .idle_connection_timeout(Duration::from_secs(60))
-                .build();
+            let swarm_config = libp2p::swarm::Config::with_tokio_executor()
+                .with_idle_connection_timeout(Duration::from_secs(60));
+            let mut swarm = Swarm::new(transport, behaviour, self.local_peer_id, swarm_config);
 
             // Subscribe to gossipsub topics
             info!("Subscribing to gossipsub topics...");
@@ -952,8 +1009,8 @@ impl P2PNetwork {
                                                     warn!("     ⚠ Possible causes: protocol mismatch, authentication failure, or peer rejection");
                                                 }
                                             }
-                                            Some(libp2p::swarm::ConnectionError::Handler(ref handler_err)) => {
-                                                warn!("  └─ Handler Error: {:?}", handler_err);
+                                            Some(libp2p::swarm::ConnectionError::KeepAliveTimeout) => {
+                                                warn!("  └─ KeepAliveTimeout");
                                             }
                                             _ => {
                                                 warn!("  └─ Other disconnection cause");
@@ -992,16 +1049,16 @@ impl P2PNetwork {
                                             libp2p::swarm::DialError::DialPeerConditionFalse(_) => {
                                                 error!("     ⚠ Dial condition not met (peer may be banned or limits reached)");
                                             }
-                                            libp2p::swarm::DialError::WrongPeerId { obtained, endpoint } => {
+                                            libp2p::swarm::DialError::WrongPeerId { obtained, address } => {
                                                 error!("     ⚠ Peer ID mismatch!");
                                                 error!("       Expected: {:?}", peer_id);
                                                 error!("       Obtained: {}", obtained);
-                                                error!("       Endpoint: {:?}", endpoint);
+                                                error!("       Address: {}", address);
                                             }
                                             _ => {}
                                         }
                                     }
-                                    SwarmEvent::IncomingConnectionError { local_addr, send_back_addr, error, connection_id } => {
+                                    SwarmEvent::IncomingConnectionError { local_addr, send_back_addr, error, connection_id, .. } => {
                                         error!("✗ INCOMING connection ERROR");
                                         error!("  ├─ From: {}", send_back_addr);
                                         error!("  ├─ To: {}", local_addr);
@@ -1054,7 +1111,7 @@ impl P2PNetwork {
                                             }
                                             SupernovaBehaviourEvent::Identify(identify_event) => {
                                                 match identify_event {
-                                                    identify::Event::Received { peer_id, info } => {
+                                                    identify::Event::Received { peer_id, info, .. } => {
                                                         info!("✓ IDENTIFY RECEIVED from peer: {}", peer_id);
                                                         info!("  ├─ Protocol Version: {}", info.protocol_version);
                                                         info!("  ├─ Agent Version: {}", info.agent_version);
@@ -1096,15 +1153,15 @@ impl P2PNetwork {
                                                             info!("  └─ ✓ Peer supports all required protocols");
                                                         }
                                                     }
-                                                    identify::Event::Sent { peer_id } => {
+                                                    identify::Event::Sent { peer_id, .. } => {
                                                         debug!("→ IDENTIFY sent to peer: {}", peer_id);
                                                         debug!("  └─ Shared our protocol capabilities");
                                                     }
-                                                    identify::Event::Pushed { peer_id } => {
+                                                    identify::Event::Pushed { peer_id, .. } => {
                                                         debug!("→ IDENTIFY PUSHED to peer: {}", peer_id);
                                                         debug!("  └─ Updated peer with our current info");
                                                     }
-                                                    identify::Event::Error { peer_id, error } => {
+                                                    identify::Event::Error { peer_id, error, .. } => {
                                                         error!("✗ IDENTIFY ERROR with peer {}", peer_id);
                                                         error!("  └─ Error: {:?}", error);
                                                         error!("     This indicates protocol negotiation failure");
@@ -3000,6 +3057,16 @@ impl P2PNetwork {
         let keypair = identity::Keypair::generate_ed25519();
         let local_peer_id = PeerId::from(keypair.public());
         
+        let quantum_p2p = Arc::new(
+            supernova_core::network::quantum_p2p::QuantumP2PConfig::new(3).unwrap_or_else(|_| {
+                let mut seed = [0u8; 32];
+                let peer_bytes = local_peer_id.to_bytes();
+                let copy_len = peer_bytes.len().min(32);
+                seed[..copy_len].copy_from_slice(&peer_bytes[..copy_len]);
+                supernova_core::network::quantum_p2p::QuantumP2PConfig::from_seed(seed)
+            }),
+        );
+
         Self {
             local_peer_id,
             keypair,
@@ -3030,6 +3097,8 @@ impl P2PNetwork {
                 DEFAULT_CHALLENGE_DIFFICULTY,
                 true,
             )),
+            quantum_p2p,
+            pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             storage,
         }
     }

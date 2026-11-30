@@ -796,7 +796,9 @@ mod tests {
         // `create_test_node()`, whose `NodeConfig::default()` currently fails
         // validation (`max_inbound_connections` exceeds `max_peers`) — a
         // pre-existing config-default issue, unrelated to this test.
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir for shutdown test");
         let mut node_config = NodeConfig::default();
+        node_config.storage.db_path = temp_dir.path().to_path_buf();
         node_config.network.max_inbound_connections =
             node_config.network.max_peers.min(node_config.network.max_inbound_connections);
         let node = Arc::new(

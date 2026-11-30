@@ -1,10 +1,10 @@
-use crate::crypto::quantum::{ClassicalScheme, QuantumError, QuantumParameters, QuantumScheme};
+use crate::crypto::quantum::{
+    ClassicalScheme, QuantumError, QuantumKeyPair, QuantumParameters, QuantumScheme,
+    ML_DSA_44_PK_LEN, ML_DSA_44_SIG_LEN, ML_DSA_44_SK_LEN, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN,
+    ML_DSA_65_SK_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, ML_DSA_87_SK_LEN,
+};
 use crate::crypto::zkp::{Commitment, ZeroKnowledgeProof, ZkpParams};
 use crate::types::transaction::{Transaction, TransactionInput};
-use pqcrypto_traits::sign::{
-    DetachedSignature as SignDetachedSignatureTrait, PublicKey as SignPublicKeyTrait,
-    SecretKey as SignSecretKeyTrait,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -161,11 +161,11 @@ impl QuantumTransaction {
         // Call the appropriate quantum verification function
         match self.scheme {
             QuantumScheme::Dilithium => {
-                // Validate key length based on security level
+                // Validate key length based on security level (NIST FIPS 204 ML-DSA)
                 let expected_key_len = match self.security_level {
-                    2 => 1312, // Dilithium2
-                    3 => 1952, // Dilithium3
-                    5 => 2592, // Dilithium5
+                    2 => ML_DSA_44_PK_LEN,
+                    3 => ML_DSA_65_PK_LEN,
+                    5 => ML_DSA_87_PK_LEN,
                     _ => {
                         return Err(QuantumError::InvalidKey(
                             "Invalid security level for Dilithium".to_string(),
@@ -175,17 +175,17 @@ impl QuantumTransaction {
 
                 if public_key.len() != expected_key_len {
                     return Err(QuantumError::InvalidKey(format!(
-                        "Invalid Dilithium public key length: expected {}, got {}",
+                        "Invalid ML-DSA public key length: expected {}, got {}",
                         expected_key_len,
                         public_key.len()
                     )));
                 }
 
-                // Verify signature length
+                // Verify signature length (NIST FIPS 204 ML-DSA)
                 let expected_sig_len = match self.security_level {
-                    2 => 2420, // Dilithium2
-                    3 => 3293, // Dilithium3
-                    5 => 4595, // Dilithium5
+                    2 => ML_DSA_44_SIG_LEN,
+                    3 => ML_DSA_65_SIG_LEN,
+                    5 => ML_DSA_87_SIG_LEN,
                     _ => {
                         return Err(QuantumError::InvalidSignature(
                             "Invalid security level".into(),
@@ -199,51 +199,12 @@ impl QuantumTransaction {
                     ));
                 }
 
-                // Use the Dilithium verification based on security level
-                match self.security_level {
-                    2 => {
-                        use pqcrypto_dilithium::dilithium2;
-                        let pk = dilithium2::PublicKey::from_bytes(public_key).map_err(|_| {
-                            QuantumError::InvalidKey("Invalid Dilithium2 public key".to_string())
-                        })?;
-                        let sig = dilithium2::DetachedSignature::from_bytes(&self.signature)
-                            .map_err(|_| {
-                                QuantumError::InvalidSignature(
-                                    "Invalid Dilithium2 signature".into(),
-                                )
-                            })?;
-                        Ok(dilithium2::verify_detached_signature(&sig, &tx_hash, &pk).is_ok())
-                    }
-                    3 => {
-                        use pqcrypto_dilithium::dilithium3;
-                        let pk = dilithium3::PublicKey::from_bytes(public_key).map_err(|_| {
-                            QuantumError::InvalidKey("Invalid Dilithium3 public key".to_string())
-                        })?;
-                        let sig = dilithium3::DetachedSignature::from_bytes(&self.signature)
-                            .map_err(|_| {
-                                QuantumError::InvalidSignature(
-                                    "Invalid Dilithium3 signature".into(),
-                                )
-                            })?;
-                        Ok(dilithium3::verify_detached_signature(&sig, &tx_hash, &pk).is_ok())
-                    }
-                    5 => {
-                        use pqcrypto_dilithium::dilithium5;
-                        let pk = dilithium5::PublicKey::from_bytes(public_key).map_err(|_| {
-                            QuantumError::InvalidKey("Invalid Dilithium5 public key".to_string())
-                        })?;
-                        let sig = dilithium5::DetachedSignature::from_bytes(&self.signature)
-                            .map_err(|_| {
-                                QuantumError::InvalidSignature(
-                                    "Invalid Dilithium5 signature".into(),
-                                )
-                            })?;
-                        Ok(dilithium5::verify_detached_signature(&sig, &tx_hash, &pk).is_ok())
-                    }
-                    _ => Err(QuantumError::InvalidKey(
-                        "Invalid security level for Dilithium".to_string(),
-                    )),
-                }
+                let keypair = QuantumKeyPair {
+                    public_key: public_key.to_vec(),
+                    secret_key: Vec::new(),
+                    parameters: params,
+                };
+                keypair.verify(&tx_hash, &self.signature)
             }
             QuantumScheme::Falcon => {
                 // Validate key length based on security level
@@ -304,70 +265,18 @@ impl QuantumTransaction {
                     )));
                 }
 
-                // Use the SPHINCS+ verification, selecting the variant that matches the
-                // security level (128f / 192f / 256f) so it mirrors sign_transaction and
-                // QuantumKeyPair::verify. A single hardcoded variant would reject the
-                // level-3/5 public keys and signatures validated above.
-                use pqcrypto_sphincsplus::{
-                    sphincsshake128fsimple, sphincsshake192fsimple, sphincsshake256fsimple,
-                };
-
-                match self.security_level {
-                    1 => {
-                        let pk = sphincsshake128fsimple::PublicKey::from_bytes(public_key)
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ public key".to_string())
-                            })?;
-                        let sig =
-                            sphincsshake128fsimple::DetachedSignature::from_bytes(&self.signature)
-                                .map_err(|_| {
-                                    QuantumError::InvalidSignature(
-                                        "Invalid SPHINCS+ signature".into(),
-                                    )
-                                })?;
-                        Ok(
-                            sphincsshake128fsimple::verify_detached_signature(&sig, &tx_hash, &pk)
-                                .is_ok(),
-                        )
-                    }
-                    3 => {
-                        let pk = sphincsshake192fsimple::PublicKey::from_bytes(public_key)
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ public key".to_string())
-                            })?;
-                        let sig =
-                            sphincsshake192fsimple::DetachedSignature::from_bytes(&self.signature)
-                                .map_err(|_| {
-                                    QuantumError::InvalidSignature(
-                                        "Invalid SPHINCS+ signature".into(),
-                                    )
-                                })?;
-                        Ok(
-                            sphincsshake192fsimple::verify_detached_signature(&sig, &tx_hash, &pk)
-                                .is_ok(),
-                        )
-                    }
-                    5 => {
-                        let pk = sphincsshake256fsimple::PublicKey::from_bytes(public_key)
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ public key".to_string())
-                            })?;
-                        let sig =
-                            sphincsshake256fsimple::DetachedSignature::from_bytes(&self.signature)
-                                .map_err(|_| {
-                                    QuantumError::InvalidSignature(
-                                        "Invalid SPHINCS+ signature".into(),
-                                    )
-                                })?;
-                        Ok(
-                            sphincsshake256fsimple::verify_detached_signature(&sig, &tx_hash, &pk)
-                                .is_ok(),
-                        )
-                    }
-                    _ => Err(QuantumError::InvalidKey(
+                // Delegate finalized NIST FIPS 205 SLH-DSA verification to `QuantumKeyPair::verify`.
+                if !matches!(self.security_level, 1 | 3 | 5) {
+                    return Err(QuantumError::InvalidKey(
                         "Invalid security level for SPHINCS+".to_string(),
-                    )),
+                    ));
                 }
+                let keypair = QuantumKeyPair {
+                    public_key: public_key.to_vec(),
+                    secret_key: Vec::new(),
+                    parameters: params,
+                };
+                keypair.verify(&tx_hash, &self.signature)
             }
             QuantumScheme::Hybrid(classical_scheme) => {
                 // Split signature into quantum and classical parts
@@ -462,12 +371,12 @@ impl QuantumTransaction {
                     return Ok(false);
                 }
 
-                // Verify quantum signature (assuming Dilithium for quantum part)
+                // Verify quantum signature (NIST FIPS 204 ML-DSA)
                 // Determine security level from quantum signature length
                 let quantum_security_level = match quantum_sig.len() {
-                    2420 => 2, // Dilithium2
-                    3293 => 3, // Dilithium3
-                    4595 => 5, // Dilithium5
+                    ML_DSA_44_SIG_LEN => 2,
+                    ML_DSA_65_SIG_LEN => 3,
+                    ML_DSA_87_SIG_LEN => 5,
                     _ => {
                         return Err(QuantumError::InvalidSignature(
                             "Invalid quantum signature length in hybrid signature".into(),
@@ -646,29 +555,29 @@ impl QuantumTransactionBuilder {
             return Err(QuantumError::InvalidKey("Private key is empty".to_string()));
         }
 
-        // Validate private key length based on scheme and security level
+        // Validate private key length based on scheme and security level (NIST FIPS 204/205)
         let expected_key_len = match (self.scheme, self.security_level) {
-            // Dilithium key sizes
-            (QuantumScheme::Dilithium, 2) => 2528, // Dilithium2 secret key
-            (QuantumScheme::Dilithium, 3) => 4000, // Dilithium3 secret key
-            (QuantumScheme::Dilithium, 5) => 4864, // Dilithium5 secret key
+            // ML-DSA (FIPS 204) secret key sizes
+            (QuantumScheme::Dilithium, 2) => ML_DSA_44_SK_LEN,
+            (QuantumScheme::Dilithium, 3) => ML_DSA_65_SK_LEN,
+            (QuantumScheme::Dilithium, 5) => ML_DSA_87_SK_LEN,
 
             // Falcon key sizes
             (QuantumScheme::Falcon, 1) => 1281, // Falcon-512 secret key
             (QuantumScheme::Falcon, 5) => 2305, // Falcon-1024 secret key
 
-            // SPHINCS+ key sizes
-            (QuantumScheme::SphincsPlus, 1) => 64, // SPHINCS+-128f secret key
-            (QuantumScheme::SphincsPlus, 3) => 96, // SPHINCS+-192f secret key
-            (QuantumScheme::SphincsPlus, 5) => 128, // SPHINCS+-256f secret key
+            // SLH-DSA (FIPS 205) secret key sizes
+            (QuantumScheme::SphincsPlus, 1) => 64,  // SLH-DSA-SHAKE-128f secret key
+            (QuantumScheme::SphincsPlus, 3) => 96,  // SLH-DSA-SHAKE-192f secret key
+            (QuantumScheme::SphincsPlus, 5) => 128, // SLH-DSA-SHAKE-256f secret key
 
             // Hybrid schemes combine classical and quantum keys
             (QuantumScheme::Hybrid(ClassicalScheme::Secp256k1), _) => {
                 // 32 bytes for secp256k1 + quantum key length
                 32 + match self.security_level {
-                    2 => 2528, // Dilithium2 + secp256k1
-                    3 => 4000, // Dilithium3 + secp256k1
-                    5 => 4864, // Dilithium5 + secp256k1
+                    2 => ML_DSA_44_SK_LEN,
+                    3 => ML_DSA_65_SK_LEN,
+                    5 => ML_DSA_87_SK_LEN,
                     _ => {
                         return Err(QuantumError::InvalidKey(
                             "Invalid security level for hybrid Secp256k1 scheme".to_string(),
@@ -679,9 +588,9 @@ impl QuantumTransactionBuilder {
             (QuantumScheme::Hybrid(ClassicalScheme::Ed25519), _) => {
                 // 32 bytes for Ed25519 + quantum key length
                 32 + match self.security_level {
-                    2 => 2528, // Dilithium2 + Ed25519
-                    3 => 4000, // Dilithium3 + Ed25519
-                    5 => 4864, // Dilithium5 + Ed25519
+                    2 => ML_DSA_44_SK_LEN,
+                    3 => ML_DSA_65_SK_LEN,
+                    5 => ML_DSA_87_SK_LEN,
                     _ => {
                         return Err(QuantumError::InvalidKey(
                             "Invalid security level for hybrid Ed25519 scheme".to_string(),
@@ -711,134 +620,59 @@ impl QuantumTransactionBuilder {
         // Get the transaction hash to sign
         let tx_hash = transaction.hash();
 
-        // Generate the signature based on the scheme
+        // Generate the signature based on the scheme (finalized NIST FIPS 204/205)
         let signature = match self.scheme {
             QuantumScheme::Dilithium => {
-                // Use the actual Dilithium signing based on security level
-                match self.security_level {
-                    2 => {
-                        use pqcrypto_dilithium::dilithium2;
-                        let sk =
-                            <dilithium2::SecretKey as SignSecretKeyTrait>::from_bytes(private_key)
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium2 secret key".to_string(),
-                                    )
-                                })?;
-                        let sig = dilithium2::detached_sign(&tx_hash, &sk);
-                        sig.as_bytes().to_vec()
-                    }
-                    3 => {
-                        use pqcrypto_dilithium::dilithium3;
-                        let sk =
-                            <dilithium3::SecretKey as SignSecretKeyTrait>::from_bytes(private_key)
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium3 secret key".to_string(),
-                                    )
-                                })?;
-                        let sig = dilithium3::detached_sign(&tx_hash, &sk);
-                        sig.as_bytes().to_vec()
-                    }
-                    5 => {
-                        use pqcrypto_dilithium::dilithium5;
-                        let sk =
-                            <dilithium5::SecretKey as SignSecretKeyTrait>::from_bytes(private_key)
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium5 secret key".to_string(),
-                                    )
-                                })?;
-                        let sig = dilithium5::detached_sign(&tx_hash, &sk);
-                        sig.as_bytes().to_vec()
-                    }
-                    _ => return Err(QuantumError::UnsupportedSecurityLevel(self.security_level)),
+                if !matches!(self.security_level, 2 | 3 | 5) {
+                    return Err(QuantumError::UnsupportedSecurityLevel(self.security_level));
                 }
+                let kp = QuantumKeyPair {
+                    public_key: Vec::new(),
+                    secret_key: private_key.to_vec(),
+                    parameters: QuantumParameters {
+                        scheme: QuantumScheme::Dilithium,
+                        security_level: self.security_level,
+                    },
+                };
+                kp.sign(&tx_hash)?
             }
             QuantumScheme::Falcon => {
-                // Use our quantum module for Falcon signing
-                use crate::crypto::quantum::QuantumKeyPair;
-
-                let params = QuantumParameters {
-                    scheme: QuantumScheme::Falcon,
-                    security_level: self.security_level,
-                };
-
-                let keypair = QuantumKeyPair {
-                    public_key: vec![], // Not needed for signing
+                let kp = QuantumKeyPair {
+                    public_key: Vec::new(),
                     secret_key: private_key.to_vec(),
-                    parameters: params,
+                    parameters: QuantumParameters {
+                        scheme: QuantumScheme::Falcon,
+                        security_level: self.security_level,
+                    },
                 };
-
-                keypair.sign(&tx_hash).map_err(|e| {
+                kp.sign(&tx_hash).map_err(|e| {
                     QuantumError::SigningFailed(format!("Falcon signing failed: {}", e))
                 })?
             }
             QuantumScheme::SphincsPlus => {
-                // Use the actual SPHINCS+ signing, selecting the variant that matches
-                // the requested security level (128f / 192f / 256f). Using a single
-                // hardcoded variant would reject the level-3/5 secret keys validated
-                // above, so dispatch on security_level to stay self-consistent with
-                // verify_signature and QuantumKeyPair::sign.
-                use pqcrypto_sphincsplus::{
-                    sphincsshake128fsimple, sphincsshake192fsimple, sphincsshake256fsimple,
-                };
-
-                match self.security_level {
-                    1 => {
-                        let sk =
-                            <sphincsshake128fsimple::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                private_key,
-                            )
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ secret key".to_string())
-                            })?;
-                        sphincsshake128fsimple::detached_sign(&tx_hash, &sk)
-                            .as_bytes()
-                            .to_vec()
-                    }
-                    3 => {
-                        let sk =
-                            <sphincsshake192fsimple::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                private_key,
-                            )
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ secret key".to_string())
-                            })?;
-                        sphincsshake192fsimple::detached_sign(&tx_hash, &sk)
-                            .as_bytes()
-                            .to_vec()
-                    }
-                    5 => {
-                        let sk =
-                            <sphincsshake256fsimple::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                private_key,
-                            )
-                            .map_err(|_| {
-                                QuantumError::InvalidKey("Invalid SPHINCS+ secret key".to_string())
-                            })?;
-                        sphincsshake256fsimple::detached_sign(&tx_hash, &sk)
-                            .as_bytes()
-                            .to_vec()
-                    }
-                    _ => return Err(QuantumError::UnsupportedSecurityLevel(self.security_level)),
+                if !matches!(self.security_level, 1 | 3 | 5) {
+                    return Err(QuantumError::UnsupportedSecurityLevel(self.security_level));
                 }
+                let kp = QuantumKeyPair {
+                    public_key: Vec::new(),
+                    secret_key: private_key.to_vec(),
+                    parameters: QuantumParameters {
+                        scheme: QuantumScheme::SphincsPlus,
+                        security_level: self.security_level,
+                    },
+                };
+                kp.sign(&tx_hash)?
             }
             QuantumScheme::Hybrid(classical_scheme) => {
-                // For hybrid schemes, we need to:
-                // 1. Split the private key into classical and quantum parts
-                // 2. Sign with both keys
-                // 3. Combine the signatures
+                let classical_sk = &private_key[0..32];
+                let quantum_sk = &private_key[32..];
+                if !matches!(self.security_level, 2 | 3 | 5) {
+                    return Err(QuantumError::UnsupportedSecurityLevel(self.security_level));
+                }
 
-                match classical_scheme {
+                let classical_sig: Vec<u8> = match classical_scheme {
                     ClassicalScheme::Secp256k1 => {
-                        // Extract keys
-                        let classical_sk = &private_key[0..32];
-                        let quantum_sk = &private_key[32..];
-
-                        // Sign with secp256k1
                         use secp256k1::{Message, Secp256k1, SecretKey};
-
                         let secp = Secp256k1::signing_only();
                         let msg = Message::from_slice(&tx_hash).map_err(|_| {
                             QuantumError::SigningFailed(
@@ -848,134 +682,35 @@ impl QuantumTransactionBuilder {
                         let sk = SecretKey::from_slice(classical_sk).map_err(|_| {
                             QuantumError::InvalidKey("Invalid secp256k1 secret key".to_string())
                         })?;
-                        let sig = secp.sign_ecdsa(&msg, &sk);
-                        let classical_sig = sig.serialize_compact();
-
-                        // Sign with quantum algorithm (Dilithium)
-                        let quantum_sig = match self.security_level {
-                            2 => {
-                                use pqcrypto_dilithium::dilithium2;
-                                let sk = <dilithium2::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium2 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium2::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            3 => {
-                                use pqcrypto_dilithium::dilithium3;
-                                let sk = <dilithium3::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium3 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium3::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            5 => {
-                                use pqcrypto_dilithium::dilithium5;
-                                let sk = <dilithium5::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium5 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium5::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            _ => {
-                                return Err(QuantumError::UnsupportedSecurityLevel(
-                                    self.security_level,
-                                ))
-                            }
-                        };
-
-                        // Combine signatures
-                        // Format: [classical_sig_len (2 bytes)][classical_sig][quantum_sig]
-                        let mut combined_sig = Vec::new();
-                        let classical_sig_len = classical_sig.len() as u16;
-                        combined_sig.extend_from_slice(&classical_sig_len.to_be_bytes());
-                        combined_sig.extend_from_slice(&classical_sig);
-                        combined_sig.extend_from_slice(&quantum_sig);
-                        combined_sig
+                        secp.sign_ecdsa(&msg, &sk).serialize_compact().to_vec()
                     }
                     ClassicalScheme::Ed25519 => {
-                        // Extract keys
-                        let classical_sk = &private_key[0..32]; // Ed25519 secret key is 32 bytes
-                        let quantum_sk = &private_key[32..];
-
-                        // Sign with Ed25519
                         use ed25519_dalek::{Signer, SigningKey};
-
                         let sk = SigningKey::from_bytes(classical_sk.try_into().map_err(|_| {
                             QuantumError::InvalidKey(
                                 "Invalid Ed25519 secret key length".to_string(),
                             )
                         })?);
-                        let sig = sk.sign(&tx_hash);
-                        let classical_sig = sig.to_bytes();
-
-                        // Sign with quantum algorithm (Dilithium)
-                        let quantum_sig = match self.security_level {
-                            2 => {
-                                use pqcrypto_dilithium::dilithium2;
-                                let sk = <dilithium2::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium2 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium2::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            3 => {
-                                use pqcrypto_dilithium::dilithium3;
-                                let sk = <dilithium3::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium3 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium3::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            5 => {
-                                use pqcrypto_dilithium::dilithium5;
-                                let sk = <dilithium5::SecretKey as SignSecretKeyTrait>::from_bytes(
-                                    quantum_sk,
-                                )
-                                .map_err(|_| {
-                                    QuantumError::InvalidKey(
-                                        "Invalid Dilithium5 secret key in hybrid".to_string(),
-                                    )
-                                })?;
-                                dilithium5::detached_sign(&tx_hash, &sk).as_bytes().to_vec()
-                            }
-                            _ => {
-                                return Err(QuantumError::UnsupportedSecurityLevel(
-                                    self.security_level,
-                                ))
-                            }
-                        };
-
-                        // Combine signatures
-                        // Format: [classical_sig_len (2 bytes)][classical_sig][quantum_sig]
-                        let mut combined_sig = Vec::new();
-                        let classical_sig_len = classical_sig.len() as u16;
-                        combined_sig.extend_from_slice(&classical_sig_len.to_be_bytes());
-                        combined_sig.extend_from_slice(&classical_sig);
-                        combined_sig.extend_from_slice(&quantum_sig);
-                        combined_sig
+                        sk.sign(&tx_hash).to_bytes().to_vec()
                     }
-                }
+                };
+
+                let qkp = QuantumKeyPair {
+                    public_key: Vec::new(),
+                    secret_key: quantum_sk.to_vec(),
+                    parameters: QuantumParameters {
+                        scheme: QuantumScheme::Dilithium,
+                        security_level: self.security_level,
+                    },
+                };
+                let quantum_sig = qkp.sign(&tx_hash)?;
+
+                let mut combined_sig = Vec::new();
+                let classical_sig_len = classical_sig.len() as u16;
+                combined_sig.extend_from_slice(&classical_sig_len.to_be_bytes());
+                combined_sig.extend_from_slice(&classical_sig);
+                combined_sig.extend_from_slice(&quantum_sig);
+                combined_sig
             }
         };
 

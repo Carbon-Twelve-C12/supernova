@@ -30,9 +30,15 @@ sha2 = "0.10"
 rand = "0.8"
 chrono = "0.4"
 # Constant-time primitives for timing-attack-resistant byte comparisons
-# (HTLC preimage, MAC, signature-hash checks). Already a transitive dep via
-# pqcrypto; pinned here so crypto-handling crates can use it directly.
+# (HTLC preimage, MAC, signature-hash checks).
 subtle = "2"
+# Finalized NIST post-quantum cryptography standards (pure Rust, zero unsafe):
+# - FIPS 204: ML-DSA (Module-Lattice-Based Digital Signature Standard)
+# - FIPS 205: SLH-DSA (Stateless Hash-Based Digital Signature Standard)
+# - FIPS 203: ML-KEM (Module-Lattice-Based Key-Encapsulation Mechanism)
+fips204 = "0.5"
+fips205 = "0.5"
+fips203 = "0.5"
 
 # Release builds must NOT silently wrap integer arithmetic (audit Critical #3):
 # a wrapped u64 on the value/fee/subsidy path could mint coins. This is a
@@ -41,3 +47,23 @@ subtle = "2"
 # un-audited overflow elsewhere into a loud panic instead of a silent mint.
 [profile.release]
 overflow-checks = true
+
+# Optimize pure-Rust NIST FIPS 203/204/205 + SHA3 primitives even in dev/test builds
+# so SLH-DSA-SHAKE-256s Cold Vault and ML-DSA test vectors run in milliseconds rather than minutes.
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.fips204]
+opt-level = 3
+
+[profile.dev.package.fips203]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

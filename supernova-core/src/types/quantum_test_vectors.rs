@@ -235,11 +235,11 @@ mod tests {
             // Test signature immutability concept
             // In real quantum signatures, any modification would invalidate the signature
 
-            // Verify signature size is correct
+            // Verify signature size is correct (NIST FIPS 204 ML-DSA-65: 3309 bytes)
             assert_eq!(
                 original_sig.len(),
-                3293,
-                "Dilithium3 signature should be 3293 bytes"
+                3309,
+                "ML-DSA-65 signature should be 3309 bytes"
             );
 
             // Create quantum transaction with original signature
@@ -251,7 +251,7 @@ mod tests {
             );
 
             // Verify signature structure
-            assert_eq!(quantum_tx.signature().len(), 3293);
+            assert_eq!(quantum_tx.signature().len(), 3309);
             assert_eq!(quantum_tx.security_level(), 3);
             assert!(matches!(quantum_tx.scheme(), QuantumScheme::Dilithium));
 

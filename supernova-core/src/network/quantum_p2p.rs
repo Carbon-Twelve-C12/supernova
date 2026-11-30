@@ -115,6 +115,47 @@ impl QuantumP2PConfig {
         })
     }
 
+    /// Infallible deterministic constructor (NIST FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-768)
+    /// from a 32-byte seed. Useful for deterministic tests and panic-free fallback paths.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        use crate::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel};
+        use sha3::{Digest, Sha3_512};
+
+        let mldsa = MLDSAPrivateKey::from_seed(&seed, MLDSASecurityLevel::Level3);
+        let mut h = Sha3_512::new();
+        h.update(b"supernova-p2p-kem-seed-v1");
+        h.update(seed);
+        let d = h.finalize();
+        let mut kem_d = [0u8; 32];
+        let mut kem_z = [0u8; 32];
+        kem_d.copy_from_slice(&d[..32]);
+        kem_z.copy_from_slice(&d[32..64]);
+        let kem_keypair = KemKeyPair::generate_from_seed(kem_d, kem_z);
+
+        let params = QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 3,
+        };
+        let mut sk_seed = [0u8; 64];
+        sk_seed[..32].copy_from_slice(&seed);
+        sk_seed[32..].copy_from_slice(&kem_d);
+        let quantum_identity = QuantumKeyPair::from_seed(&sk_seed, params).unwrap_or_else(|_| {
+            QuantumKeyPair {
+                public_key: mldsa.public_key().bytes,
+                secret_key: Vec::new(),
+                parameters: params,
+            }
+        });
+
+        Self {
+            quantum_identity,
+            kem_keypair,
+            security_params: params,
+            hybrid_mode: true,
+            peer_keys: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
     /// Create quantum-safe transport
     ///
     /// This creates a hybrid transport that provides:
@@ -492,6 +533,383 @@ impl QuantumProtocolHandler {
 }
 
 /// P2P Errors
+/// Protocol identifier advertised via libp2p Identify for Hybrid X25519 + ML-KEM-768 sessions.
+pub const HYBRID_PQ_P2P_PROTOCOL_VERSION: &str = "/supernova/pq-hybrid-mlkem768/1.0.0";
+
+/// Ephemeral X25519 scalar + Montgomery public point helper using `curve25519-dalek`.
+fn generate_ephemeral_x25519() -> ([u8; 32], [u8; 32]) {
+    use curve25519_dalek::{constants::X25519_BASEPOINT, Scalar};
+    use rand::{rngs::OsRng, RngCore};
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    let scalar = Scalar::from_bytes_mod_order(secret);
+    let public = (X25519_BASEPOINT * scalar).to_bytes();
+    (scalar.to_bytes(), public)
+}
+
+fn x25519_diffie_hellman(secret_bytes: &[u8; 32], peer_public: &[u8; 32]) -> Result<[u8; 32], P2PError> {
+    use curve25519_dalek::{MontgomeryPoint, Scalar};
+    let scalar = Scalar::from_bytes_mod_order(*secret_bytes);
+    let point = MontgomeryPoint(*peer_public);
+    let shared = (point * scalar).to_bytes();
+    // Reject low-order / all-zero contributor points (RFC 7748 §6.1).
+    if shared.iter().all(|&b| b == 0) {
+        return Err(P2PError::InvalidMessage);
+    }
+    Ok(shared)
+}
+
+/// Initiator's first handshake message for Hybrid `X25519 + NIST FIPS 203 ML-KEM-768`
+/// authenticated with NIST FIPS 204 ML-DSA.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridHandshakeInit {
+    pub protocol_version: u8,
+    pub initiator_ephemeral_x25519_pk: [u8; 32],
+    pub initiator_ml_kem_768_ek: Vec<u8>,
+    pub initiator_mldsa_pk: Vec<u8>,
+    pub security_level: u8,
+    pub nonce: [u8; 16],
+    pub mldsa_signature: Vec<u8>,
+}
+
+/// Initiator's private ephemeral state held in memory until the peer responds.
+/// Automatically zeroized on drop.
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct HybridHandshakePending {
+    ephemeral_x25519_sk: [u8; 32],
+    ephemeral_x25519_pk: [u8; 32],
+    ephemeral_kem: KemKeyPair,
+    nonce: [u8; 16],
+    #[zeroize(skip)]
+    init_transcript: Vec<u8>,
+}
+
+/// Responder's reply completing Hybrid `X25519 + NIST FIPS 203 ML-KEM-768` key exchange.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridHandshakeResponse {
+    pub protocol_version: u8,
+    pub responder_ephemeral_x25519_pk: [u8; 32],
+    pub ml_kem_768_ciphertext: Vec<u8>,
+    pub responder_mldsa_pk: Vec<u8>,
+    pub security_level: u8,
+    pub nonce: [u8; 16],
+    pub mldsa_signature: Vec<u8>,
+}
+
+/// Active forward-secret Hybrid `X25519 + ML-KEM-768` P2P session using
+/// directional ChaCha20-Poly1305 AEAD keys and monotonic sequence counters
+/// (defeating replay, reflection, and "Harvest Now, Decrypt Later" attacks).
+#[derive(Clone)]
+pub struct HybridPqSession {
+    send_key: Zeroizing<[u8; 32]>,
+    recv_key: Zeroizing<[u8; 32]>,
+    send_counter: u64,
+    recv_counter: u64,
+    peer_mldsa_pk: Vec<u8>,
+}
+
+impl std::fmt::Debug for HybridPqSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridPqSession")
+            .field("send_key", &"[REDACTED]")
+            .field("recv_key", &"[REDACTED]")
+            .field("send_counter", &self.send_counter)
+            .field("recv_counter", &self.recv_counter)
+            .field("peer_mldsa_pk_len", &self.peer_mldsa_pk.len())
+            .finish()
+    }
+}
+
+impl HybridPqSession {
+    fn derive_directional_keys(
+        master_key: &[u8; 32],
+        is_initiator: bool,
+    ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        use sha3::{Digest, Sha3_512};
+        let mut h = Sha3_512::new();
+        h.update(b"supernova-p2p-directional-keys-v1");
+        h.update(master_key);
+        let digest = h.finalize();
+        let mut init_to_resp = [0u8; 32];
+        let mut resp_to_init = [0u8; 32];
+        init_to_resp.copy_from_slice(&digest[..32]);
+        resp_to_init.copy_from_slice(&digest[32..64]);
+        if is_initiator {
+            (Zeroizing::new(init_to_resp), Zeroizing::new(resp_to_init))
+        } else {
+            (Zeroizing::new(resp_to_init), Zeroizing::new(init_to_resp))
+        }
+    }
+
+    /// Encrypt an outbound P2P frame under the hybrid X25519+ML-KEM-768 AEAD session key.
+    /// Wire format: `[8-byte BE sequence_counter || ChaCha20Poly1305 ciphertext+tag]`.
+    pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, P2PError> {
+        use chacha20poly1305::{
+            aead::{Aead, KeyInit},
+            ChaCha20Poly1305, Nonce,
+        };
+        let seq = self.send_counter;
+        self.send_counter = self
+            .send_counter
+            .checked_add(1)
+            .ok_or_else(|| P2PError::Internal("Session nonce counter exhausted; rekey required".to_string()))?;
+
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+        let cipher = ChaCha20Poly1305::new(self.send_key.as_ref().into());
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .map_err(|_| P2PError::Internal("AEAD encryption failed".to_string()))?;
+
+        let mut frame = Vec::with_capacity(8 + ct.len());
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(&ct);
+        Ok(frame)
+    }
+
+    /// Decrypt and authenticate an inbound P2P frame, strictly rejecting replayed
+    /// or out-of-order sequence numbers.
+    pub fn decrypt_frame(&mut self, frame: &[u8]) -> Result<Vec<u8>, P2PError> {
+        use chacha20poly1305::{
+            aead::{Aead, KeyInit},
+            ChaCha20Poly1305, Nonce,
+        };
+        if frame.len() < 8 + 16 {
+            return Err(P2PError::DecryptionFailed);
+        }
+        let seq = u64::from_be_bytes([
+            frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7],
+        ]);
+        if seq < self.recv_counter {
+            return Err(P2PError::DecryptionFailed);
+        }
+
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+        let cipher = ChaCha20Poly1305::new(self.recv_key.as_ref().into());
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(&nonce_bytes), &frame[8..])
+            .map_err(|_| P2PError::DecryptionFailed)?;
+
+        self.recv_counter = seq.saturating_add(1);
+        Ok(plaintext)
+    }
+
+    pub fn peer_mldsa_pubkey(&self) -> &[u8] {
+        &self.peer_mldsa_pk
+    }
+}
+
+impl QuantumP2PConfig {
+    fn hybrid_init_signing_bytes(
+        x25519_pk: &[u8; 32],
+        ml_kem_ek: &[u8],
+        mldsa_pk: &[u8],
+        security_level: u8,
+        nonce: &[u8; 16],
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + ml_kem_ek.len() + mldsa_pk.len());
+        buf.extend_from_slice(b"supernova-hybrid-init-v1");
+        buf.extend_from_slice(x25519_pk);
+        buf.extend_from_slice(ml_kem_ek);
+        buf.extend_from_slice(mldsa_pk);
+        buf.push(security_level);
+        buf.extend_from_slice(nonce);
+        buf
+    }
+
+    fn hybrid_resp_signing_bytes(
+        init_transcript: &[u8],
+        resp_x25519_pk: &[u8; 32],
+        ml_kem_ct: &[u8],
+        resp_mldsa_pk: &[u8],
+        security_level: u8,
+        nonce: &[u8; 16],
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + init_transcript.len() + ml_kem_ct.len() + resp_mldsa_pk.len());
+        buf.extend_from_slice(b"supernova-hybrid-resp-v1");
+        buf.extend_from_slice(init_transcript);
+        buf.extend_from_slice(resp_x25519_pk);
+        buf.extend_from_slice(ml_kem_ct);
+        buf.extend_from_slice(resp_mldsa_pk);
+        buf.push(security_level);
+        buf.extend_from_slice(nonce);
+        buf
+    }
+
+    /// Step 1 (Initiator): generate ephemeral X25519 + FIPS 203 ML-KEM-768 keys
+    /// and sign the handshake init with our long-term FIPS 204 ML-DSA identity.
+    pub fn initiate_hybrid_handshake(&self) -> Result<(HybridHandshakeInit, HybridHandshakePending), P2PError> {
+        use rand::{rngs::OsRng, RngCore};
+        let (x25519_sk, x25519_pk) = generate_ephemeral_x25519();
+        let ephemeral_kem = KemKeyPair::generate()?;
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+
+        let transcript = Self::hybrid_init_signing_bytes(
+            &x25519_pk,
+            &ephemeral_kem.public_key,
+            &self.quantum_identity.public_key,
+            self.security_params.security_level,
+            &nonce,
+        );
+        let signature = sign_quantum(&self.quantum_identity, &transcript)?;
+
+        let init = HybridHandshakeInit {
+            protocol_version: 1,
+            initiator_ephemeral_x25519_pk: x25519_pk,
+            initiator_ml_kem_768_ek: ephemeral_kem.public_key.clone(),
+            initiator_mldsa_pk: self.quantum_identity.public_key.clone(),
+            security_level: self.security_params.security_level,
+            nonce,
+            mldsa_signature: signature,
+        };
+        let pending = HybridHandshakePending {
+            ephemeral_x25519_sk: x25519_sk,
+            ephemeral_x25519_pk: x25519_pk,
+            ephemeral_kem,
+            nonce,
+            init_transcript: transcript,
+        };
+        Ok((init, pending))
+    }
+
+    /// Step 2 (Responder): verify initiator's ML-DSA signature, perform X25519 ECDH
+    /// + FIPS 203 ML-KEM-768 encapsulation, sign the response, and return the active session.
+    pub fn respond_hybrid_handshake(
+        &self,
+        init: &HybridHandshakeInit,
+    ) -> Result<(HybridHandshakeResponse, HybridPqSession), P2PError> {
+        use rand::{rngs::OsRng, RngCore};
+        if init.protocol_version != 1 {
+            return Err(P2PError::InvalidMessage);
+        }
+        let init_transcript = Self::hybrid_init_signing_bytes(
+            &init.initiator_ephemeral_x25519_pk,
+            &init.initiator_ml_kem_768_ek,
+            &init.initiator_mldsa_pk,
+            init.security_level,
+            &init.nonce,
+        );
+        let init_params = QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: init.security_level,
+        };
+        let sig_ok = verify_quantum_signature(
+            &init.initiator_mldsa_pk,
+            &init_transcript,
+            &init.mldsa_signature,
+            init_params,
+        )?;
+        if !sig_ok {
+            return Err(P2PError::InvalidSignature);
+        }
+
+        let (resp_x25519_sk, resp_x25519_pk) = generate_ephemeral_x25519();
+        let classical_ss = Zeroizing::new(x25519_diffie_hellman(
+            &resp_x25519_sk,
+            &init.initiator_ephemeral_x25519_pk,
+        )?);
+        let (ml_kem_ct, ml_kem_ss) = encapsulate(&init.initiator_ml_kem_768_ek)?;
+        let ml_kem_ss = Zeroizing::new(ml_kem_ss);
+
+        let mut resp_nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut resp_nonce);
+
+        let resp_transcript = Self::hybrid_resp_signing_bytes(
+            &init_transcript,
+            &resp_x25519_pk,
+            &ml_kem_ct,
+            &self.quantum_identity.public_key,
+            self.security_params.security_level,
+            &resp_nonce,
+        );
+        let resp_sig = sign_quantum(&self.quantum_identity, &resp_transcript)?;
+
+        let master_key = Zeroizing::new(crate::crypto::kem::derive_hybrid_p2p_session_key(
+            classical_ss.as_ref(),
+            ml_kem_ss.as_ref(),
+            &resp_transcript,
+        )?);
+        let (send_key, recv_key) = HybridPqSession::derive_directional_keys(&master_key, false);
+
+        let response = HybridHandshakeResponse {
+            protocol_version: 1,
+            responder_ephemeral_x25519_pk: resp_x25519_pk,
+            ml_kem_768_ciphertext: ml_kem_ct,
+            responder_mldsa_pk: self.quantum_identity.public_key.clone(),
+            security_level: self.security_params.security_level,
+            nonce: resp_nonce,
+            mldsa_signature: resp_sig,
+        };
+        let session = HybridPqSession {
+            send_key,
+            recv_key,
+            send_counter: 0,
+            recv_counter: 0,
+            peer_mldsa_pk: init.initiator_mldsa_pk.clone(),
+        };
+        Ok((response, session))
+    }
+
+    /// Step 3 (Initiator): verify responder's ML-DSA signature, perform X25519 ECDH
+    /// + FIPS 203 ML-KEM-768 decapsulation, and establish the matching AEAD session.
+    pub fn complete_hybrid_handshake(
+        &self,
+        pending: HybridHandshakePending,
+        resp: &HybridHandshakeResponse,
+    ) -> Result<HybridPqSession, P2PError> {
+        if resp.protocol_version != 1 {
+            return Err(P2PError::InvalidMessage);
+        }
+        let resp_transcript = Self::hybrid_resp_signing_bytes(
+            &pending.init_transcript,
+            &resp.responder_ephemeral_x25519_pk,
+            &resp.ml_kem_768_ciphertext,
+            &resp.responder_mldsa_pk,
+            resp.security_level,
+            &resp.nonce,
+        );
+        let resp_params = QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: resp.security_level,
+        };
+        let sig_ok = verify_quantum_signature(
+            &resp.responder_mldsa_pk,
+            &resp_transcript,
+            &resp.mldsa_signature,
+            resp_params,
+        )?;
+        if !sig_ok {
+            return Err(P2PError::InvalidSignature);
+        }
+
+        let classical_ss = Zeroizing::new(x25519_diffie_hellman(
+            &pending.ephemeral_x25519_sk,
+            &resp.responder_ephemeral_x25519_pk,
+        )?);
+        let ml_kem_ss = Zeroizing::new(decapsulate(
+            &pending.ephemeral_kem.secret_key,
+            &resp.ml_kem_768_ciphertext,
+        )?);
+
+        let master_key = Zeroizing::new(crate::crypto::kem::derive_hybrid_p2p_session_key(
+            classical_ss.as_ref(),
+            ml_kem_ss.as_ref(),
+            &resp_transcript,
+        )?);
+        let (send_key, recv_key) = HybridPqSession::derive_directional_keys(&master_key, true);
+
+        Ok(HybridPqSession {
+            send_key,
+            recv_key,
+            send_counter: 0,
+            recv_counter: 0,
+            peer_mldsa_pk: resp.responder_mldsa_pk.clone(),
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum P2PError {
     #[error("Quantum error: {0}")]
@@ -755,5 +1173,39 @@ mod tests {
             Err(P2PError::DecryptionFailed) => {}
             other => panic!("expected DecryptionFailed, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_hybrid_x25519_mlkem768_p2p_session_and_replay_protection() {
+        let alice = QuantumP2PConfig::new(3).unwrap();
+        let bob = QuantumP2PConfig::new(3).unwrap();
+
+        // 1. Complete 3-step mutual ML-DSA + X25519 + NIST FIPS 203 ML-KEM-768 handshake
+        let (init, pending) = alice.initiate_hybrid_handshake().unwrap();
+        let (resp, mut bob_session) = bob.respond_hybrid_handshake(&init).unwrap();
+        let mut alice_session = alice.complete_hybrid_handshake(pending, &resp).unwrap();
+
+        // 2. Bidirectional ChaCha20-Poly1305 AEAD framing
+        let frame_a2b = alice_session.encrypt_frame(b"block-header-42").unwrap();
+        let dec_b = bob_session.decrypt_frame(&frame_a2b).unwrap();
+        assert_eq!(dec_b, b"block-header-42");
+
+        let frame_b2a = bob_session.encrypt_frame(b"tx-witness-payload").unwrap();
+        let dec_a = alice_session.decrypt_frame(&frame_b2a).unwrap();
+        assert_eq!(dec_a, b"tx-witness-payload");
+
+        // 3. Replay of already-accepted frame MUST be rejected
+        assert!(matches!(
+            bob_session.decrypt_frame(&frame_a2b),
+            Err(P2PError::DecryptionFailed)
+        ));
+
+        // 4. MITM tampering with handshake init MUST be rejected by ML-DSA verification
+        let (mut tampered_init, _pending2) = alice.initiate_hybrid_handshake().unwrap();
+        tampered_init.initiator_ephemeral_x25519_pk[0] ^= 0xFF;
+        assert!(matches!(
+            bob.respond_hybrid_handshake(&tampered_init),
+            Err(P2PError::InvalidSignature)
+        ));
     }
 }

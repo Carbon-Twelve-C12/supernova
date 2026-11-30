@@ -62,6 +62,14 @@ impl std::ops::Sub for Weight {
 /// Transaction weight calculator
 pub struct WeightCalculator;
 
+/// Maximum consensus block weight in weight units (16,000,000 WU = 4 MiB base * 4).
+/// Under the 4:1 post-quantum witness discount, this preserves a strict 4 MiB base
+/// limit while allowing ~4x more ML-DSA/SLH-DSA witnesses per block.
+pub const MAX_BLOCK_WEIGHT: u64 = 16_000_000;
+
+/// Witness discount factor: non-witness bytes weigh 4 WU, witness bytes weigh 1 WU.
+pub const WITNESS_SCALE_FACTOR: u64 = 4;
+
 impl WeightCalculator {
     /// Base transaction weight (version + locktime)
     pub const BASE_TX_WEIGHT: Weight = Weight::new(4 * (4 + 4));
@@ -71,6 +79,35 @@ impl WeightCalculator {
 
     /// Weight per output
     pub const OUTPUT_WEIGHT: Weight = Weight::new(4 * (8 + 1)); // value + script_len
+
+    /// Calculate BIP-141 / SegWit-style transaction weight from base (non-witness)
+    /// byte length and witness byte length: `base_bytes * 4 + witness_bytes`.
+    pub const fn from_base_and_witness(base_bytes: usize, witness_bytes: usize) -> Weight {
+        Weight::new((base_bytes as u64) * WITNESS_SCALE_FACTOR + (witness_bytes as u64))
+    }
+
+    /// Calculate weight for a NIST FIPS 204 ML-DSA-65 (`v0`) witness input.
+    /// Base input (41 bytes * 4 = 164 WU) + witness (1952B pk + 3309B sig = 5261 WU).
+    pub const fn mldsa65_input_weight() -> Weight {
+        Self::from_base_and_witness(41, 1952 + 3309)
+    }
+
+    /// Calculate weight for a NIST FIPS 204 ML-DSA-87 (`v1`) witness input.
+    /// Base input (41 bytes * 4 = 164 WU) + witness (2592B pk + 4627B sig = 7219 WU).
+    pub const fn mldsa87_input_weight() -> Weight {
+        Self::from_base_and_witness(41, 2592 + 4627)
+    }
+
+    /// Calculate weight for a NIST FIPS 205 SLH-DSA-SHAKE-256s (`v2` Cold Vault) witness input.
+    /// Base input (41 bytes * 4 = 164 WU) + witness (64B pk + 29792B sig = 29856 WU).
+    pub const fn slhdsa256s_vault_input_weight() -> Weight {
+        Self::from_base_and_witness(41, 64 + 29792)
+    }
+
+    /// Calculate weight for a versioned post-quantum output (`v0`/`v1`/`v2`: 34-byte script).
+    pub const fn versioned_pq_output_weight() -> Weight {
+        Weight::new(WITNESS_SCALE_FACTOR * (8 + 1 + 34))
+    }
 
     /// Calculate weight for a P2PKH input (with signature)
     pub fn p2pkh_input_weight() -> Weight {

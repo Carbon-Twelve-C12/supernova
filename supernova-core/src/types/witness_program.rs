@@ -1,0 +1,495 @@
+//! Versioned Post-Quantum Output Descriptors (Witness Programs v0–v15)
+//!
+//! Provides Bitcoin-Taproot-grade cryptographic agility without centralized
+//! on-chain governance or forkless runtime upgrades:
+//! - `v0` (`0x00`): NIST FIPS 204 **ML-DSA-65** (NIST Level 3 standard spend)
+//! - `v1` (`0x01`): NIST FIPS 204 **ML-DSA-87** (NIST Level 5 high-security spend)
+//! - `v2` (`0x02`): NIST FIPS 205 **SLH-DSA-SHAKE-256s** Hash-Only Cold Vault
+//!   (zero lattice assumptions — relies solely on SHAKE-256/Keccak security)
+//! - `v3` (`0x03`): Opt-in **Timelocked Recovery Vault** (`OP_VAULT`-style:
+//!   4-byte LE delay_blocks + 32-byte commitment to `hot_pk_hash || recovery_pk_hash`)
+//! - `v4..=v15` (`0x04..=0x0F`): Reserved soft-fork upgrade slots for future
+//!   schemes (e.g., FIPS 206 FN-DSA, STARK-aggregated witnesses).
+
+use crate::crypto::quantum::{ML_DSA_65_PK_LEN, ML_DSA_87_PK_LEN, SLH_DSA_256S_PK_LEN};
+use crate::types::transaction::SignatureSchemeType;
+use bech32::{self, FromBase32, ToBase32, Variant};
+use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_512};
+use thiserror::Error;
+
+/// Errors returned when parsing, encoding, or verifying versioned output descriptors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum WitnessProgramError {
+    #[error("Invalid witness version byte: {0:#x} (must be 0..=15)")]
+    InvalidVersion(u8),
+
+    #[error("Invalid witness program length for version {version}: expected {expected}, got {actual}")]
+    InvalidProgramLength {
+        version: u8,
+        expected: usize,
+        actual: usize,
+    },
+
+    #[error("Malformed scriptPubKey: {0}")]
+    MalformedScript(String),
+
+    #[error("Bech32m encoding/decoding error: {0}")]
+    Bech32Error(String),
+
+    #[error("Invalid public key length for descriptor: expected {expected}, got {actual}")]
+    InvalidPublicKeyLength { expected: usize, actual: usize },
+
+    #[error("Output version {version} forbids signature scheme {scheme:?} (level {security_level})")]
+    SchemeMismatch {
+        version: u8,
+        scheme: SignatureSchemeType,
+        security_level: u8,
+    },
+
+    #[error("Public key commitment does not match output descriptor")]
+    CommitmentMismatch,
+}
+
+/// Explicit 1-byte Witness Version prefix (`0x00..=0x0F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WitnessVersion {
+    /// `v0`: NIST FIPS 204 ML-DSA-65 (NIST Level 3 standard spend)
+    V0MlDsa65,
+    /// `v1`: NIST FIPS 204 ML-DSA-87 (NIST Level 5 high-security spend)
+    V1MlDsa87,
+    /// `v2`: NIST FIPS 205 SLH-DSA-SHAKE-256s Hash-Only Cold Vault
+    V2SlhDsa256sVault,
+    /// `v3`: Opt-in Timelocked Recovery Vault (`delay_blocks` + hot/recovery commitment)
+    V3RecoveryVault,
+    /// `v4..=v15`: Forward-compatible soft-fork upgrade slots
+    ReservedSoftFork(u8),
+}
+
+impl WitnessVersion {
+    /// Convert a version byte (`0..=15`) into a `WitnessVersion`.
+    pub fn from_byte(byte: u8) -> Result<Self, WitnessProgramError> {
+        match byte {
+            0 => Ok(Self::V0MlDsa65),
+            1 => Ok(Self::V1MlDsa87),
+            2 => Ok(Self::V2SlhDsa256sVault),
+            3 => Ok(Self::V3RecoveryVault),
+            4..=15 => Ok(Self::ReservedSoftFork(byte)),
+            other => Err(WitnessProgramError::InvalidVersion(other)),
+        }
+    }
+
+    /// Encode this witness version as its canonical 1-byte wire tag.
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::V0MlDsa65 => 0,
+            Self::V1MlDsa87 => 1,
+            Self::V2SlhDsa256sVault => 2,
+            Self::V3RecoveryVault => 3,
+            Self::ReservedSoftFork(v) => v,
+        }
+    }
+
+    /// Returns `true` if this version is a reserved future soft-fork slot (`v4..=v15`).
+    pub const fn is_reserved_soft_fork(self) -> bool {
+        matches!(self, Self::ReservedSoftFork(_))
+    }
+}
+
+/// Compute the canonical 32-byte post-quantum public-key commitment (`SHA3-512(pk)[..32]`).
+pub fn pq_pubkey_commitment(public_key: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha3_512::new();
+    hasher.update(public_key);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    out
+}
+
+/// Compute the 32-byte recovery-vault commitment binding a hot spend key and an
+/// offline SLH-DSA recovery key (`SHA3-512("supernova-vault-v3" || hot_hash || recovery_hash)[..32]`).
+pub fn recovery_vault_commitment(hot_pubkey: &[u8], recovery_pubkey: &[u8]) -> [u8; 32] {
+    let hot_hash = pq_pubkey_commitment(hot_pubkey);
+    let rec_hash = pq_pubkey_commitment(recovery_pubkey);
+    let mut hasher = Sha3_512::new();
+    hasher.update(b"supernova-vault-v3");
+    hasher.update(hot_hash);
+    hasher.update(rec_hash);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    out
+}
+
+/// Versioned post-quantum output descriptor committed in `TransactionOutput::pub_key_script`.
+///
+/// Canonical wire encoding: `[version: u8][program_len: u8][program: program_len bytes]`.
+/// - `v0`/`v1`/`v2`: 34 bytes (`[ver, 0x20, <32-byte SHA3-512(pk)[..32]>]`)
+/// - `v3`: 38 bytes (`[0x03, 0x24, <4-byte LE delay_blocks>, <32-byte vault_commitment>]`)
+/// - `v4..=v15`: `2 + program.len()` bytes (`2 <= program.len() <= 40`, matching BIP-141)
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OutputDescriptor {
+    pub version: WitnessVersion,
+    pub program: Vec<u8>,
+}
+
+impl OutputDescriptor {
+    /// Build a `v0` NIST FIPS 204 ML-DSA-65 output descriptor.
+    pub fn p2pq_mldsa65(public_key: &[u8]) -> Result<Self, WitnessProgramError> {
+        if public_key.len() != ML_DSA_65_PK_LEN {
+            return Err(WitnessProgramError::InvalidPublicKeyLength {
+                expected: ML_DSA_65_PK_LEN,
+                actual: public_key.len(),
+            });
+        }
+        Ok(Self {
+            version: WitnessVersion::V0MlDsa65,
+            program: pq_pubkey_commitment(public_key).to_vec(),
+        })
+    }
+
+    /// Build a `v1` NIST FIPS 204 ML-DSA-87 (Level 5) output descriptor.
+    pub fn p2pq_mldsa87(public_key: &[u8]) -> Result<Self, WitnessProgramError> {
+        if public_key.len() != ML_DSA_87_PK_LEN {
+            return Err(WitnessProgramError::InvalidPublicKeyLength {
+                expected: ML_DSA_87_PK_LEN,
+                actual: public_key.len(),
+            });
+        }
+        Ok(Self {
+            version: WitnessVersion::V1MlDsa87,
+            program: pq_pubkey_commitment(public_key).to_vec(),
+        })
+    }
+
+    /// Build a `v2` NIST FIPS 205 SLH-DSA-SHAKE-256s Hash-Only Cold Vault descriptor.
+    pub fn p2pq_slhdsa_cold_vault(public_key: &[u8]) -> Result<Self, WitnessProgramError> {
+        if public_key.len() != SLH_DSA_256S_PK_LEN {
+            return Err(WitnessProgramError::InvalidPublicKeyLength {
+                expected: SLH_DSA_256S_PK_LEN,
+                actual: public_key.len(),
+            });
+        }
+        Ok(Self {
+            version: WitnessVersion::V2SlhDsa256sVault,
+            program: pq_pubkey_commitment(public_key).to_vec(),
+        })
+    }
+
+    /// Build a `v3` opt-in Timelocked Recovery Vault descriptor (`OP_VAULT`-style).
+    ///
+    /// Normal hot-key spends must wait `delay_blocks` blocks, while the committed
+    /// `recovery_pubkey` (recommended: offline SLH-DSA-256s key) can immediately
+    /// sweep funds to cold storage with zero delay if coercion or compromise occurs.
+    pub fn p2pq_recovery_vault(
+        delay_blocks: u32,
+        hot_pubkey: &[u8],
+        recovery_pubkey: &[u8],
+    ) -> Result<Self, WitnessProgramError> {
+        if delay_blocks == 0 {
+            return Err(WitnessProgramError::MalformedScript(
+                "Recovery vault delay_blocks must be > 0".to_string(),
+            ));
+        }
+        if hot_pubkey.is_empty() || recovery_pubkey.is_empty() {
+            return Err(WitnessProgramError::MalformedScript(
+                "Vault public keys must not be empty".to_string(),
+            ));
+        }
+        let commitment = recovery_vault_commitment(hot_pubkey, recovery_pubkey);
+        let mut program = Vec::with_capacity(36);
+        program.extend_from_slice(&delay_blocks.to_le_bytes());
+        program.extend_from_slice(&commitment);
+        Ok(Self {
+            version: WitnessVersion::V3RecoveryVault,
+            program,
+        })
+    }
+
+    /// Build a reserved future soft-fork descriptor (`v4..=v15`).
+    pub fn reserved_soft_fork(version: u8, program: Vec<u8>) -> Result<Self, WitnessProgramError> {
+        if !(4..=15).contains(&version) {
+            return Err(WitnessProgramError::InvalidVersion(version));
+        }
+        if !(2..=40).contains(&program.len()) {
+            return Err(WitnessProgramError::InvalidProgramLength {
+                version,
+                expected: 32,
+                actual: program.len(),
+            });
+        }
+        Ok(Self {
+            version: WitnessVersion::ReservedSoftFork(version),
+            program,
+        })
+    }
+
+    /// Serialize into canonical `pub_key_script` wire bytes:
+    /// `[version_byte][program_len][program...]`.
+    pub fn to_script_pubkey(&self) -> Vec<u8> {
+        let mut script = Vec::with_capacity(2 + self.program.len());
+        script.push(self.version.to_byte());
+        script.push(self.program.len() as u8);
+        script.extend_from_slice(&self.program);
+        script
+    }
+
+    /// Parse a canonical versioned `pub_key_script`.
+    pub fn from_script_pubkey(script: &[u8]) -> Result<Self, WitnessProgramError> {
+        if script.len() < 4 {
+            return Err(WitnessProgramError::MalformedScript(format!(
+                "script too short ({} bytes)",
+                script.len()
+            )));
+        }
+        let version_byte = script[0];
+        let version = WitnessVersion::from_byte(version_byte)?;
+        let declared_len = script[1] as usize;
+        let program = &script[2..];
+        if program.len() != declared_len {
+            return Err(WitnessProgramError::MalformedScript(format!(
+                "declared length {} does not match payload length {}",
+                declared_len,
+                program.len()
+            )));
+        }
+
+        match version {
+            WitnessVersion::V0MlDsa65
+            | WitnessVersion::V1MlDsa87
+            | WitnessVersion::V2SlhDsa256sVault => {
+                if program.len() != 32 {
+                    return Err(WitnessProgramError::InvalidProgramLength {
+                        version: version_byte,
+                        expected: 32,
+                        actual: program.len(),
+                    });
+                }
+            }
+            WitnessVersion::V3RecoveryVault => {
+                if program.len() != 36 {
+                    return Err(WitnessProgramError::InvalidProgramLength {
+                        version: version_byte,
+                        expected: 36,
+                        actual: program.len(),
+                    });
+                }
+                let delay = u32::from_le_bytes([program[0], program[1], program[2], program[3]]);
+                if delay == 0 {
+                    return Err(WitnessProgramError::MalformedScript(
+                        "Recovery vault delay_blocks cannot be zero".to_string(),
+                    ));
+                }
+            }
+            WitnessVersion::ReservedSoftFork(_) => {
+                if !(2..=40).contains(&program.len()) {
+                    return Err(WitnessProgramError::InvalidProgramLength {
+                        version: version_byte,
+                        expected: 32,
+                        actual: program.len(),
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            version,
+            program: program.to_vec(),
+        })
+    }
+
+    /// Encode this versioned output descriptor as a Bech32m address (e.g., `nova1...`).
+    ///
+    /// Wire payload inside Bech32m: `[version_byte || program_bytes]`.
+    pub fn to_bech32m(&self, hrp: &str) -> Result<String, WitnessProgramError> {
+        let mut payload = Vec::with_capacity(1 + self.program.len());
+        payload.push(self.version.to_byte());
+        payload.extend_from_slice(&self.program);
+        bech32::encode(hrp, payload.to_base32(), Variant::Bech32m)
+            .map_err(|e| WitnessProgramError::Bech32Error(e.to_string()))
+    }
+
+    /// Decode a versioned Bech32m address back into `(hrp, OutputDescriptor)`.
+    pub fn from_bech32m(address: &str) -> Result<(String, Self), WitnessProgramError> {
+        let (hrp, data, variant) = bech32::decode(address)
+            .map_err(|e| WitnessProgramError::Bech32Error(e.to_string()))?;
+        if variant != Variant::Bech32m {
+            return Err(WitnessProgramError::Bech32Error(
+                "Address must use Bech32m (BIP-350)".to_string(),
+            ));
+        }
+        let payload = Vec::<u8>::from_base32(&data)
+            .map_err(|e| WitnessProgramError::Bech32Error(e.to_string()))?;
+        if payload.len() < 3 {
+            return Err(WitnessProgramError::MalformedScript(
+                "Bech32m payload too short".to_string(),
+            ));
+        }
+        let mut script = Vec::with_capacity(1 + payload.len());
+        script.push(payload[0]);
+        script.push((payload.len() - 1) as u8);
+        script.extend_from_slice(&payload[1..]);
+        let desc = Self::from_script_pubkey(&script)?;
+        Ok((hrp, desc))
+    }
+
+    /// Extract the configured delay_blocks if this is a `V3RecoveryVault`.
+    pub fn recovery_delay_blocks(&self) -> Option<u32> {
+        if self.version == WitnessVersion::V3RecoveryVault && self.program.len() == 36 {
+            Some(u32::from_le_bytes([
+                self.program[0],
+                self.program[1],
+                self.program[2],
+                self.program[3],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    /// Verify that a spending transaction's `(scheme, security_level, public_key)`
+    /// strictly satisfies this output descriptor's witness version & commitment.
+    ///
+    /// Enforces **anti-downgrade binding**: a `v2` SLH-DSA Cold Vault output can
+    /// ONLY be spent with a matching SLH-DSA-SHAKE-256s key; a `v1` ML-DSA-87
+    /// output can ONLY be spent with ML-DSA-87 (Level 5), etc.
+    pub fn verify_spend_binding(
+        &self,
+        scheme: SignatureSchemeType,
+        security_level: u8,
+        public_key: &[u8],
+    ) -> Result<(), WitnessProgramError> {
+        match self.version {
+            WitnessVersion::V0MlDsa65 => {
+                if scheme != SignatureSchemeType::Dilithium
+                    || security_level != 3
+                    || public_key.len() != ML_DSA_65_PK_LEN
+                {
+                    return Err(WitnessProgramError::SchemeMismatch {
+                        version: 0,
+                        scheme,
+                        security_level,
+                    });
+                }
+                if pq_pubkey_commitment(public_key).as_slice() != self.program.as_slice() {
+                    return Err(WitnessProgramError::CommitmentMismatch);
+                }
+                Ok(())
+            }
+            WitnessVersion::V1MlDsa87 => {
+                if scheme != SignatureSchemeType::Dilithium
+                    || security_level != 5
+                    || public_key.len() != ML_DSA_87_PK_LEN
+                {
+                    return Err(WitnessProgramError::SchemeMismatch {
+                        version: 1,
+                        scheme,
+                        security_level,
+                    });
+                }
+                if pq_pubkey_commitment(public_key).as_slice() != self.program.as_slice() {
+                    return Err(WitnessProgramError::CommitmentMismatch);
+                }
+                Ok(())
+            }
+            WitnessVersion::V2SlhDsa256sVault => {
+                if scheme != SignatureSchemeType::SlhDsaVault
+                    || public_key.len() != SLH_DSA_256S_PK_LEN
+                {
+                    return Err(WitnessProgramError::SchemeMismatch {
+                        version: 2,
+                        scheme,
+                        security_level,
+                    });
+                }
+                if pq_pubkey_commitment(public_key).as_slice() != self.program.as_slice() {
+                    return Err(WitnessProgramError::CommitmentMismatch);
+                }
+                Ok(())
+            }
+            WitnessVersion::V3RecoveryVault => {
+                // Spending a V3 vault requires the full vault witness verification
+                // path (hot key + delay proof OR recovery key immediate sweep).
+                // Standard single-key authorization rejects direct un-vaulted spends.
+                Err(WitnessProgramError::SchemeMismatch {
+                    version: 3,
+                    scheme,
+                    security_level,
+                })
+            }
+            WitnessVersion::ReservedSoftFork(_) => {
+                // BIP-141 forward-compatible soft-fork rule: unknown witness versions
+                // v4..v15 are treated as valid by older consensus rules so future
+                // schemes (FN-DSA / STARK witnesses) deploy as clean soft forks.
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel, SlhDsaVaultKeyPair};
+
+    #[test]
+    fn test_versioned_descriptors_roundtrip_and_anti_downgrade() {
+        let kp65 = MLDSAPrivateKey::from_seed(&[1u8; 32], MLDSASecurityLevel::Level3);
+        let kp87 = MLDSAPrivateKey::from_seed(&[2u8; 32], MLDSASecurityLevel::Level5);
+        let vault = SlhDsaVaultKeyPair::from_seed(&[3u8; 32]);
+
+        let d0 = OutputDescriptor::p2pq_mldsa65(&kp65.public_key().bytes).unwrap();
+        let d1 = OutputDescriptor::p2pq_mldsa87(&kp87.public_key().bytes).unwrap();
+        let d2 = OutputDescriptor::p2pq_slhdsa_cold_vault(&vault.public_key).unwrap();
+        let d3 = OutputDescriptor::p2pq_recovery_vault(
+            144,
+            &kp65.public_key().bytes,
+            &vault.public_key,
+        )
+        .unwrap();
+
+        // ScriptPubKey round-trip
+        for desc in [&d0, &d1, &d2, &d3] {
+            let script = desc.to_script_pubkey();
+            let parsed = OutputDescriptor::from_script_pubkey(&script).unwrap();
+            assert_eq!(*desc, parsed);
+
+            // Bech32m round-trip
+            let addr = desc.to_bech32m("nova").unwrap();
+            assert!(addr.starts_with("nova1"));
+            let (hrp, decoded) = OutputDescriptor::from_bech32m(&addr).unwrap();
+            assert_eq!(hrp, "nova");
+            assert_eq!(*desc, decoded);
+        }
+
+        // Valid bindings succeed
+        assert!(d0
+            .verify_spend_binding(SignatureSchemeType::Dilithium, 3, &kp65.public_key().bytes)
+            .is_ok());
+        assert!(d1
+            .verify_spend_binding(SignatureSchemeType::Dilithium, 5, &kp87.public_key().bytes)
+            .is_ok());
+        assert!(d2
+            .verify_spend_binding(SignatureSchemeType::SlhDsaVault, 5, &vault.public_key)
+            .is_ok());
+        assert_eq!(d3.recovery_delay_blocks(), Some(144));
+
+        // Anti-downgrade: attempting to spend v1 (ML-DSA-87) with ML-DSA-65 MUST fail
+        assert!(matches!(
+            d1.verify_spend_binding(SignatureSchemeType::Dilithium, 3, &kp65.public_key().bytes),
+            Err(WitnessProgramError::SchemeMismatch { version: 1, .. })
+        ));
+
+        // Anti-downgrade: attempting to spend v2 (SLH-DSA Cold Vault) with ML-DSA MUST fail
+        assert!(matches!(
+            d2.verify_spend_binding(SignatureSchemeType::Dilithium, 5, &kp87.public_key().bytes),
+            Err(WitnessProgramError::SchemeMismatch { version: 2, .. })
+        ));
+
+        // Reserved v4..v15 soft-fork slot round-trips cleanly
+        let d7 = OutputDescriptor::reserved_soft_fork(7, vec![0xAB; 32]).unwrap();
+        assert!(d7.version.is_reserved_soft_fork());
+        let parsed7 = OutputDescriptor::from_script_pubkey(&d7.to_script_pubkey()).unwrap();
+        assert_eq!(d7, parsed7);
+    }
+}

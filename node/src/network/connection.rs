@@ -826,6 +826,7 @@ mod tests {
         let endpoint = ConnectedPoint::Dialer {
             address: "/ip4/127.0.0.1/tcp/8000".parse().unwrap(),
             role_override: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::New,
         };
 
         // Test connection establishment
@@ -863,6 +864,7 @@ mod tests {
             let endpoint = ConnectedPoint::Dialer {
                 address: "/ip4/127.0.0.1/tcp/8000".parse().unwrap(),
                 role_override: libp2p::core::Endpoint::Dialer,
+                port_use: libp2p::core::transport::PortUse::New,
             };
 
             manager.handle_connection_established(&peer_id, connection_id, endpoint);

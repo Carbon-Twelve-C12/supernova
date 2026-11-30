@@ -396,10 +396,10 @@ pub mod quantum {
             let (pk_size, sk_size) = match scheme {
                 QuantumScheme::Dilithium => {
                     match security_level {
-                        1 => (1312, 2528), // Dilithium2 (Low)
-                        3 => (1952, 4000), // Dilithium3 (Medium)
-                        5 => (2592, 4864), // Dilithium5 (High)
-                        _ => (1952, 4000), // Default to Dilithium3
+                        1 => (1312, 2560), // ML-DSA-44 (Low)
+                        3 => (1952, 4032), // ML-DSA-65 (Medium)
+                        5 => (2592, 4896), // ML-DSA-87 (High)
+                        _ => (1952, 4032), // Default to ML-DSA-65
                     }
                 }
                 QuantumScheme::Falcon => {
@@ -412,19 +412,19 @@ pub mod quantum {
                 }
                 QuantumScheme::SphincsPlus => {
                     match security_level {
-                        1 => (32, 64),  // SPHINCS+-128s (Low)
-                        3 => (48, 96),  // SPHINCS+-192s (Medium)
-                        5 => (64, 128), // SPHINCS+-256s (High)
-                        _ => (48, 96),  // Default to SPHINCS+-192s
+                        1 => (32, 64),  // SLH-DSA-128 (Low)
+                        3 => (48, 96),  // SLH-DSA-192 (Medium)
+                        5 => (64, 128), // SLH-DSA-256 (High)
+                        _ => (48, 96),  // Default to SLH-DSA-192
                     }
                 }
                 QuantumScheme::Hybrid(_) => {
                     // For hybrid, combine classical + quantum sizes
                     let quantum_sizes = match security_level {
-                        1 => (1312, 2528), // Low
-                        3 => (1952, 4000), // Medium
-                        5 => (2592, 4864), // High
-                        _ => (1952, 4000), // Default to Medium
+                        1 => (1312, 2560), // Low
+                        3 => (1952, 4032), // Medium
+                        5 => (2592, 4896), // High
+                        _ => (1952, 4032), // Default to Medium
                     };
                     (quantum_sizes.0 + 32, quantum_sizes.1 + 32) // Add Ed25519 sizes
                 }
@@ -460,10 +460,10 @@ pub mod quantum {
             let sig_size = match scheme {
                 QuantumScheme::Dilithium => {
                     match security_level {
-                        1 => 2420, // Dilithium2 (Low)
-                        3 => 3293, // Dilithium3 (Medium)
-                        5 => 4595, // Dilithium5 (High)
-                        _ => 3293, // Default to Dilithium3
+                        1 => 2420, // ML-DSA-44 (Low)
+                        3 => 3309, // ML-DSA-65 (Medium)
+                        5 => 4627, // ML-DSA-87 (High)
+                        _ => 3309, // Default to ML-DSA-65
                     }
                 }
                 QuantumScheme::Falcon => {
@@ -476,19 +476,19 @@ pub mod quantum {
                 }
                 QuantumScheme::SphincsPlus => {
                     match security_level {
-                        1 => 7856,  // SPHINCS+-128s
-                        3 => 16224, // SPHINCS+-192s
-                        5 => 29792, // SPHINCS+-256s
-                        _ => 16224, // Default to SPHINCS+-192s
+                        1 => 7856,  // SLH-DSA-128s
+                        3 => 16224, // SLH-DSA-192s
+                        5 => 29792, // SLH-DSA-256s
+                        _ => 16224, // Default to SLH-DSA-192s
                     }
                 }
                 QuantumScheme::Hybrid(_) => {
                     // Combine classical + quantum signature sizes
                     let quantum_size = match security_level {
                         1 => 2420, // Low
-                        3 => 3293, // Medium
-                        5 => 4595, // High
-                        _ => 3293, // Default to Medium
+                        3 => 3309, // Medium
+                        5 => 4627, // High
+                        _ => 3309, // Default to Medium
                     };
                     quantum_size + 64 // Add Ed25519 signature size
                 }

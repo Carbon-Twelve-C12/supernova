@@ -8,10 +8,9 @@ license = "MIT"
 # Core blockchain dependencies
 supernova-core = { path = "../supernova-core", features = ["lightning"] }
 
-# Quantum-resistant cryptography
-# RUSTSEC-2026-0593: disable default `avx2` backend to avoid non-conforming signature acceptance.
-pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
-pqcrypto-traits = "0.3"
+# Quantum-resistant cryptography (finalized NIST FIPS 204 ML-DSA & FIPS 205 SLH-DSA)
+fips204 = { workspace = true }
+fips205 = { workspace = true }
 sha3 = "0.10"
 rand = "0.8"
 bech32 = "0.9"

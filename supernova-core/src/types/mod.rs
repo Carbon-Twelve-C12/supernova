@@ -15,6 +15,7 @@ pub mod utxo {
 pub mod difficulty;
 pub mod script;
 pub mod weight;
+pub mod witness_program;
 
 // Merkle functionality is implemented in block.rs as part of the Block struct
 
@@ -41,3 +42,4 @@ pub use units::{
     block_subsidy, Amount, Attonovas, FeeRate, NovaUnit, ATTONOVAS_PER_NOVA, NOVAS_PER_NOVA,
 };
 pub use utxo::{UtxoEntry, UtxoSet};
+pub use witness_program::{OutputDescriptor, WitnessProgramError, WitnessVersion};

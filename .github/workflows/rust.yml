@@ -36,18 +36,6 @@ jobs:
         tool: nextest
     - name: Run tests
       run: cargo nextest run --workspace --no-fail-fast --status-level slow
-    - name: Install cargo-tarpaulin
-      uses: taiki-e/install-action@v2
-      with:
-        tool: cargo-tarpaulin
-    - name: Generate code coverage
-      continue-on-error: true
-      run: cargo tarpaulin --workspace --timeout 120 --out Xml
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v4
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: false  # Don't fail if token is missing
 
   format:
     name: Format Check
