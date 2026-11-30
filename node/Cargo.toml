@@ -2,6 +2,7 @@
 name = "supernova-node"
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
 authors = ["Supernova Network Team"]
 description = "Supernova blockchain node - carbon-negative, quantum-secure"
 

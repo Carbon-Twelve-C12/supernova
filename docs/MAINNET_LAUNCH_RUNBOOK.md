@@ -1,0 +1,107 @@
+# Supernova Mainnet Launch Runbook (`v1.0.0`)
+
+This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 NOVA` cap, `50 NOVA` initial subsidy, `420,000`-block halving) across all three repositories:
+
+1. `supernova` (Rust L1 node, miner, wallet, CLI)
+2. `supernova-indexer` (PostgreSQL + Express network indexer)
+3. `supernova-web` (Next.js website, docs, explorer, status, metrics)
+
+---
+
+## Phase 1: Pre-Launch Verification Gates
+
+Confirm every gate passes before locking the mainnet genesis block:
+
+- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`31/31` checks).
+- [ ] **CI Green:** `Test Suite`, `Cargo Clippy Analysis`, `Docker Image CI`, `Supply Chain Security`, and `Trivy Dockerfile Misconfig Scan` are green on `main`.
+- [ ] **Fair-Launch Consensus Constants:**
+  - `TREASURY_ALLOCATION_PERCENT == 0` in `supernova-core/src/governance/treasury.rs`
+  - `TREASURY_PERCENTAGE == 0.0` in `node/src/mining/coinbase.rs`
+  - `pqcrypto-dilithium` uses `default-features = false, features = ["std"]` (`RUSTSEC-2026-0593` mitigated; identical verifier on x86_64 and ARM64)
+  - `COINBASE_MATURITY == 100` enforced on mainnet
+- [ ] **Multi-Node Staging Soak:** `./scripts/mainnet-soak-test.sh` passes cleanly across all 3 nodes (liveness, chain info, restart WAL/DB recovery).
+
+---
+
+## Phase 2: Fair-Launch Mainnet Genesis Ceremony
+
+Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until the genesis constants are locked. Perform this step on launch day so the coinbase headline proves no pre-mining occurred:
+
+1. Choose a verifiable day-of public news headline and launch UNIX timestamp (`date -u +%s`).
+2. Run the ceremony miner:
+   ```bash
+   cargo run --release --package supernova-node --bin mine_genesis -- \
+     --network mainnet \
+     --timestamp <UNIX_LAUNCH_TIMESTAMP> \
+     --message "<YYYY-MM-DD> - <PUBLIC_HEADLINE>"
+   ```
+3. Paste the printed constants into `node/src/blockchain/genesis.rs`:
+   - `MAINNET_GENESIS_TIMESTAMP`
+   - `MAINNET_GENESIS_DIFFICULTY_BITS`
+   - `MAINNET_GENESIS_COINBASE_MESSAGE`
+   - `MAINNET_GENESIS_NONCE`
+   - `MAINNET_GENESIS_MERKLE_ROOT`
+   - `MAINNET_GENESIS_HASH`
+4. Verify full workspace test pass (including `test_mainnet_chain_ids_use_hardcoded_mainnet_genesis` and `test_for_network_isolates_mainnet_and_testnet`), commit, and tag `v1.0.0`.
+5. Publish the signed `v1.0.0` release checksums and `MAINNET_GENESIS_HASH` publicly **before** mining block 1.
+
+---
+
+## Phase 3: Mainnet Seed Nodes & Secrets Provisioning
+
+1. Provision 2–3 geographically diverse Linux hosts (minimum 4 vCPU, 8 GB RAM, 200 GB NVMe SSD).
+2. On each host, copy `config/mainnet.toml` to `mainnet.local.toml` (never commit secrets):
+   - Generate a high-entropy API key (`openssl rand -hex 32`) and set `[api].api_keys = ["..."]`.
+   - Keep `[api].bind_address = "127.0.0.1"`, `[api].enable_auth = true`, `[api].enable_docs = false`, `[node].enable_lightning = false`, `[testnet].enabled = false`.
+   - Populate `[network].bootstrap_nodes` with the seed nodes' public `/ip4/<IP>/tcp/8000/p2p/<PEER_ID>` multiaddrs.
+3. Open **only** TCP `8000` (P2P) publicly on the firewall; keep `8332` (RPC) and `9000` (Prometheus) bound to `127.0.0.1` behind a TLS reverse proxy (Caddy/Nginx).
+4. Start each seed node with the hardened compose stack:
+   ```bash
+   docker compose -f docker-compose.mainnet.yml up -d
+   curl -fsS http://127.0.0.1:8332/health/live
+   curl -fsS http://127.0.0.1:8332/health/ready
+   ```
+
+---
+
+## Phase 4: Deploy `supernova-indexer` (Mainnet)
+
+1. Copy `.env.example` to `.env` on the indexer host and set:
+   - `SUPERNOVA_NETWORK=mainnet`
+   - `POSTGRES_PASSWORD=<strong-password>`
+   - `PRIMARY_RPC_URL=http://127.0.0.1:8332` (or private-mesh/TLS RPC URL)
+   - `PRIMARY_RPC_BEARER_TOKEN=<node-api-key>`
+   - `ALLOWED_ORIGINS=https://supernovanetwork.xyz`
+   - `PEER_DISCOVERY_ALLOWED_HOSTS=<trusted-seed-ips>` (keep empty if polling only explicit nodes)
+2. Launch PostgreSQL + Indexer:
+   ```bash
+   docker compose up -d --build
+   curl -fsS http://127.0.0.1:3001/live
+   curl -fsS http://127.0.0.1:3001/ready
+   ```
+3. Confirm `/ready` returns `{"status":"healthy","network":"mainnet",...}` and `/api/stats` tracks height 0 → live blocks.
+
+---
+
+## Phase 5: Flip `supernova-web` to Mainnet
+
+1. Configure production environment variables (from `.env.example`):
+   - `NEXT_PUBLIC_NETWORK=mainnet`
+   - `NEXT_PUBLIC_SITE_URL=https://supernovanetwork.xyz`
+   - `SUPERNOVA_API_URL=<TLS-or-private-mainnet-RPC-URL>`
+   - `SUPERNOVA_API_KEY=<read-only-RPC-key>`
+   - `NEXT_PUBLIC_INDEXER_URL=https://indexer.supernovanetwork.xyz`
+   - **`SUPERNOVA_FAUCET_ENABLED=false`** (enforces `403` on `/api/faucet/send`)
+2. Deploy and smoke-test:
+   - `GET /` — renders cosmic hero + fair-launch 420k halving strip
+   - `GET /docs/governance/stewardship` & `GET /docs/governance/tokenomics` & `GET /docs/foundation` (alias) — 200 OK
+   - `GET /testnet` & `GET /testnet/explorer` — live mainnet blocks & no faucet UI
+   - `POST /api/faucet/send` — returns `403 Faucet is disabled on this network.`
+
+---
+
+## Phase 6: Post-Launch Monitoring & Recovery
+
+- Monitor Prometheus (`127.0.0.1:9000`) for block cadence drift, peer count `< 8`, mempool saturation, and reorg depth.
+- Verify automated sled backups under `/home/supernova/backups` complete hourly and verify checksums on startup.
+- For emergency node restart: `docker compose -f docker-compose.mainnet.yml restart supernova-node` — WAL replay and UTXO snapshot recovery run automatically on boot.

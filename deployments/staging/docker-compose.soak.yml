@@ -1,0 +1,122 @@
+# Supernova 3-Node Staging Soak Cluster
+#
+# Spins up 3 isolated Supernova testnet/staging nodes on a private Docker bridge
+# to validate P2P peer discovery, block/tx relay, health probes, and clean WAL/DB
+# recovery across container restarts prior to mainnet launch.
+#
+# Run via: ./scripts/mainnet-soak-test.sh
+
+services:
+  node1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: supernova-node:staging
+    container_name: supernova-soak-node1
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["--config", "/home/supernova/config/testnet.toml"]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:18332:8332"
+      - "127.0.0.1:19000:9000"
+    volumes:
+      - soak_node1_data:/home/supernova/data
+      - soak_node1_checkpoints:/home/supernova/checkpoints
+      - soak_node1_backups:/home/supernova/backups
+      - soak_node1_logs:/home/supernova/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8332/health/live"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    networks:
+      - supernova_soak
+
+  node2:
+    image: supernova-node:staging
+    container_name: supernova-soak-node2
+    restart: unless-stopped
+    depends_on:
+      node1:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["--config", "/home/supernova/config/testnet.toml"]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:28332:8332"
+      - "127.0.0.1:29000:9000"
+    volumes:
+      - soak_node2_data:/home/supernova/data
+      - soak_node2_checkpoints:/home/supernova/checkpoints
+      - soak_node2_backups:/home/supernova/backups
+      - soak_node2_logs:/home/supernova/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8332/health/live"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    networks:
+      - supernova_soak
+
+  node3:
+    image: supernova-node:staging
+    container_name: supernova-soak-node3
+    restart: unless-stopped
+    depends_on:
+      node1:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["--config", "/home/supernova/config/testnet.toml"]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:38332:8332"
+      - "127.0.0.1:39000:9000"
+    volumes:
+      - soak_node3_data:/home/supernova/data
+      - soak_node3_checkpoints:/home/supernova/checkpoints
+      - soak_node3_backups:/home/supernova/backups
+      - soak_node3_logs:/home/supernova/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8332/health/live"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+    networks:
+      - supernova_soak
+
+networks:
+  supernova_soak:
+    driver: bridge
+
+volumes:
+  soak_node1_data:
+  soak_node1_checkpoints:
+  soak_node1_backups:
+  soak_node1_logs:
+  soak_node2_data:
+  soak_node2_checkpoints:
+  soak_node2_backups:
+  soak_node2_logs:
+  soak_node3_data:
+  soak_node3_checkpoints:
+  soak_node3_backups:
+  soak_node3_logs:
