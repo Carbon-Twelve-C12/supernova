@@ -8,7 +8,8 @@ edition = "2021"
 supernova-core = { path = "../supernova-core", features = ["lightning"] }
 
 # Quantum-resistant cryptography
-pqcrypto-dilithium = "0.5"
+# RUSTSEC-2026-0593: disable default `avx2` backend to avoid non-conforming signature acceptance.
+pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 sha3 = "0.10"
 rand = "0.8"

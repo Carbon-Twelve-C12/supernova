@@ -152,6 +152,12 @@ impl Node {
             .validate()
             .map_err(|e| NodeError::ConfigError(e.to_string()))?;
 
+        // Align global checkpoint manager with the active network before
+        // initializing genesis or validating blocks.
+        crate::blockchain::checkpoint::configure_checkpoint_manager_for_network(
+            &config.node.chain_id,
+        );
+
         // Initialize database
         let db = Arc::new(BlockchainDB::new(&config.storage.db_path)?);
 

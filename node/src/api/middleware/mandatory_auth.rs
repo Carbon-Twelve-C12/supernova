@@ -13,6 +13,8 @@ use subtle::ConstantTimeEq;
 /// List of public endpoints that don't require authentication
 const PUBLIC_ENDPOINTS: &[&str] = &[
     "/health",
+    "/health/live",
+    "/health/ready",
     "/api/v1/blockchain/info",
     "/api/v1/blockchain/height",
     "/api/v1/faucet/request", // Rate limited separately

@@ -1,0 +1,56 @@
+# Supernova Production Mainnet Node Stack
+#
+# Prerequisites before launching:
+#   1. Lock mainnet genesis constants in node/src/blockchain/genesis.rs
+#      (see docs/GENESIS_COORDINATION.md)
+#   2. Copy config/mainnet.toml to ./mainnet.local.toml, populate bootstrap_nodes
+#      and a high-entropy API key (never commit mainnet.local.toml)
+#   3. Run: docker compose -f docker-compose.mainnet.yml up -d
+
+services:
+  supernova-node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: supernova-node:mainnet
+    container_name: supernova-mainnet
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      TZ: UTC
+    ports:
+      # Public P2P swarm port
+      - "8000:8000"
+      # Loopback-only RPC & Prometheus metrics (expose only via TLS reverse proxy)
+      - "127.0.0.1:8332:8332"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - ./mainnet.local.toml:/home/supernova/config/mainnet.toml:ro
+      - supernova_data:/home/supernova/data
+      - supernova_checkpoints:/home/supernova/checkpoints
+      - supernova_backups:/home/supernova/backups
+      - supernova_logs:/home/supernova/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8332/health/live"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  supernova_data:
+  supernova_checkpoints:
+  supernova_backups:
+  supernova_logs:

@@ -66,7 +66,9 @@ rust_decimal = { version = "1.31", features = ["serde"] }
 dashmap = "5.4"
 bytes = "1.0"
 pqcrypto-traits = "0.3"
-pqcrypto-dilithium = "0.5"
+# RUSTSEC-2026-0593: disable default `avx2` backend so x86_64 and ARM64 nodes
+# execute the identical portable Dilithium verifier without consensus divergence.
+pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
 pqcrypto-sphincsplus = "0.7"
 pqcrypto-falcon = "0.3"
 pqcrypto-kyber = "0.8"

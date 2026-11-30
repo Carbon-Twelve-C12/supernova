@@ -268,6 +268,17 @@ pub fn get_checkpoint_manager() -> Arc<RwLock<CheckpointManager>> {
     Arc::clone(&CHECKPOINT_MANAGER)
 }
 
+/// Configure the global checkpoint manager for the active `chain_id`.
+///
+/// Called during node startup so mainnet nodes load mainnet checkpoints
+/// (never testnet genesis checkpoints).
+pub fn configure_checkpoint_manager_for_network(chain_id: &str) {
+    let manager = get_checkpoint_manager();
+    if let Ok(mut guard) = manager.write() {
+        *guard = CheckpointManager::for_network(chain_id);
+    }
+}
+
 /// Validate a block against checkpoints
 pub fn validate_checkpoint(block: &Block) -> Result<(), CheckpointError> {
     let manager = get_checkpoint_manager();

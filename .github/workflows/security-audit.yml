@@ -61,7 +61,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check all
-          arguments: --hide-inclusion-graph
+          command-arguments: --hide-inclusion-graph
         
   sbom:
     name: Generate SBOM
@@ -101,7 +101,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
-          arguments: --hide-inclusion-graph
+          command-arguments: --hide-inclusion-graph
           
   supply-chain:
     name: Supply Chain Security
@@ -116,7 +116,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check sources
-          arguments: --hide-inclusion-graph
+          command-arguments: --hide-inclusion-graph
 
   trivy-config:
     name: Trivy Dockerfile Misconfig Scan
@@ -136,6 +136,9 @@ jobs:
   trivy-fs:
     name: Trivy Filesystem CVE Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v4
 
@@ -160,7 +163,7 @@ jobs:
 
       - name: Publish SARIF to GitHub Security
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs

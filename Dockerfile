@@ -1,7 +1,7 @@
 ###############################################################################
 # Builder stage - compiles the Supernova blockchain node & CLI
 ###############################################################################
-FROM rust:1.90-slim-bookworm AS builder
+FROM rust:1.90-slim-trixie AS builder
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -20,14 +20,15 @@ COPY . .
 RUN cargo build --release --bin supernova-node --bin supernova-cli
 
 ###############################################################################
-# Runtime stage - minimal non-root Debian Bookworm image
+# Runtime stage - minimal non-root Debian Trixie image
 ###############################################################################
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
     ca-certificates \
-    libssl3 \
+    libssl3t64 \
     tzdata \
     curl \
     && rm -rf /var/lib/apt/lists/*
@@ -61,7 +62,7 @@ ENV RUST_LOG="info"
 ENV TZ="UTC"
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8332/api/v1/health || exit 1
+    CMD curl -fsS http://127.0.0.1:8332/health/live || exit 1
 
 ENTRYPOINT ["/usr/local/bin/supernova-node"]
 CMD ["--config", "/home/supernova/config/mainnet.toml"]
