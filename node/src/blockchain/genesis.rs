@@ -1,15 +1,154 @@
-//! Hardcoded Genesis Block Constants for Supernova Testnet
+//! Hardcoded Genesis Block Constants for Supernova Networks
 //!
-//! This module contains the pre-mined testnet genesis block parameters.
-//! All testnet nodes MUST use these exact values to ensure network consensus.
+//! This module contains the immutable genesis block parameters for both
+//! testnet and mainnet. All nodes on a network MUST use identical genesis
+//! constants so every node starts from the exact same block 0 hash.
 //!
-//! These values were generated using fixed parameters:
-//! - Timestamp: 1730044800 (October 27, 2025 16:00:00 UTC)
-//! - Difficulty: 0x1e0fffff (testnet pow_limit floor, #2.2)
-//! - Coinbase: "Genesis block for Supernova supernova-testnet"
-//! - Reward: 50 NOVA
+//! # Fair-Launch Mainnet Genesis Ceremony
+//!
+//! Mainnet genesis constants start at explicit pre-ceremony sentinels
+//! (`MAINNET_GENESIS_NONCE = 0`, `MAINNET_GENESIS_HASH = [0u8; 32]`).
+//! Calling [`create_mainnet_genesis_block`] before the ceremony fails closed
+//! with an explicit error — a mainnet node will NEVER silently mine a random
+//! runtime genesis block.
+//!
+//! At launch, run the ceremony binary with a public, verifiable day-of headline:
+//! ```bash
+//! cargo run --release --package supernova-node --bin mine_genesis -- \
+//!   --network mainnet \
+//!   --timestamp <UNIX_LAUNCH_TIME> \
+//!   --message "<PUBLIC_HEADLINE_PROOF_OF_NO_PREMINE>"
+//! ```
+//! and paste the printed `MAINNET_GENESIS_*` constants into this module.
 
 use supernova_core::types::{Block, BlockHeader, Transaction, TransactionInput, TransactionOutput};
+
+/// Mainnet Genesis Block Constants (immutable once locked at launch ceremony)
+///
+/// Pre-ceremony sentinels (`NONCE = 0`, `HASH = [0u8; 32]`) intentionally fail
+/// closed in [`create_mainnet_genesis_block`] until the mainnet launch ceremony
+/// locks the real timestamp, headline message, nonce, merkle root, and hash.
+pub const MAINNET_GENESIS_TIMESTAMP: u64 = 0;
+pub const MAINNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1d00ffff;
+pub const MAINNET_GENESIS_VERSION: u32 = 1;
+pub const MAINNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 NOVA in base units (unspendable genesis output)
+pub const MAINNET_GENESIS_COINBASE_MESSAGE: &[u8] =
+    b"Supernova Mainnet Fair Launch - Pending Genesis Ceremony";
+pub const MAINNET_GENESIS_NONCE: u32 = 0;
+pub const MAINNET_GENESIS_MERKLE_ROOT: [u8; 32] = [0u8; 32];
+pub const MAINNET_GENESIS_HASH: [u8; 32] = [0u8; 32];
+
+/// Returns `true` once the mainnet genesis ceremony constants have been locked.
+pub fn is_mainnet_genesis_configured() -> bool {
+    MAINNET_GENESIS_TIMESTAMP != 0
+        && MAINNET_GENESIS_NONCE != 0
+        && MAINNET_GENESIS_MERKLE_ROOT != [0u8; 32]
+        && MAINNET_GENESIS_HASH != [0u8; 32]
+}
+
+/// Deterministically mine a genesis block for launch ceremonies or tests.
+///
+/// Uses an empty coinbase output script (`vec![]`), matching Bitcoin-style
+/// fair-launch unspendable genesis outputs (0% premine).
+pub fn mine_genesis_block(
+    timestamp: u64,
+    difficulty_bits: u32,
+    coinbase_message: &[u8],
+    version: u32,
+    reward: u64,
+) -> Result<(Block, u32, [u8; 32], [u8; 32]), String> {
+    let coinbase_input = TransactionInput::new_coinbase(coinbase_message.to_vec());
+    let genesis_output = TransactionOutput::new(reward, vec![]);
+    let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
+
+    let placeholder_header = BlockHeader::new(
+        version,
+        [0u8; 32],
+        [0u8; 32],
+        timestamp,
+        difficulty_bits,
+        0,
+    );
+    let placeholder_block = Block::new(placeholder_header, vec![coinbase_tx.clone()]);
+    let merkle_root = placeholder_block.calculate_merkle_root();
+
+    for nonce in 0u32..=u32::MAX {
+        let header = BlockHeader::new(
+            version,
+            [0u8; 32],
+            merkle_root,
+            timestamp,
+            difficulty_bits,
+            nonce,
+        );
+        if header.meets_target() {
+            let hash = header.hash();
+            let block = Block::new(header, vec![coinbase_tx]);
+            if !block.validate() {
+                return Err("Mined genesis candidate failed full block validation".to_string());
+            }
+            return Ok((block, nonce, merkle_root, hash));
+        }
+    }
+
+    Err("Exhausted 32-bit nonce space without meeting difficulty target; increment timestamp and retry".to_string())
+}
+
+/// Create the hardcoded mainnet genesis block.
+///
+/// Fails closed if the mainnet genesis ceremony constants have not yet been
+/// locked in `node/src/blockchain/genesis.rs`.
+pub fn create_mainnet_genesis_block() -> Result<Block, String> {
+    if !is_mainnet_genesis_configured() {
+        return Err(
+            "Mainnet genesis block is not yet finalized (pre-ceremony sentinel). \
+             Run `cargo run --release --package supernova-node --bin mine_genesis -- \
+             --network mainnet --timestamp <UNIX_TIME> --message \"<PUBLIC_HEADLINE>\"` \
+             and lock the resulting constants in node/src/blockchain/genesis.rs \
+             (see docs/GENESIS_COORDINATION.md)."
+                .to_string(),
+        );
+    }
+
+    let coinbase_input = TransactionInput::new_coinbase(MAINNET_GENESIS_COINBASE_MESSAGE.to_vec());
+    let genesis_output = TransactionOutput::new(MAINNET_GENESIS_REWARD, vec![]);
+    let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
+
+    let genesis_header = BlockHeader::new(
+        MAINNET_GENESIS_VERSION,
+        [0u8; 32],
+        MAINNET_GENESIS_MERKLE_ROOT,
+        MAINNET_GENESIS_TIMESTAMP,
+        MAINNET_GENESIS_DIFFICULTY_BITS,
+        MAINNET_GENESIS_NONCE,
+    );
+
+    let block = Block::new(genesis_header, vec![coinbase_tx]);
+
+    let actual_hash = block.header.hash();
+    if actual_hash != MAINNET_GENESIS_HASH {
+        return Err(format!(
+            "Mainnet genesis block hash mismatch! Expected: {}, Got: {}.",
+            hex::encode(MAINNET_GENESIS_HASH),
+            hex::encode(actual_hash)
+        ));
+    }
+
+    if !block.header.meets_target() {
+        return Err("Mainnet genesis block does not meet target difficulty!".to_string());
+    }
+
+    if !block.validate() {
+        return Err("Mainnet genesis block validation failed!".to_string());
+    }
+
+    tracing::info!(
+        "Loaded hardcoded mainnet genesis block: {}",
+        hex::encode(&actual_hash[..8])
+    );
+
+    Ok(block)
+}
 
 /// Testnet Genesis Block Constants
 /// These values are IMMUTABLE and define the testnet's origin
@@ -263,6 +402,45 @@ mod tests {
         
         // Verify difficulty sits at the testnet floor (#2.2).
         assert_eq!(TESTNET_GENESIS_DIFFICULTY_BITS, 0x1e0fffff, "Must use testnet floor difficulty");
+    }
+
+    #[test]
+    fn test_mainnet_genesis_fails_closed_before_ceremony() {
+        if !is_mainnet_genesis_configured() {
+            let err = create_mainnet_genesis_block()
+                .expect_err("pre-ceremony mainnet genesis must fail closed");
+            assert!(
+                err.contains("pre-ceremony sentinel"),
+                "unexpected mainnet genesis error: {}",
+                err
+            );
+        } else {
+            let block = create_mainnet_genesis_block()
+                .expect("configured mainnet genesis must validate cleanly");
+            assert!(block.validate());
+            assert_eq!(block.header.hash(), MAINNET_GENESIS_HASH);
+        }
+    }
+
+    #[test]
+    fn test_mine_genesis_block_produces_valid_block() {
+        let (block, nonce, merkle_root, hash) = mine_genesis_block(
+            1767225600,
+            0x207fffff,
+            b"Supernova fair launch test genesis",
+            1,
+            MAINNET_GENESIS_REWARD,
+        )
+        .expect("easy-target genesis mining must succeed");
+
+        assert!(block.validate());
+        assert_eq!(block.header.nonce, nonce);
+        assert_eq!(block.header.merkle_root, merkle_root);
+        assert_eq!(block.header.hash(), hash);
+        assert_eq!(block.header.prev_block_hash, [0u8; 32]);
+        assert_eq!(block.transactions().len(), 1);
+        assert!(block.transactions()[0].is_coinbase());
+        assert!(block.transactions()[0].outputs()[0].pub_key_script.is_empty());
     }
 }
 

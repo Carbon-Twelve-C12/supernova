@@ -5,23 +5,31 @@ pub mod genesis;
 pub mod checkpoint;
 pub mod invalidation;
 
-/// Create the genesis block for a given chain ID
-/// For testnet, this uses a hardcoded pre-mined genesis block to ensure all nodes have identical genesis
-/// For other networks, it dynamically generates a genesis block
+/// Create the genesis block for a given chain ID.
+///
+/// - `"mainnet"` / `"supernova-mainnet"` use hardcoded immutable mainnet
+///   genesis constants (failing closed prior to the genesis ceremony rather
+///   than ever mining a random runtime genesis).
+/// - `"testnet"` / `"supernova-testnet"` use the hardcoded testnet genesis.
+/// - Local devnet/regtest chains dynamically mine a fast genesis block.
 pub fn create_genesis_block(chain_id: &str) -> Result<Block, String> {
+    if chain_id == "mainnet" || chain_id == "supernova-mainnet" {
+        tracing::info!("Loading hardcoded mainnet genesis block for {}", chain_id);
+        return genesis::create_mainnet_genesis_block();
+    }
+
     // Use hardcoded testnet genesis for network consensus
     if chain_id == "testnet" || chain_id == "supernova-testnet" {
         tracing::info!("Using hardcoded testnet genesis block for network consensus");
         return genesis::create_testnet_genesis_block();
     }
-    
-    // Dynamic genesis for other networks (mainnet, devnet, local testing)
-    // Create coinbase transaction
+
+    // Dynamic genesis for local devnet / regtest testing only
     let coinbase_script = format!("Genesis block for Supernova {}", chain_id).into_bytes();
     let coinbase_input = TransactionInput::new_coinbase(coinbase_script);
 
     // Create output with initial supply (50 NOVA)
-    let initial_reward = 50_000_000_00; // 50 NOVA in attaNova
+    let initial_reward = 50_000_000_00; // 50 NOVA in base units
     let genesis_output = TransactionOutput::new(
         initial_reward,
         vec![], // Empty script for genesis
@@ -34,21 +42,8 @@ pub fn create_genesis_block(chain_id: &str) -> Result<Block, String> {
         0, // locktime
     );
 
-    // Create genesis block header
-    // GENESIS COORDINATION FIX: Use fixed timestamp for testnet
-    // This ensures all testnet nodes create identical genesis blocks
-    let timestamp = match chain_id {
-        "mainnet" => 1767225600u64,       // January 1, 2026 00:00:00 UTC
-        "testnet" => 1730044800u64,       // October 27, 2025 16:00:00 UTC (FIXED for all nodes)
-        "supernova-testnet" => 1730044800u64, // Same fixed timestamp
-        _ => Utc::now().timestamp() as u64,  // Local/devnet can use dynamic
-    };
-
-    // Use easier difficulty for testnet
-    let difficulty_bits = match chain_id {
-        "mainnet" => 0x1d00ffff, // Standard difficulty
-        _ => 0x207fffff,         // Very easy difficulty for testnet/devnet
-    };
+    let timestamp = Utc::now().timestamp() as u64;
+    let difficulty_bits = 0x207fffff; // Easy difficulty for local devnet / regtest
 
     let genesis_header = BlockHeader::new(
         1,         // version
@@ -110,5 +105,19 @@ mod tests {
         assert_eq!(genesis.header.prev_block_hash, [0u8; 32]);
         assert_eq!(genesis.transactions().len(), 1);
         assert!(genesis.transactions()[0].is_coinbase());
+    }
+
+    #[test]
+    fn test_mainnet_chain_ids_use_hardcoded_mainnet_genesis() {
+        for chain_id in ["mainnet", "supernova-mainnet"] {
+            let res = create_genesis_block(chain_id);
+            if genesis::is_mainnet_genesis_configured() {
+                let block = res.expect("configured mainnet genesis must succeed");
+                assert_eq!(block.header.hash(), genesis::MAINNET_GENESIS_HASH);
+            } else {
+                let err = res.expect_err("unconfigured mainnet genesis must fail closed");
+                assert!(err.contains("pre-ceremony sentinel"));
+            }
+        }
     }
 }

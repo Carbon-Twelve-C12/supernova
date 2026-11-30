@@ -100,34 +100,47 @@ pub struct CheckpointManager {
 }
 
 impl CheckpointManager {
-    /// Create a new checkpoint manager with default checkpoints
+    /// Create a new checkpoint manager with default testnet checkpoints.
     pub fn new() -> Self {
+        Self::for_network("supernova-testnet")
+    }
+
+    /// Create a network-aware checkpoint manager for `chain_id`.
+    ///
+    /// Prevents mainnet nodes from erroneously enforcing `TESTNET_GENESIS_HASH`
+    /// at height 0 while keeping testnet and regtest cleanly isolated.
+    pub fn for_network(chain_id: &str) -> Self {
         let mut checkpoints = HashMap::new();
 
-        // Add genesis block as checkpoint (height 0)
-        // Genesis hash from genesis.rs
-        checkpoints.insert(
-            0,
-            Checkpoint::new(
-                0,
-                crate::blockchain::genesis::TESTNET_GENESIS_HASH,
-                crate::blockchain::genesis::TESTNET_GENESIS_TIMESTAMP,
-                0, // Genesis has no work
-            ),
-        );
-
-        // Add additional testnet checkpoints as they become available
-        // These would be populated from actual testnet blocks after deployment
-        // Example format:
-        // checkpoints.insert(
-        //     1000,
-        //     Checkpoint::new(
-        //         1000,
-        //         [0x...; 32], // Hash of block at height 1000
-        //         1730044800 + (1000 * 600), // Estimated timestamp
-        //         1000, // Accumulated work
-        //     ),
-        // );
+        match chain_id {
+            "mainnet" | "supernova-mainnet" => {
+                if crate::blockchain::genesis::is_mainnet_genesis_configured() {
+                    checkpoints.insert(
+                        0,
+                        Checkpoint::new(
+                            0,
+                            crate::blockchain::genesis::MAINNET_GENESIS_HASH,
+                            crate::blockchain::genesis::MAINNET_GENESIS_TIMESTAMP,
+                            0,
+                        ),
+                    );
+                }
+            }
+            "testnet" | "supernova-testnet" => {
+                checkpoints.insert(
+                    0,
+                    Checkpoint::new(
+                        0,
+                        crate::blockchain::genesis::TESTNET_GENESIS_HASH,
+                        crate::blockchain::genesis::TESTNET_GENESIS_TIMESTAMP,
+                        0, // Genesis has no work
+                    ),
+                );
+            }
+            _ => {
+                // Local devnet / regtest: no hardcoded genesis checkpoint
+            }
+        }
 
         let max_checkpoint_height = checkpoints.keys().max().copied().unwrap_or(0);
 
@@ -426,6 +439,29 @@ mod tests {
         assert_eq!(manager.get_nearest_checkpoint(250).unwrap().height, 100);
         assert_eq!(manager.get_nearest_checkpoint(750).unwrap().height, 500);
         assert_eq!(manager.get_nearest_checkpoint(1500).unwrap().height, 1000);
+    }
+
+    #[test]
+    fn test_for_network_isolates_mainnet_and_testnet() {
+        let testnet_mgr = CheckpointManager::for_network("supernova-testnet");
+        assert_eq!(
+            testnet_mgr.get_checkpoint(0).unwrap().hash,
+            crate::blockchain::genesis::TESTNET_GENESIS_HASH
+        );
+
+        let mainnet_mgr = CheckpointManager::for_network("supernova-mainnet");
+        if crate::blockchain::genesis::is_mainnet_genesis_configured() {
+            assert_eq!(
+                mainnet_mgr.get_checkpoint(0).unwrap().hash,
+                crate::blockchain::genesis::MAINNET_GENESIS_HASH
+            );
+        } else {
+            // Mainnet must NEVER silently load the testnet genesis hash
+            assert!(mainnet_mgr.get_checkpoint(0).is_none());
+        }
+
+        let regtest_mgr = CheckpointManager::for_network("regtest");
+        assert!(regtest_mgr.get_checkpoint(0).is_none());
     }
 }
 
