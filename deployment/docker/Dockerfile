@@ -46,8 +46,8 @@ RUN useradd -m -u 1000 -U -s /bin/bash supernova
 # Copy the node binary - it should be named 'node' based on the Cargo.toml
 COPY --from=builder /build/node/target/release/node /usr/local/bin/supernova
 
-# Copy CLI binary if it exists
-COPY --from=builder /build/cli/target/release/supernova-cli* /usr/local/bin/ 2>/dev/null || true
+# Copy CLI binary
+COPY --from=builder /build/cli/target/release/supernova-cli /usr/local/bin/supernova-cli
 
 # Make binaries executable
 RUN chmod +x /usr/local/bin/supernova*

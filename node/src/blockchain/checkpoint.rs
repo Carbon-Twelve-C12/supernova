@@ -273,8 +273,7 @@ pub fn get_checkpoint_manager() -> Arc<RwLock<CheckpointManager>> {
 /// Called during node startup so mainnet nodes load mainnet checkpoints
 /// (never testnet genesis checkpoints).
 pub fn configure_checkpoint_manager_for_network(chain_id: &str) {
-    let manager = get_checkpoint_manager();
-    if let Ok(mut guard) = manager.write() {
+    if let Ok(mut guard) = CHECKPOINT_MANAGER.write() {
         *guard = CheckpointManager::for_network(chain_id);
     }
 }

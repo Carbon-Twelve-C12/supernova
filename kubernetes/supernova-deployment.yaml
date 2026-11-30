@@ -136,13 +136,22 @@ spec:
         prometheus.io/port: "9090"
     spec:
       securityContext:
+        runAsNonRoot: true
         fsGroup: 1000
         runAsUser: 1000
         runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
       - name: init-dirs
-        image: busybox:latest
-        command: ['sh', '-c', 'mkdir -p /data /checkpoints /backups /logs && chown -R 1000:1000 /data /checkpoints /backups /logs']
+        image: busybox:1.36
+        command: ['sh', '-c', 'mkdir -p /data /checkpoints /backups /logs']
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         volumeMounts:
         - name: supernova-data
           mountPath: /data
@@ -157,6 +166,12 @@ spec:
         image: supernova:latest
         imagePullPolicy: IfNotPresent
         args: ["--config", "/config/node.toml"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         ports:
         - containerPort: 9333
           name: p2p
@@ -370,13 +385,22 @@ spec:
         prometheus.io/port: "9090"
     spec:
       securityContext:
+        runAsNonRoot: true
         fsGroup: 1000
         runAsUser: 1000
         runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
       - name: init-dirs
-        image: busybox:latest
-        command: ['sh', '-c', 'mkdir -p /data /checkpoints /backups /logs && chown -R 1000:1000 /data /checkpoints /backups /logs']
+        image: busybox:1.36
+        command: ['sh', '-c', 'mkdir -p /data /checkpoints /backups /logs']
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         volumeMounts:
         - name: miner-data
           mountPath: /data
@@ -391,6 +415,12 @@ spec:
         image: supernova:latest
         imagePullPolicy: IfNotPresent
         args: ["--config", "/config/node.toml", "--mine"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         ports:
         - containerPort: 9333
           name: p2p
@@ -562,9 +592,22 @@ spec:
       labels:
         app: prometheus
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - name: prometheus
-        image: prom/prometheus:latest
+        image: prom/prometheus:v2.55.1
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
         ports:
         - containerPort: 9090
         volumeMounts:
@@ -629,9 +672,22 @@ spec:
     spec:
       template:
         spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
           containers:
           - name: checkpoint-verifier
-            image: busybox:latest
+            image: busybox:1.36
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
             command:
             - /bin/sh
             - -c
@@ -698,9 +754,22 @@ spec:
     spec:
       template:
         spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
           containers:
           - name: backup
-            image: busybox:latest
+            image: busybox:1.36
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                  - ALL
             command:
             - /bin/sh
             - -c

@@ -54,6 +54,7 @@ confidence-threshold = 0.8
 # here is a security/compliance decision, not a developer convenience.
 allow = [
     "MIT",
+    "MITNFA",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
