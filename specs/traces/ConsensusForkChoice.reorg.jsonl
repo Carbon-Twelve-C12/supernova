@@ -1,0 +1,7 @@
+{"state":{"canonTip":"A","heightA":1,"heightB":0,"workA":2,"workB":0,"checkpointHeight":0,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"MineBranchB","state":{"canonTip":"A","heightA":1,"heightB":1,"workA":2,"workB":1,"checkpointHeight":0,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"MineBranchB","state":{"canonTip":"A","heightA":1,"heightB":2,"workA":2,"workB":2,"checkpointHeight":0,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"MineBranchB","state":{"canonTip":"B","heightA":1,"heightB":3,"workA":2,"workB":3,"checkpointHeight":0,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"MineBranchA","state":{"canonTip":"A","heightA":2,"heightB":3,"workA":4,"workB":3,"checkpointHeight":0,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"AdvanceCheckpoint","state":{"canonTip":"A","heightA":2,"heightB":3,"workA":4,"workB":3,"checkpointHeight":1,"difficulty":2,"tipTime":1,"reorgViolated":false,"mtpViolated":false}}
+{"action":"AcceptValidTimestamp","state":{"canonTip":"A","heightA":2,"heightB":3,"workA":4,"workB":3,"checkpointHeight":1,"difficulty":2,"tipTime":2,"reorgViolated":false,"mtpViolated":false}}

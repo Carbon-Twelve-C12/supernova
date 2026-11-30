@@ -42,4 +42,7 @@ pub use units::{
     block_subsidy, Amount, Attonovas, FeeRate, NovaUnit, ATTONOVAS_PER_NOVA, NOVAS_PER_NOVA,
 };
 pub use utxo::{UtxoEntry, UtxoSet};
-pub use witness_program::{OutputDescriptor, WitnessProgramError, WitnessVersion};
+pub use witness_program::{
+    OutputDescriptor, RecoveryVaultController, RecoveryVaultState, VaultSpendPath,
+    VaultSpendWitness, WitnessProgramError, WitnessVersion,
+};

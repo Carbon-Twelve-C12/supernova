@@ -11,11 +11,14 @@
 //! - `v4..=v15` (`0x04..=0x0F`): Reserved soft-fork upgrade slots for future
 //!   schemes (e.g., FIPS 206 FN-DSA, STARK-aggregated witnesses).
 
-use crate::crypto::quantum::{ML_DSA_65_PK_LEN, ML_DSA_87_PK_LEN, SLH_DSA_256S_PK_LEN};
+use crate::crypto::quantum::{
+    verify_quantum_signature, QuantumParameters, QuantumScheme, SlhDsaVaultKeyPair,
+    ML_DSA_65_PK_LEN, ML_DSA_87_PK_LEN, SLH_DSA_256S_PK_LEN,
+};
 use crate::types::transaction::SignatureSchemeType;
 use bech32::{self, FromBase32, ToBase32, Variant};
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Sha3_512};
+use sha3::{Digest, Sha3_256, Sha3_512};
 use thiserror::Error;
 
 /// Errors returned when parsing, encoding, or verifying versioned output descriptors.
@@ -49,6 +52,24 @@ pub enum WitnessProgramError {
 
     #[error("Public key commitment does not match output descriptor")]
     CommitmentMismatch,
+
+    #[error("Vault timelock not elapsed: current height {current_height} < unlock height {unlock_height}")]
+    VaultTimelockNotElapsed {
+        current_height: u64,
+        unlock_height: u64,
+    },
+
+    #[error("Invalid vault witness: {0}")]
+    InvalidVaultWitness(String),
+
+    #[error("Invalid vault state transition from {from:?} to {to:?}")]
+    InvalidVaultTransition {
+        from: RecoveryVaultState,
+        to: RecoveryVaultState,
+    },
+
+    #[error("Vault signature verification failed")]
+    VaultSignatureInvalid,
 }
 
 /// Explicit 1-byte Witness Version prefix (`0x00..=0x0F`).
@@ -409,7 +430,8 @@ impl OutputDescriptor {
             }
             WitnessVersion::V3RecoveryVault => {
                 // Spending a V3 vault requires the full vault witness verification
-                // path (hot key + delay proof OR recovery key immediate sweep).
+                // path (`verify_v3_vault_spend`: hot key + elapsed timelock OR
+                // offline recovery key immediate 0-delay sweep).
                 // Standard single-key authorization rejects direct un-vaulted spends.
                 Err(WitnessProgramError::SchemeMismatch {
                     version: 3,
@@ -424,6 +446,319 @@ impl OutputDescriptor {
                 Ok(())
             }
         }
+    }
+
+    /// Extract the 32-byte vault commitment from a `V3RecoveryVault` descriptor.
+    pub fn recovery_vault_commitment_bytes(&self) -> Option<[u8; 32]> {
+        if self.version == WitnessVersion::V3RecoveryVault && self.program.len() == 36 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&self.program[4..36]);
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Verify a full `v3` Timelocked Recovery Vault spend against `sighash` at `current_height`.
+    ///
+    /// Enforces both spend paths fail-closed:
+    /// - **`VaultSpendPath::RecoverySweep`**: Immediate **0-delay** emergency sweep signed by
+    ///   the committed offline recovery key (`SLH-DSA-SHAKE-256s` or `ML-DSA-87`). Overrides any
+    ///   coerced or stolen hot-key unvault attempt.
+    /// - **`VaultSpendPath::HotTimelockedSpend { utxo_confirm_height }`**: Signed by the
+    ///   committed hot key (`ML-DSA-65` or `ML-DSA-87`), strictly requiring
+    ///   `current_height >= utxo_confirm_height + delay_blocks`.
+    pub fn verify_v3_vault_spend(
+        &self,
+        sighash: &[u8; 32],
+        witness: &VaultSpendWitness,
+        current_height: u64,
+    ) -> Result<(), WitnessProgramError> {
+        if self.version != WitnessVersion::V3RecoveryVault {
+            return Err(WitnessProgramError::InvalidVaultWitness(format!(
+                "expected V3RecoveryVault descriptor, got {:?}",
+                self.version
+            )));
+        }
+        let delay_blocks = self.recovery_delay_blocks().ok_or_else(|| {
+            WitnessProgramError::MalformedScript("missing v3 delay_blocks".to_string())
+        })?;
+        let expected_commitment = self.recovery_vault_commitment_bytes().ok_or_else(|| {
+            WitnessProgramError::MalformedScript("missing v3 commitment".to_string())
+        })?;
+
+        // 1. Verify BOTH committed keys match the immutable on-chain vault commitment.
+        //    Prevents a stolen hot key from substituting its own recovery key.
+        let actual_commitment =
+            recovery_vault_commitment(&witness.hot_pubkey, &witness.recovery_pubkey);
+        if actual_commitment != expected_commitment {
+            return Err(WitnessProgramError::CommitmentMismatch);
+        }
+
+        // 2. Validate path-specific timelock & cryptographic signature.
+        match witness.path {
+            VaultSpendPath::RecoverySweep => {
+                // Recovery sweep works at ANY height (0 delay), overriding hot unvaults.
+                let digest = vault_recovery_sighash(sighash);
+                let ok = match witness.signer_scheme {
+                    SignatureSchemeType::SlhDsaVault => SlhDsaVaultKeyPair::verify(
+                        &witness.recovery_pubkey,
+                        &digest,
+                        &witness.signature,
+                    )
+                    .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?,
+                    SignatureSchemeType::Dilithium if witness.signer_security_level == 5 => {
+                        verify_quantum_signature(
+                            &witness.recovery_pubkey,
+                            &digest,
+                            &witness.signature,
+                            QuantumParameters {
+                                scheme: QuantumScheme::Dilithium,
+                                security_level: 5,
+                            },
+                        )
+                        .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
+                    }
+                    other => {
+                        return Err(WitnessProgramError::SchemeMismatch {
+                            version: 3,
+                            scheme: other,
+                            security_level: witness.signer_security_level,
+                        });
+                    }
+                };
+                if !ok {
+                    return Err(WitnessProgramError::VaultSignatureInvalid);
+                }
+                Ok(())
+            }
+            VaultSpendPath::HotTimelockedSpend {
+                utxo_confirm_height,
+            } => {
+                let unlock_height = utxo_confirm_height
+                    .checked_add(delay_blocks as u64)
+                    .ok_or_else(|| {
+                        WitnessProgramError::InvalidVaultWitness(
+                            "unlock height overflow".to_string(),
+                        )
+                    })?;
+                if current_height < unlock_height {
+                    return Err(WitnessProgramError::VaultTimelockNotElapsed {
+                        current_height,
+                        unlock_height,
+                    });
+                }
+
+                let digest = vault_hot_sighash(sighash);
+                let ok = match witness.signer_scheme {
+                    SignatureSchemeType::Dilithium
+                        if matches!(witness.signer_security_level, 3 | 5) =>
+                    {
+                        verify_quantum_signature(
+                            &witness.hot_pubkey,
+                            &digest,
+                            &witness.signature,
+                            QuantumParameters {
+                                scheme: QuantumScheme::Dilithium,
+                                security_level: witness.signer_security_level,
+                            },
+                        )
+                        .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
+                    }
+                    other => {
+                        return Err(WitnessProgramError::SchemeMismatch {
+                            version: 3,
+                            scheme: other,
+                            security_level: witness.signer_security_level,
+                        });
+                    }
+                };
+                if !ok {
+                    return Err(WitnessProgramError::VaultSignatureInvalid);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Domain-separated sighash for `v3` Recovery Vault immediate offline recovery sweeps.
+pub fn vault_recovery_sighash(tx_sighash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"supernova-vault-v3-recovery-sweep");
+    h.update(tx_sighash);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+/// Domain-separated sighash for `v3` Recovery Vault timelocked hot-key spends.
+pub fn vault_hot_sighash(tx_sighash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"supernova-vault-v3-hot-timelocked");
+    h.update(tx_sighash);
+    let d = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+/// Which authorization branch is being exercised to spend a `v3` Timelocked Recovery Vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VaultSpendPath {
+    /// Immediate 0-delay sweep by the offline SLH-DSA-256s (or ML-DSA-87) recovery key.
+    RecoverySweep,
+    /// Timelocked withdrawal by the hot ML-DSA key after `utxo_confirm_height + delay_blocks`.
+    HotTimelockedSpend { utxo_confirm_height: u64 },
+}
+
+/// Wire witness payload carried in `TransactionInput::witness[0]` for spending a `v3` vault UTXO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSpendWitness {
+    pub path: VaultSpendPath,
+    pub hot_pubkey: Vec<u8>,
+    pub recovery_pubkey: Vec<u8>,
+    pub signer_scheme: SignatureSchemeType,
+    pub signer_security_level: u8,
+    pub signature: Vec<u8>,
+}
+
+impl VaultSpendWitness {
+    /// Serialize this vault witness for inclusion in `TransactionInput::witness`.
+    pub fn encode(&self) -> Result<Vec<u8>, WitnessProgramError> {
+        bincode::serialize(self)
+            .map_err(|e| WitnessProgramError::InvalidVaultWitness(e.to_string()))
+    }
+
+    /// Decode a serialized vault witness from `TransactionInput::witness[0]`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WitnessProgramError> {
+        bincode::deserialize(bytes)
+            .map_err(|e| WitnessProgramError::InvalidVaultWitness(e.to_string()))
+    }
+}
+
+/// Explicit lifecycle state of a `v3` Timelocked Recovery Vault
+/// (formally verified in `specs/RecoveryVault.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryVaultState {
+    /// Funds sit locked under the `v3` vault descriptor.
+    Vaulted,
+    /// Hot key initiated unvaulting; timelock countdown is active and recovery key can override.
+    Unvaulting,
+    /// Terminal: hot key completed withdrawal after `delay_blocks` elapsed.
+    Withdrawn,
+    /// Terminal: offline recovery key swept funds with 0 delay (anti-coercion / theft override).
+    Recovered,
+}
+
+/// Formally verified `v3` Timelocked Recovery Vault lifecycle controller
+/// (`specs/RecoveryVault.tla`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryVaultController {
+    state: RecoveryVaultState,
+    delay_blocks: u64,
+    unlock_height: Option<u64>,
+    vault_commitment: [u8; 32],
+}
+
+impl RecoveryVaultController {
+    /// Create a new vaulted UTXO controller bound to an immutable `(hot, recovery)` commitment.
+    pub fn new(delay_blocks: u64, vault_commitment: [u8; 32]) -> Result<Self, WitnessProgramError> {
+        if delay_blocks == 0 {
+            return Err(WitnessProgramError::MalformedScript(
+                "delay_blocks must be > 0".to_string(),
+            ));
+        }
+        Ok(Self {
+            state: RecoveryVaultState::Vaulted,
+            delay_blocks,
+            unlock_height: None,
+            vault_commitment,
+        })
+    }
+
+    pub fn state(&self) -> RecoveryVaultState {
+        self.state
+    }
+
+    pub fn delay_blocks(&self) -> u64 {
+        self.delay_blocks
+    }
+
+    pub fn unlock_height(&self) -> Option<u64> {
+        self.unlock_height
+    }
+
+    pub fn vault_commitment(&self) -> &[u8; 32] {
+        &self.vault_commitment
+    }
+
+    /// Returns whether transitioning from the current state to `target` is permitted.
+    pub fn can_transition_to(&self, target: RecoveryVaultState) -> bool {
+        matches!(
+            (self.state, target),
+            (RecoveryVaultState::Vaulted, RecoveryVaultState::Unvaulting)
+                | (RecoveryVaultState::Vaulted, RecoveryVaultState::Recovered)
+                | (RecoveryVaultState::Unvaulting, RecoveryVaultState::Withdrawn)
+                | (RecoveryVaultState::Unvaulting, RecoveryVaultState::Recovered)
+        )
+    }
+
+    /// Hot key initiates unvaulting at `current_height`, starting the `delay_blocks` countdown.
+    pub fn begin_unvault(&mut self, current_height: u64) -> Result<u64, WitnessProgramError> {
+        if self.state != RecoveryVaultState::Vaulted {
+            return Err(WitnessProgramError::InvalidVaultTransition {
+                from: self.state,
+                to: RecoveryVaultState::Unvaulting,
+            });
+        }
+        let unlock = current_height
+            .checked_add(self.delay_blocks)
+            .ok_or_else(|| {
+                WitnessProgramError::InvalidVaultWitness("unlock height overflow".to_string())
+            })?;
+        self.state = RecoveryVaultState::Unvaulting;
+        self.unlock_height = Some(unlock);
+        Ok(unlock)
+    }
+
+    /// Hot key completes withdrawal ONLY after `current_height >= unlock_height`.
+    pub fn complete_withdraw(&mut self, current_height: u64) -> Result<(), WitnessProgramError> {
+        if self.state != RecoveryVaultState::Unvaulting {
+            return Err(WitnessProgramError::InvalidVaultTransition {
+                from: self.state,
+                to: RecoveryVaultState::Withdrawn,
+            });
+        }
+        let unlock = self.unlock_height.ok_or(WitnessProgramError::InvalidVaultTransition {
+            from: self.state,
+            to: RecoveryVaultState::Withdrawn,
+        })?;
+        if current_height < unlock {
+            return Err(WitnessProgramError::VaultTimelockNotElapsed {
+                current_height,
+                unlock_height: unlock,
+            });
+        }
+        self.state = RecoveryVaultState::Withdrawn;
+        Ok(())
+    }
+
+    /// Offline SLH-DSA recovery key sweeps funds with **0 delay** from either `Vaulted`
+    /// or `Unvaulting` (immediately defeating any coerced or stolen unvault attempt).
+    pub fn emergency_recover(&mut self) -> Result<(), WitnessProgramError> {
+        if !matches!(
+            self.state,
+            RecoveryVaultState::Vaulted | RecoveryVaultState::Unvaulting
+        ) {
+            return Err(WitnessProgramError::InvalidVaultTransition {
+                from: self.state,
+                to: RecoveryVaultState::Recovered,
+            });
+        }
+        self.state = RecoveryVaultState::Recovered;
+        Ok(())
     }
 }
 
@@ -491,5 +826,111 @@ mod tests {
         assert!(d7.version.is_reserved_soft_fork());
         let parsed7 = OutputDescriptor::from_script_pubkey(&d7.to_script_pubkey()).unwrap();
         assert_eq!(d7, parsed7);
+    }
+
+    #[test]
+    fn test_v3_recovery_vault_full_spend_paths_and_anti_coercion() {
+        use crate::types::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+        let hot_kp = MLDSAPrivateKey::from_seed(&[0xA1u8; 32], MLDSASecurityLevel::Level3);
+        let recovery_kp = SlhDsaVaultKeyPair::from_seed(&[0xB2u8; 32]);
+        let attacker_kp = SlhDsaVaultKeyPair::from_seed(&[0xC3u8; 32]);
+
+        let delay_blocks = 144u32;
+        let confirm_height = 1000u64;
+        let vault_desc = OutputDescriptor::p2pq_recovery_vault(
+            delay_blocks,
+            &hot_kp.public_key().bytes,
+            &recovery_kp.public_key,
+        )
+        .unwrap();
+        let vault_prevout = TransactionOutput::new(500_000, vault_desc.to_script_pubkey());
+        let dest_desc = OutputDescriptor::p2pq_slhdsa_cold_vault(&recovery_kp.public_key).unwrap();
+
+        // 1. Hot-key timelocked spend attempt
+        let mut hot_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0x11u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
+            0,
+        );
+        let hot_sighash = vault_hot_sighash(&hot_tx.signature_hash());
+        let hot_sig = hot_kp.sign(&hot_sighash).unwrap();
+        let hot_witness = VaultSpendWitness {
+            path: VaultSpendPath::HotTimelockedSpend {
+                utxo_confirm_height: confirm_height,
+            },
+            hot_pubkey: hot_kp.public_key().bytes.clone(),
+            recovery_pubkey: recovery_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 3,
+            signature: hot_sig.bytes,
+        };
+        hot_tx.inputs_mut()[0].set_witness(vec![hot_witness.encode().unwrap()]);
+
+        let lookup = |txid: &[u8; 32], vout: u32| {
+            if *txid == [0x11u8; 32] && vout == 0 {
+                Some(vault_prevout.clone())
+            } else {
+                None
+            }
+        };
+
+        // Premature hot spend at height 1143 (< 1000 + 144) MUST fail closed!
+        assert!(hot_tx.verify_authorization_at_height(1143, lookup).is_err());
+
+        // Hot spend once timelock elapses at height 1144 MUST succeed!
+        assert!(hot_tx.verify_authorization_at_height(1144, lookup).is_ok());
+
+        // 2. Emergency 0-delay SLH-DSA-256s Recovery Sweep succeeds IMMEDIATELY at height 1000!
+        let mut rec_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0x11u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
+            0,
+        );
+        let rec_sighash = vault_recovery_sighash(&rec_tx.signature_hash());
+        let rec_sig = recovery_kp.sign(&rec_sighash).unwrap();
+        let rec_witness = VaultSpendWitness {
+            path: VaultSpendPath::RecoverySweep,
+            hot_pubkey: hot_kp.public_key().bytes.clone(),
+            recovery_pubkey: recovery_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::SlhDsaVault,
+            signer_security_level: 5,
+            signature: rec_sig,
+        };
+        rec_tx.inputs_mut()[0].set_witness(vec![rec_witness.encode().unwrap()]);
+        assert!(rec_tx.verify_authorization_at_height(confirm_height, lookup).is_ok());
+
+        // 3. Key-substitution attack (attacker swaps recovery_pubkey) MUST fail CommitmentMismatch
+        let bad_sig = attacker_kp.sign(&rec_sighash).unwrap();
+        let bad_witness = VaultSpendWitness {
+            path: VaultSpendPath::RecoverySweep,
+            hot_pubkey: hot_kp.public_key().bytes.clone(),
+            recovery_pubkey: attacker_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::SlhDsaVault,
+            signer_security_level: 5,
+            signature: bad_sig,
+        };
+        assert!(matches!(
+            vault_desc.verify_v3_vault_spend(&rec_tx.signature_hash(), &bad_witness, confirm_height),
+            Err(WitnessProgramError::CommitmentMismatch)
+        ));
+
+        // 4. Controller state machine matches specs/RecoveryVault.tla
+        let commitment = vault_desc.recovery_vault_commitment_bytes().unwrap();
+        let mut ctrl = RecoveryVaultController::new(144, commitment).unwrap();
+        assert_eq!(ctrl.state(), RecoveryVaultState::Vaulted);
+        let unlock = ctrl.begin_unvault(1000).unwrap();
+        assert_eq!(unlock, 1144);
+        assert!(matches!(
+            ctrl.complete_withdraw(1100),
+            Err(WitnessProgramError::VaultTimelockNotElapsed { .. })
+        ));
+        // Coercion detected during unvaulting -> immediate recovery overrides unvault!
+        ctrl.emergency_recover().unwrap();
+        assert_eq!(ctrl.state(), RecoveryVaultState::Recovered);
+        // Terminal mutual exclusion: cannot withdraw after Recovered
+        assert!(ctrl.complete_withdraw(2000).is_err());
     }
 }

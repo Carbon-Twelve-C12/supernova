@@ -39,6 +39,9 @@ SPECS=(
   "NodeShutdownAndMEV"
   "NodeLifecyclePeerIdentity"
   "NodeStorageIntegrity"
+  "ConsensusForkChoice"
+  "MonetarySupplyConservation"
+  "RecoveryVault"
 )
 
 # Mutation configs that MUST fail (exit 12 = invariant violation, 13 = liveness violation)
@@ -54,6 +57,9 @@ MUTATIONS=(
   "NodeShutdownAndMEV:NodeShutdownAndMEVBroken.cfg:12"
   "NodeLifecyclePeerIdentity:NodeLifecyclePeerIdentityBroken.cfg:12"
   "NodeStorageIntegrity:NodeStorageIntegrityBroken.cfg:12"
+  "ConsensusForkChoice:ConsensusForkChoiceBroken.cfg:12"
+  "MonetarySupplyConservation:MonetarySupplyConservationBroken.cfg:12"
+  "RecoveryVault:RecoveryVaultBroken.cfg:12"
 )
 
 FAILURES=0

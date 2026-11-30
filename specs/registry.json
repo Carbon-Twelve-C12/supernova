@@ -3,21 +3,21 @@
   "version": "1.0.0",
   "tool": "everystate",
   "tool_repo": "https://github.com/mattzcarey/everystate",
-  "audited_at": "2026-11-29",
+  "audited_at": "2026-11-30",
   "summary": {
-    "total_state_machines": 82,
+    "total_state_machines": 85,
     "by_crate": {
-      "supernova-core": 27,
+      "supernova-core": 30,
       "node": 36,
       "wallet": 8,
       "miner": 5,
       "cli": 2,
       "green-verification": 4
     },
-    "specs_verified": 10,
-    "broken_mutations_proven": 11,
-    "conformance_traces_verified": 10,
-    "verified": 20
+    "specs_verified": 13,
+    "broken_mutations_proven": 14,
+    "conformance_traces_verified": 13,
+    "verified": 23
   },
   "state_machines": [
     {
@@ -1059,6 +1059,73 @@
       "severity": "P2",
       "status": "cataloged",
       "defect": "Public HashSet and balance fields permit callers to revert Used -> Unused or bypass conservation checks."
+    },
+    {
+      "id": "SM-CORE-28",
+      "crate": "supernova-core",
+      "symbol": "SecureForkResolver / DifficultyAdjustment / TimestampValidator",
+      "file": "supernova-core/src/consensus/secure_fork_resolution.rs",
+      "lines": "96-140",
+      "category": "consensus-fork-choice",
+      "severity": "P0",
+      "status": "verified-and-hardened",
+      "spec": "specs/ConsensusForkChoice.tla",
+      "verified_cfg": "specs/ConsensusForkChoice.cfg",
+      "broken_cfgs": [
+        "specs/ConsensusForkChoiceBroken.cfg"
+      ],
+      "invariants": [
+        "HeaviestWorkWins",
+        "NoUnboundedReorg",
+        "DifficultyWithinBounds",
+        "TimestampsMonotonicMTP"
+      ],
+      "defect": "Longest-height-only chain selection allows low-difficulty attacker forks to displace heavier SHA3-512 work chains; unclamped difficulty or unchecked MTP allows time-warp attacks."
+    },
+    {
+      "id": "SM-CORE-29",
+      "crate": "supernova-core",
+      "symbol": "block_subsidy / TREASURY_ALLOCATION_PERCENT / UTXO Conservation",
+      "file": "supernova-core/src/types/units.rs",
+      "lines": "48-57",
+      "category": "monetary-conservation",
+      "severity": "P0",
+      "status": "verified-and-hardened",
+      "spec": "specs/MonetarySupplyConservation.tla",
+      "verified_cfg": "specs/MonetarySupplyConservation.cfg",
+      "broken_cfgs": [
+        "specs/MonetarySupplyConservationBroken.cfg"
+      ],
+      "invariants": [
+        "HardCapNeverExceeded",
+        "ZeroNonMinerIssuance",
+        "CoinbaseMaturityEnforced",
+        "NoUtxoDoubleSpend",
+        "ValueConservedInSpends"
+      ],
+      "defect": "Unchecked halving cap, non-zero treasury allocation, or missing 100-block coinbase maturity could violate the 42M fair-launch supply ceiling or enable premature coinbase spending."
+    },
+    {
+      "id": "SM-CORE-30",
+      "crate": "supernova-core",
+      "symbol": "RecoveryVaultController / OutputDescriptor (v3 Timelocked Recovery Vault)",
+      "file": "supernova-core/src/types/witness_program.rs",
+      "lines": "350-650",
+      "category": "vault-lifecycle",
+      "severity": "P0",
+      "status": "verified-and-hardened",
+      "spec": "specs/RecoveryVault.tla",
+      "verified_cfg": "specs/RecoveryVault.cfg",
+      "broken_cfgs": [
+        "specs/RecoveryVaultBroken.cfg"
+      ],
+      "invariants": [
+        "HotNeverSpendsBeforeDelay",
+        "MutualExclusionTerminal",
+        "RecoveryKeyImmutable",
+        "TerminalImpliesRecorded"
+      ],
+      "defect": "Omitting timelock height enforcement on hot-key withdrawal or allowing key substitution would allow a stolen/coerced hot key to drain funds before the offline SLH-DSA recovery key can sweep."
     }
   ]
 }

@@ -493,7 +493,78 @@ impl Transaction {
         &self,
         get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> Result<(), TransactionError> {
+        self.verify_authorization_at_height(0, get_prevout)
+    }
+
+    /// Height-aware consensus authorization supporting:
+    /// - Legacy 32-byte pubkey hash outputs,
+    /// - Versioned `v0` (ML-DSA-65), `v1` (ML-DSA-87), `v2` (SLH-DSA-256s Cold Vault),
+    ///   and `v4..v15` soft-fork outputs, AND
+    /// - **`v3` Timelocked Recovery Vaults** (`OP_VAULT`-style: per-input
+    ///   `VaultSpendWitness` in `input.witness()[0]`, allowing 0-delay SLH-DSA
+    ///   recovery sweeps OR timelocked hot-key spends once `current_height >= unlock_height`).
+    pub fn verify_authorization_at_height(
+        &self,
+        current_height: u64,
+        get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
+    ) -> Result<(), TransactionError> {
         if self.is_coinbase() {
+            return Ok(());
+        }
+
+        let message = self.signature_hash();
+
+        // Check if every input spends a v3 Timelocked Recovery Vault via per-input VaultSpendWitness.
+        let mut has_non_vault_inputs = false;
+        let mut prevouts = Vec::with_capacity(self.inputs.len());
+        for (i, input) in self.inputs.iter().enumerate() {
+            let prevout = get_prevout(&input.prev_tx_hash, input.prev_output_index)
+                .ok_or_else(|| {
+                    TransactionError::InvalidInput(format!(
+                        "previous output missing for input {}",
+                        i
+                    ))
+                })?;
+            let is_v3_vault = crate::types::witness_program::OutputDescriptor::from_script_pubkey(
+                &prevout.pub_key_script,
+            )
+            .map(|d| d.version == crate::types::witness_program::WitnessVersion::V3RecoveryVault)
+            .unwrap_or(false);
+
+            if is_v3_vault {
+                let raw_witness = input.witness.first().ok_or_else(|| {
+                    TransactionError::InvalidSignature(format!(
+                        "input {} spends a v3 Recovery Vault without a VaultSpendWitness",
+                        i
+                    ))
+                })?;
+                let vault_witness =
+                    crate::types::witness_program::VaultSpendWitness::decode(raw_witness).map_err(
+                        |e| {
+                            TransactionError::InvalidSignature(format!(
+                                "input {} has malformed VaultSpendWitness: {}",
+                                i, e
+                            ))
+                        },
+                    )?;
+                let desc = crate::types::witness_program::OutputDescriptor::from_script_pubkey(
+                    &prevout.pub_key_script,
+                )
+                .map_err(|e| TransactionError::InvalidOutput(e.to_string()))?;
+                desc.verify_v3_vault_spend(&message, &vault_witness, current_height)
+                    .map_err(|e| {
+                        TransactionError::InvalidSignature(format!(
+                            "input {} failed v3 Recovery Vault authorization: {}",
+                            i, e
+                        ))
+                    })?;
+            } else {
+                has_non_vault_inputs = true;
+            }
+            prevouts.push((is_v3_vault, prevout));
+        }
+
+        if !has_non_vault_inputs {
             return Ok(());
         }
 
@@ -502,7 +573,6 @@ impl Transaction {
         })?;
 
         // (1) Cryptographic verification over the canonical sighash.
-        let message = self.signature_hash();
         let crypto_ok = match sig.scheme {
             SignatureSchemeType::Dilithium
             | SignatureSchemeType::Falcon
@@ -553,19 +623,12 @@ impl Transaction {
             return Err(TransactionError::SignatureVerificationFailed);
         }
 
-        // (2) Bind the signing key to every spent output (fail-closed).
-        // Supports BOTH legacy raw 32-byte pubkey_hash scripts AND forward-compatible
-        // Versioned Output Descriptors (v0 ML-DSA-65, v1 ML-DSA-87, v2 SLH-DSA Cold Vault,
-        // v4..v15 reserved soft-fork slots) with strict anti-downgrade scheme enforcement.
+        // (2) Bind the signing key to every non-vault spent output (fail-closed).
         let commitment = pubkey_commitment(&sig.public_key);
-        for (i, input) in self.inputs.iter().enumerate() {
-            let prevout = get_prevout(&input.prev_tx_hash, input.prev_output_index)
-                .ok_or_else(|| {
-                    TransactionError::InvalidInput(format!(
-                        "previous output missing for input {}",
-                        i
-                    ))
-                })?;
+        for (i, (is_v3_vault, prevout)) in prevouts.iter().enumerate() {
+            if *is_v3_vault {
+                continue;
+            }
             if prevout.pub_key_script.len() == 32 {
                 if prevout.pub_key_script != commitment {
                     return Err(TransactionError::InvalidSignature(format!(

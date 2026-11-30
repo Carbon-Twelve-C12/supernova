@@ -48,6 +48,9 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
 | [`specs/NodeShutdownAndMEV.tla`](specs/NodeShutdownAndMEV.tla) | `node/src/shutdown.rs`, `node/src/mempool/mev_protection.rs` | `ShutdownPhaseMonotonic`, `EarlyRevealPreservesCommitment` |
 | [`specs/NodeLifecyclePeerIdentity.tla`](specs/NodeLifecyclePeerIdentity.tla) | `node/src/metrics/collector.rs`, `node/src/network/{peer,identity_verification}.rs` | `NoMetricsStopDeadlock`, `BanStateConsistent`, `FailedChallengeConsumed`, `NoLockOrderInversion`, `CollectorStoppingExits` |
 | [`specs/NodeStorageIntegrity.tla`](specs/NodeStorageIntegrity.tla) | `node/src/storage/{utxo_cache,persistence,atomic_utxo_set}.rs` | `NoLostDirtyOnSaveError`, `GenesisImmutable`, `WalSurvivesLoad` |
+| [`specs/ConsensusForkChoice.tla`](specs/ConsensusForkChoice.tla) | `supernova-core/src/consensus/{secure_fork_resolution,difficulty,timestamp_validation}.rs` | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` |
+| [`specs/MonetarySupplyConservation.tla`](specs/MonetarySupplyConservation.tla) | `supernova-core/src/types/{units,transaction}.rs`, `supernova-core/src/governance/treasury.rs`, `node/src/mining/coinbase.rs` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` |
+| [`specs/RecoveryVault.tla`](specs/RecoveryVault.tla) | `supernova-core/src/types/witness_program.rs` (`v3` Timelocked Recovery Vault) | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` |
 
 ---
 

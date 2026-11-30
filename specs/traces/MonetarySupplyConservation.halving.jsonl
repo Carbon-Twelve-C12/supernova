@@ -1,0 +1,9 @@
+{"state":{"height":0,"totalMinted":0,"treasuryMinted":0,"coinbaseHeight":0,"coinbaseState":"None","spendCount":0,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":1,"totalMinted":4,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Immature","spendCount":0,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":2,"totalMinted":8,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Immature","spendCount":0,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":3,"totalMinted":10,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Mature","spendCount":0,"immatureSpent":false,"inflationDetected":false}}
+{"action":"SpendCoinbase","state":{"height":3,"totalMinted":10,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Spent","spendCount":1,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":4,"totalMinted":12,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Spent","spendCount":1,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":5,"totalMinted":13,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Spent","spendCount":1,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":6,"totalMinted":14,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Spent","spendCount":1,"immatureSpent":false,"inflationDetected":false}}
+{"action":"MineBlock","state":{"height":7,"totalMinted":14,"treasuryMinted":0,"coinbaseHeight":1,"coinbaseState":"Spent","spendCount":1,"immatureSpent":false,"inflationDetected":false}}

@@ -1,0 +1,5 @@
+{"state":{"vaultState":"Vaulted","height":0,"unlockHeight":0,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"AdvanceBlock","state":{"vaultState":"Vaulted","height":1,"unlockHeight":0,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"BeginUnvault","state":{"vaultState":"Unvaulting","height":1,"unlockHeight":3,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"AdvanceBlock","state":{"vaultState":"Unvaulting","height":2,"unlockHeight":3,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"EmergencyRecover","state":{"vaultState":"Recovered","height":2,"unlockHeight":3,"withdrawn":false,"recovered":true,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
