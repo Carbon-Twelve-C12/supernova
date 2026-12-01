@@ -11,7 +11,7 @@ Post-quantum digital signatures are **50× to 465× larger** than Bitcoin's 64-b
 Supernova solves this **without introducing Layer-1 ZK soundness risk or high validator hardware barriers** through three coupled mechanisms:
 
 1. **SegWit Witness Separation + 4:1 Witness Weight Discount (`16,000,000 WU` blocks, `150 s` cadence):** Achieves **18.35 sustained L1 TPS** for `v0` (`ML-DSA-65`) and **13.72 sustained L1 TPS** for `v1` (`ML-DSA-87`, NIST Level 5) — **2.0× to 2.6× Bitcoin's L1 throughput** while providing full post-quantum security from block 0.
-2. **Archival Witness Pruning (`prune_witnesses()`):** Because **97.5% to 99.5%** of every Supernova transaction resides in segregated witness data, pruning deeply confirmed witnesses reduces long-term archival storage to **137 bytes/tx** — keeping full verification runnable on consumer hardware (e.g., an 8–16 GB Intel NUC).
+2. **Archival Witness Pruning (`prune_witnesses()`):** Because **97.5% to 99.5%** of every Supernova transaction resides in segregated witness data, pruning deeply confirmed witnesses reduces long-term archival storage to **137 bytes/tx** — keeping full verification runnable on commodity consumer hardware (8–16 GB RAM, 1 TB SSD).
 3. **Sub-Second Layer-2 Scaling (Quantum Lightning):** Payment channels settle peer-to-peer in **< 500 ms** with **10,000–100,000+ TPS** horizontal network throughput, reserving Layer-1 for sovereign settlement, channel opening/closing, atomic swaps, and `v2`/`v3` cold vault sweeps.
 
 ---
@@ -47,7 +47,7 @@ Supernova solves this **without introducing Layer-1 ZK soundness risk or high va
 
 Modern CPUs verify pure-Rust `fips204` (`ML-DSA`) and `fips205` (`SLH-DSA`) signatures in parallel across independent transaction inputs:
 
-| Workload (Full `16M WU` Block) | Single-Core Verify Time | 8-Core Intel NUC Parallel Verify | Unpruned Full-Block Wire Size | Pruned Archival Size (`prune_witnesses()`) |
+| Workload (Full `16M WU` Block) | Single-Core Verify Time | 8-Core Consumer CPU Parallel Verify | Unpruned Full-Block Wire Size | Pruned Archival Size (`prune_witnesses()`) |
 |---|---|---|---|---|
 | 2,752 × `v0` (`ML-DSA-65`) | ~0.55 s | **~0.09 s** | ~14.87 MB | **~0.38 MB** (97.5% saved) |
 | 2,058 × `v1` (`ML-DSA-87`) | ~0.68 s | **~0.11 s** | ~15.15 MB | **~0.28 MB** (98.1% saved) |
@@ -89,13 +89,13 @@ Supernova uses pure Nakamoto Proof-of-Work probabilistic finality (formally veri
 | **Survives Lattice Breakthrough?** | **Yes** (`v2`/`v3` hash-only `SLH-DSA`) | N/A (broken by ECC Shor first) | N/A (broken by ECC Shor first) | N/A (broken by ECC Shor first) | **No** (100% module-lattice dependent) | STARKs yes; v1 Cheetah sigs no |
 | **P2P Transport Security** | **Hybrid X25519 + ML-KEM-1024 (L5)** | Classical BIP324 | Classical Noise/devp2p | Classical QUIC/TLS | ML-KEM P2P | Classical libp2p |
 | **Governance / Immutability** | **Bitcoin-style hard/soft forks (no sudo)** | Bitcoin-style (no sudo) | Social/client PoS | Validator cluster upgrades | **Substrate forkless Wasm upgrades** | Bitcoin-style forks |
-| **Full-Node Hardware Req.** | **Consumer PC / Intel NUC (8 GB RAM, 1 TB SSD)** | Consumer PC / Raspberry Pi | 16–32 GB RAM, 2 TB NVMe | **256–512 GB RAM, 32+ cores, 10 Gbps** | Mid-range server / GPU miner | High-RAM CPU / GPU prover |
+| **Full-Node Hardware Req.** | **Commodity Consumer PC (8 GB RAM, 1 TB SSD)** | Consumer PC / Raspberry Pi | 16–32 GB RAM, 2 TB NVMe | **256–512 GB RAM, 32+ cores, 10 Gbps** | Mid-range server / GPU miner | High-RAM CPU / GPU prover |
 | **Formal Verification** | **40/40 executable `everystate` TLA+ checks** | Informal / partial specs | Beacon-chain partial specs | Audits / fuzzing | Audits / testing | STARK math / testing |
 
 ---
 
 ## 6. Key Engineering Trade-Offs (Honest Positioning)
 
-1. **Why Supernova doesn't chase Solana's 1,500 L1 TPS:** Achieving 1,500+ L1 TPS forces 256–512 GB RAM datacenter validators and sacrifices permissionless home verification. A sovereign multi-decade store of value must remain verifiable on a \$500 Intel NUC. Supernova instead delivers **2×–2.6× Bitcoin's L1 capacity** with full NIST post-quantum signatures and delegates retail speed to **Quantum Lightning (< 500 ms)**.
+1. **Why Supernova doesn't chase Solana's 1,500 L1 TPS:** Achieving 1,500+ L1 TPS forces 256–512 GB RAM datacenter validators and sacrifices permissionless home verification. A sovereign multi-decade store of value must remain verifiable on commodity consumer hardware (8 GB RAM, 1 TB SSD). Supernova instead delivers **2×–2.6× Bitcoin's L1 capacity** with full NIST post-quantum signatures and delegates retail speed to **Quantum Lightning (< 500 ms)**.
 2. **Why Supernova chooses SegWit Pruning over L1 Plonky2 Aggregation at Genesis (vs. Quantus):** Quantus's ~430 TPS via Plonky2 aggregation is impressive, but embedding recursive ZK circuits inside Layer-1 consensus introduces ZK soundness-bug risk (historically the #1 source of catastrophic inflation bugs) alongside Substrate's forkless runtime-upgrade surface. Supernova keeps Layer-1 maximally conservative (`SHA3-512` + `ML-DSA` + `SLH-DSA` + `16M WU` SegWit pruning) while reserving **`v4`–`v15` witness slots** so audited STARK witness aggregation can be added later as an opt-in soft fork once battle-tested.
 3. **Why Supernova beats Bitcoin, Ethereum, Solana, and Nockchain on Cryptographic Longevity:** All four rely on elliptic curves (`secp256k1`, `Ed25519`, `BLS12-381`, `Cheetah`) vulnerable to Shor's algorithm. Supernova eliminates elliptic-curve spend authority from block 0 and — in direct response to **CIRG Statement #1 (Nov 2026)** on structured-lattice cryptanalysis — pairs **NIST Level 5 `ML-KEM-1024` / `ML-DSA-87`** with **zero-lattice `SLH-DSA-SHAKE-256s` cold and recovery vaults**.

@@ -19,7 +19,7 @@ Modern digital stores of value face a converging, dual-horizon cryptographic cri
 3. **Native `v3` Timelocked Recovery Vaults (`OP_VAULT`-Style Anti-Coercion & AI-Agent-Safe Custody):** Opt-in UTXO vaults pairing consensus-enforced timelocked `ML-DSA` hot spends with **0-block-delay offline `SLH-DSA-SHAKE-256s` emergency recovery sweeps** — protecting against hot-key theft, physical coercion, and compromised autonomous AI agents without weakening base UTXO finality.
 4. **Trustless 1-Click BTC → NOVA Atomic Swaps & Post-Quantum Lightning:** A non-custodial SHA-256 HTLC Liquidity Router enabling Bitcoin holders to migrate directly into post-quantum `v2`/`v3` vaults with zero bridge custodians, alongside sub-second (`< 500 ms`) post-quantum Lightning payment channels (`10,000–100,000+ TPS`).
 5. **Fair-Launch Monetary Hard Cap & Zero-Tax Green Accountability:** Strict **42,000,000 NOVA** maximum supply (`50 NOVA` initial subsidy, halving every `420,000` blocks at a `150 s` cadence), **0% premine, 0% foundation reserve, and 0% mandatory protocol tax** (100% of block rewards go directly to miners), paired with bonded `ML-DSA` green oracle committees verifying voluntary Renewable Energy Certificates (RECs) and carbon-offset retirements.
-6. **40/40 Executable TLA+ Formal Verification & Panic-Free Rust (`ADR-0009`):** Machine-checked invariants across **85 cataloged state machines** via zero-Java `everystate` TLA+ models, broken-mutation proofs, and Rust execution conformance traces, complemented by reproducible release builds and a `2026-07-28` spec-compliant non-custodial Model Context Protocol server (`supernova-mcp`).
+6. **40/40 Executable TLA+ Formal Verification, Panic-Free Rust (`ADR-0009`) & Agent Interoperability:** Machine-checked invariants across **85 cataloged state machines** via zero-Java `everystate` TLA+ models, broken-mutation proofs, and Rust execution conformance traces, complemented by deterministic reproducible release builds and a non-custodial Model Context Protocol server (`supernova-mcp`) for AI-agent chain inspection and node/miner operations.
 
 ---
 
@@ -204,7 +204,7 @@ Supernova catalogs **85 state machines** across core consensus, cryptography, Li
 Both `supernova-core` and `supernova-node` strictly deny `clippy::unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, and `unimplemented` outside tests — preventing remote crash-DoS vulnerabilities from malformed network frames or blocks. Release binaries follow [`docs/REPRODUCIBLE_BUILDS.md`](./REPRODUCIBLE_BUILDS.md) so any independent operator can verify SHA-256 equivalence against source.
 
 ### 8.3 Non-Custodial Model Context Protocol Server (`supernova-mcp`)
-Supernova ships an official **`2026-07-28` MCP spec-compliant** server (`mcp/`, `@supernova/mcp-server`) exposing **12 read-only, annotated, schema-validated tools**, **3 resources**, and **3 guided workflow prompts** over both local `stdio` and optional stateless `Streamable HTTP`. AI assistants can inspect live chain state, decode `v3` Recovery Vault timelocks, plan BTC → NOVA swaps, audit `specs/registry.json`, and generate hardened `node.toml`/`miner.toml` configs with **zero access to private keys or signing RPCs**.
+Supernova ships an official non-custodial MCP server (`mcp/`, `@supernova/mcp-server`) exposing **12 read-only, annotated, schema-validated tools**, **3 resources**, and **3 guided workflow prompts** over both local `stdio` and optional stateless `Streamable HTTP`. AI assistants can inspect live chain state, decode `v3` Recovery Vault timelocks, plan BTC → NOVA swaps, audit `specs/registry.json`, and generate hardened `node.toml`/`miner.toml` configs with **zero access to private keys or signing RPCs**.
 
 ---
 
@@ -232,7 +232,7 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 | **Zero-Lattice Cold Vault** | **Yes (`v2`/`v3` SLH-DSA-256s)** | No | No | No | No | No (v1) |
 | **P2P Transport** | **Hybrid X25519 + ML-KEM-1024 (L5)** | Classical BIP324 | Classical | Classical | ML-KEM P2P | Classical libp2p |
 | **Upgrade Governance** | **Bitcoin-style forks (zero sudo)** | Bitcoin-style | Social PoS | Cluster upgrades | Substrate forkless Wasm | Bitcoin-style forks |
-| **Home Full-Node Viable?** | **Yes (Intel NUC, 8 GB RAM)** | Yes | Mid-range PC | No (256–512 GB RAM) | Mid-range / GPU | High-RAM / GPU |
+| **Home Full-Node Viable?** | **Yes (commodity 8-core PC, 8 GB RAM)** | Yes | Mid-range PC | No (256–512 GB RAM) | Mid-range / GPU | High-RAM / GPU |
 | **Formal Verification** | **40/40 `everystate` TLA+ checks** | Partial | Partial | Audits | Audits | STARK math |
 
 ---
@@ -254,4 +254,3 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 7. NIST, *FIPS 205: Stateless Hash-Based Digital Signature Standard (SLH-DSA)*, 2024.
 8. Cryptography Incident Review Group (CIRG), *Statement #1: Initial Assessment of Anthropic's Findings on Lattice Cryptography*, https://cirg.org/statements/1/, Nov 30, 2026.
 9. Anthropic, *Formal Math — Lattice Cryptography Papers & Lean 4 Formalizations*, https://github.com/anthropics/formal-math/tree/main/lattices, Nov 2026.
-10. Model Context Protocol Specification (`2026-07-28`), https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro.
