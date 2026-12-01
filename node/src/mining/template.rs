@@ -3,6 +3,7 @@
 
 use supernova_core::types::block::Block;
 use supernova_core::types::transaction::Transaction;
+use supernova_core::types::weight::MAX_BLOCK_WEIGHT;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
@@ -86,16 +87,48 @@ impl BlockTemplate {
 
         drop(chain); // Release lock
         
-        // Get transactions from mempool
-        let mempool_txs = mempool.get_all_transactions();
-        
-        // Take first 100 transactions (simple selection for now)
-        let selected_txs: Vec<Transaction> = mempool_txs.into_iter().take(100).collect();
-        
-        // Calculate total fees (simplified - in production would track fees properly)
-        let total_fees: u64 = 0; // Placeholder - proper fee calculation needed
-        
-        // Build coinbase transaction
+        // Gather mempool transactions, rank by fee-per-weight descending, and
+        // pack up to MAX_BLOCK_WEIGHT (16,000,000 WU) minus coinbase/header reserve.
+        const COINBASE_WEIGHT_RESERVE: u64 = 4_000;
+        let max_tx_weight = MAX_BLOCK_WEIGHT.saturating_sub(COINBASE_WEIGHT_RESERVE);
+
+        let mut candidates: Vec<(Transaction, u64, u64)> = mempool
+            .get_all_transactions()
+            .into_iter()
+            .map(|tx| {
+                let fee = mempool.get_transaction_fee(&tx.hash()).unwrap_or(0);
+                let weight = tx.weight().value().max(1);
+                (tx, fee, weight)
+            })
+            .collect();
+
+        // Integer cross-multiplication fee-rate sort (zero float drift):
+        // tx_a precedes tx_b iff fee_a / weight_a > fee_b / weight_b.
+        candidates.sort_by(|a, b| {
+            let lhs = (b.1 as u128).saturating_mul(a.2 as u128);
+            let rhs = (a.1 as u128).saturating_mul(b.2 as u128);
+            lhs.cmp(&rhs)
+        });
+
+        let mut selected_txs = Vec::new();
+        let mut cumulative_weight: u64 = 0;
+        let mut total_fees: u64 = 0;
+
+        for (tx, fee, weight) in candidates {
+            let next_weight = match cumulative_weight.checked_add(weight) {
+                Some(w) if w <= max_tx_weight => w,
+                _ => continue,
+            };
+            let next_fees = match total_fees.checked_add(fee) {
+                Some(f) => f,
+                None => continue,
+            };
+            cumulative_weight = next_weight;
+            total_fees = next_fees;
+            selected_txs.push(tx);
+        }
+
+        // Build coinbase transaction (100% of block subsidy + real mempool fees to miner)
         let coinbase = build_coinbase_transaction(
             height,
             reward_address,

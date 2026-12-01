@@ -55,7 +55,8 @@ duplicate_cache_size = 2000
 duplicate_cache_ttl = 120
 heartbeat_interval = 10
 validation_mode = "Strict"
-max_transmit_size = 4194304
+# 16 MiB Gossipsub ceiling supports full 16,000,000 WU SegWit post-quantum blocks
+max_transmit_size = 16777216
 explicit_relays = 3
 
 [storage]
@@ -101,7 +102,8 @@ api_keys = []
 # Disable Swagger UI on public mainnet nodes by default.
 enable_docs = false
 detailed_logging = false
-max_json_payload_size = 5
+# 36 MiB JSON body cap accommodates hex-encoded full 16 MiB SegWit PQ blocks on submitblock
+max_json_payload_size = 36
 request_timeout = 30
 
 [testnet]

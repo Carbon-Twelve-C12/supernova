@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Supernova Fair-Launch Mainnet Genesis Ceremony Helper
+#
+# Cryptographically anchors Mainnet Block 0 to a live/future Bitcoin mainnet
+# block hash (proving zero pre-mining occurred prior to the announced launch time).
+#
+# Usage:
+#   # Dry-run / staging ceremony with explicit Bitcoin anchor:
+#   ./scripts/genesis-ceremony.sh \
+#     --btc-height 940000 \
+#     --btc-hash 0000000000000000000... \
+#     --timestamp 1797000000
+#
+#   # Launch-day mode: fetch the latest Bitcoin mainnet block tip live from mempool.space:
+#   ./scripts/genesis-ceremony.sh --fetch-btc-anchor
+#
+# Optional flags:
+#   --bits 0x1d00ffff     Override initial mainnet genesis difficulty bits
+#   --headline "..."      Append an optional same-day public news headline
+#   --docker              Run cargo inside cached supernova-dev:rust1.90 Docker image
+
+set -euo pipefail
+
+BTC_HEIGHT=""
+BTC_HASH=""
+TIMESTAMP=""
+BITS="0x1d00ffff"
+HEADLINE=""
+FETCH_BTC=0
+USE_DOCKER=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --btc-height)
+      BTC_HEIGHT="${2:?Missing value for --btc-height}"
+      shift 2
+      ;;
+    --btc-hash)
+      BTC_HASH="${2:?Missing value for --btc-hash}"
+      shift 2
+      ;;
+    --timestamp)
+      TIMESTAMP="${2:?Missing value for --timestamp}"
+      shift 2
+      ;;
+    --bits)
+      BITS="${2:?Missing value for --bits}"
+      shift 2
+      ;;
+    --headline)
+      HEADLINE="${2:?Missing value for --headline}"
+      shift 2
+      ;;
+    --fetch-btc-anchor)
+      FETCH_BTC=1
+      shift
+      ;;
+    --docker)
+      USE_DOCKER=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,22p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$FETCH_BTC" -eq 1 ]]; then
+  echo "Fetching live Bitcoin mainnet tip anchor from mempool.space..."
+  BTC_HEIGHT="$(curl -fsSL https://mempool.space/api/blocks/tip/height)"
+  BTC_HASH="$(curl -fsSL https://mempool.space/api/blocks/tip/hash)"
+fi
+
+if [[ -z "$BTC_HEIGHT" || -z "$BTC_HASH" ]]; then
+  echo "Error: Provide --btc-height and --btc-hash, or pass --fetch-btc-anchor." >&2
+  exit 2
+fi
+
+if ! [[ "$BTC_HEIGHT" =~ ^[0-9]+$ ]]; then
+  echo "Error: --btc-height must be a non-negative integer (got '$BTC_HEIGHT')." >&2
+  exit 2
+fi
+
+if ! [[ "$BTC_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  echo "Error: --btc-hash must be a 64-character hex Bitcoin block hash." >&2
+  exit 2
+fi
+
+if [[ -z "$TIMESTAMP" ]]; then
+  TIMESTAMP="$(date -u +%s)"
+fi
+
+DATE_UTC="$(date -u -r "$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date -u -d "@$TIMESTAMP" +"%Y-%m-%dT%H:%M:%SZ")"
+
+MESSAGE="Supernova Mainnet Fair Launch | BTC#${BTC_HEIGHT} ${BTC_HASH} | ${DATE_UTC} | 0% Premine"
+if [[ -n "$HEADLINE" ]]; then
+  MESSAGE="${MESSAGE} | ${HEADLINE}"
+fi
+
+echo "=================================================================="
+echo "  SUPERNOVA MAINNET FAIR-LAUNCH GENESIS CEREMONY"
+echo "=================================================================="
+echo "  UTC Timestamp    : ${TIMESTAMP} (${DATE_UTC})"
+echo "  Bitcoin Anchor   : Block #${BTC_HEIGHT}"
+echo "  Bitcoin Hash     : ${BTC_HASH}"
+echo "  Difficulty Bits  : ${BITS}"
+echo "  Coinbase Message : ${MESSAGE}"
+echo "=================================================================="
+echo
+
+if [[ -x "./scripts/verify-specs.sh" ]]; then
+  echo "[1/2] Running 40/40 everystate TLA+ formal verification suite..."
+  ./scripts/verify-specs.sh >/dev/null
+  echo "✓ All 40/40 formal proofs passed."
+  echo
+fi
+
+echo "[2/2] Mining deterministic mainnet genesis block..."
+if [[ "$USE_DOCKER" -eq 1 ]]; then
+  docker run --rm \
+    -v "$(pwd):/workspace" \
+    -v supernova_cargo_registry:/usr/local/cargo/registry \
+    -v supernova_cargo_git:/usr/local/cargo/git \
+    -v supernova_cargo_target:/workspace/target \
+    -w /workspace \
+    supernova-dev:rust1.90 \
+    cargo run --release --package supernova-node --bin mine_genesis -- \
+      --network mainnet \
+      --timestamp "$TIMESTAMP" \
+      --bits "$BITS" \
+      --message "$MESSAGE"
+else
+  cargo run --release --package supernova-node --bin mine_genesis -- \
+    --network mainnet \
+    --timestamp "$TIMESTAMP" \
+    --bits "$BITS" \
+    --message "$MESSAGE"
+fi
+
+echo
+echo "Next steps after locking constants into node/src/blockchain/genesis.rs:"
+echo "  1. Commit the locked constants and tag release v1.0.0"
+echo "  2. Build reproducible release binaries and publish SHA-256SUMS (docs/REPRODUCIBLE_BUILDS.md)"
+echo "  3. Start mainnet seed nodes and announce genesis hash publicly"

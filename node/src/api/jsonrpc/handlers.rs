@@ -987,93 +987,139 @@ async fn get_mining_info(
     }))
 }
 
-/// Get block template for mining
+/// Get block template for mining (BIP-22 + SegWit post-quantum extensions)
+///
+/// Accepts optional caller-supplied coinbase payout address so external mining
+/// pools and solo miners can direct block rewards straight to an offline cold
+/// vault without generating throwaway wallet keys on every poll:
+/// - `getblocktemplate [{"address": "nova1..."}]`
+/// - `getblocktemplate ["nova1..."]`
+/// - or `SUPERNOVA_COINBASE_ADDRESS` environment variable fallback.
 async fn get_block_template(
-    _params: Value,
+    params: Value,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
-    // Get wallet manager for reward address
-    let wallet_manager = node.wallet_manager();
-    let wallet = wallet_manager.read()
-        .map_err(|_| JsonRpcError {
+    // 1. Resolve optional caller-supplied payout address (avoids key spam on pool polls)
+    let explicit_address: Option<String> = match &params {
+        Value::Array(arr) => arr.first().and_then(|first| match first {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Object(map) => map
+                .get("address")
+                .or_else(|| map.get("payout_address"))
+                .or_else(|| map.get("coinbase_address"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }),
+        Value::Object(map) => map
+            .get("address")
+            .or_else(|| map.get("payout_address"))
+            .or_else(|| map.get("coinbase_address"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+    .or_else(|| {
+        std::env::var("SUPERNOVA_COINBASE_ADDRESS")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let reward_address = if let Some(addr) = explicit_address {
+        addr
+    } else {
+        let wallet_manager = node.wallet_manager();
+        let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
             code: -1,
             message: "Wallet lock poisoned".to_string(),
-        data: None,
+            data: None,
+        })?;
+        wallet
+            .generate_new_address(Some("mining_reward".to_string()))
+            .map_err(|e| JsonRpcError {
+                code: -1,
+                message: format!("Failed to generate reward address: {}", e),
+                data: None,
+            })?
+    };
+
+    let reward_addr = wallet::quantum_wallet::Address::from_str(&reward_address).map_err(|e| {
+        JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: format!("Invalid reward address '{}': {}", reward_address, e),
+            data: None,
+        }
     })?;
 
-    // Generate reward address (or use existing)
-    let reward_address = wallet.generate_new_address(Some("mining_reward".to_string()))
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Failed to generate reward address: {}", e),
-            data: None,
-        })?;
-    
-    let reward_addr = wallet::quantum_wallet::Address::from_str(&reward_address)
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Invalid reward address: {}", e),
-            data: None,
-        })?;
-    
-    // Generate treasury address
-    let treasury_address = wallet.generate_new_address(Some("environmental_treasury".to_string()))
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Failed to generate treasury address: {}", e),
-            data: None,
-        })?;
-    
-    let treasury_addr = wallet::quantum_wallet::Address::from_str(&treasury_address)
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Invalid treasury address: {}", e),
-            data: None,
-        })?;
-    
-    drop(wallet); // Release wallet lock
-    
-    // Generate block template
+    // Fair launch: 0% mandatory protocol tax, so treasury output is never emitted;
+    // reuse reward_addr without generating an extra unused wallet key.
     use crate::mining::template::BlockTemplate;
     let template = BlockTemplate::generate(
         node.chain_state(),
         node.mempool(),
         &reward_addr,
-        &treasury_addr,
-    ).map_err(|e| JsonRpcError {
+        &reward_addr,
+    )
+    .map_err(|e| JsonRpcError {
         code: -1,
         message: format!("Failed to generate template: {}", e),
         data: None,
     })?;
-    
-    // Format as JSON-RPC response
+
+    // Compute SegWit witness Merkle root commitment for pool/miner validation
+    let witness_merkle_root = template.to_block(0).calculate_witness_merkle_root();
+    let coinbase_hex = template
+        .transactions
+        .first()
+        .and_then(|cb| bincode::serialize(cb).ok())
+        .map(hex::encode)
+        .unwrap_or_default();
+
+    // Format as BIP-22 JSON-RPC response
     let mempool = node.mempool();
-    let transactions_json: Vec<Value> = template.transactions.iter().skip(1) // Skip coinbase
+    let transactions_json: Vec<Value> = template
+        .transactions
+        .iter()
+        .skip(1) // Skip coinbase
         .map(|tx| {
-        let txid = tx.hash();
-        // Report the real per-transaction fee the mempool tracks (fee_rate * size).
-        // External miners select/order by this field (BIP22); a hardcoded placeholder
-        // misleads them. Fall back to 0 when the tx is not (or no longer) in the pool.
-        let fee = mempool.get_transaction_fee(&txid).unwrap_or(0);
-        json!({
-            "data": hex::encode(bincode::serialize(tx).unwrap_or_default()),
-            "txid": hex::encode(txid),
-            "hash": hex::encode(txid),
+            let txid = tx.hash();
+            let wtxid = tx.wtxid();
+            let fee = mempool.get_transaction_fee(&txid).unwrap_or(0);
+            let weight = tx.weight().value();
+            json!({
+                "data": hex::encode(bincode::serialize(tx).unwrap_or_default()),
+                "txid": hex::encode(txid),
+                "hash": hex::encode(wtxid),
                 "fee": fee,
+                "weight": weight,
+            })
         })
-    }).collect();
+        .collect();
 
     Ok(json!({
         "version": template.version,
         "previousblockhash": hex::encode(template.previous_block_hash),
         "transactions": transactions_json,
         "coinbasevalue": template.coinbase_value,
+        "coinbasetxn": {
+            "data": coinbase_hex,
+        },
+        "totalfees": template.total_fees,
+        "payoutaddress": reward_address,
         "target": format!("{:08x}", template.bits),
         "mintime": template.timestamp,
         "curtime": template.timestamp,
         "bits": format!("{:08x}", template.bits),
         "height": template.height,
         "merkleroot": hex::encode(template.merkle_root),
+        "default_witness_commitment": hex::encode(witness_merkle_root),
+        "weightlimit": supernova_core::types::weight::MAX_BLOCK_WEIGHT,
+        "sizelimit": 16_777_216u64,
+        "rules": ["segwit", "pq-descriptors-v0-v3"],
+        "capabilities": ["proposal"],
     }))
 }
 
