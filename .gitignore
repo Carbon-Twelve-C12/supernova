@@ -63,6 +63,8 @@ SECURITY_REMEDIATION_PROGRESS.md
 # Documentation
 docs/investor/
 docs/*whitepaper*
+!docs/supernova_whitepaper_v2.md
+!docs/supernova_whitepaper_v2.0.pdf
 docs/*executive_summary*
 convert_whitepaper_*.py
 deployment/*GUIDE*

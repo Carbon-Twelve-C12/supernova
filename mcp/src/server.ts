@@ -841,7 +841,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
           .boolean()
           .optional()
           .default(true)
-          .describe('Enable Hybrid X25519 + ML-KEM-768 P2P encryption'),
+          .describe('Enable Hybrid X25519 + ML-KEM-1024 (NIST Level 5) P2P encryption'),
         maxPeers: z.number().int().min(4).max(512).optional().default(64),
       },
       outputSchema: GeneratedConfigOutputSchema.shape,

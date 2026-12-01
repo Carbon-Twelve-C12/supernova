@@ -113,7 +113,7 @@ export function generateNodeConfig(input: NodeConfigInput): GeneratedConfigBundl
     `network = "${input.network}"`,
     `listen_addr = "/ip4/0.0.0.0/tcp/${p2pPort}"`,
     `max_peers = ${maxPeers}`,
-    `enable_hybrid_pq_p2p = ${enableHybridPqP2p} # X25519 + NIST FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA`,
+    `enable_hybrid_pq_p2p = ${enableHybridPqP2p} # X25519 + NIST FIPS 203 ML-KEM-1024 (Level 5, k=4) + FIPS 204 ML-DSA-87`,
     `asn_diversity_enforcement = true`,
     ``,
     `[storage]`,

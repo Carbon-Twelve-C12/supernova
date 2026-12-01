@@ -1,16 +1,23 @@
 //! Key Encapsulation Mechanism (KEM) for post-quantum key exchange
 //!
 //! This module provides post-quantum secure key encapsulation using
-//! finalized NIST FIPS 203 ML-KEM-768 (pure Rust, zero unsafe).
+//! finalized NIST FIPS 203 **ML-KEM-1024** (NIST Level 5, module rank `k = 4`,
+//! pure Rust, zero unsafe) in alignment with CIRG Statement #1 recommendations
+//! to select maximum module rank alongside hybrid classical+PQ transport.
 
-use fips203::ml_kem_768;
+use fips203::{ml_kem_1024, ml_kem_768};
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// NIST FIPS 203 ML-KEM-768 wire sizes.
+/// NIST FIPS 203 ML-KEM-1024 (NIST Level 5, `k = 4`) canonical wire sizes.
+pub const ML_KEM_1024_EK_LEN: usize = ml_kem_1024::EK_LEN;
+pub const ML_KEM_1024_DK_LEN: usize = ml_kem_1024::DK_LEN;
+pub const ML_KEM_1024_CT_LEN: usize = ml_kem_1024::CT_LEN;
+
+/// Retained NIST FIPS 203 ML-KEM-768 wire size constants for backwards-compatible callers.
 pub const ML_KEM_768_EK_LEN: usize = ml_kem_768::EK_LEN;
 pub const ML_KEM_768_DK_LEN: usize = ml_kem_768::DK_LEN;
 pub const ML_KEM_768_CT_LEN: usize = ml_kem_768::CT_LEN;
@@ -71,9 +78,9 @@ impl std::fmt::Debug for KemKeyPair {
 }
 
 impl KemKeyPair {
-    /// Generate a new KEM key pair using finalized NIST FIPS 203 ML-KEM-768.
+    /// Generate a new KEM key pair using finalized NIST FIPS 203 ML-KEM-1024 (Level 5, `k = 4`).
     pub fn generate() -> Result<Self, KemError> {
-        let (ek, dk) = ml_kem_768::KG::try_keygen()
+        let (ek, dk) = ml_kem_1024::KG::try_keygen()
             .map_err(|e| KemError::KeyGenerationFailed(e.to_string()))?;
 
         Ok(Self {
@@ -82,10 +89,10 @@ impl KemKeyPair {
         })
     }
 
-    /// Deterministically generate an ML-KEM-768 key pair from two 32-byte seeds
+    /// Deterministically generate an ML-KEM-1024 key pair from two 32-byte seeds
     /// `(d, z)` per NIST FIPS 203 `ML-KEM.KeyGen_internal`.
     pub fn generate_from_seed(d: [u8; 32], z: [u8; 32]) -> Self {
-        let (ek, dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+        let (ek, dk) = ml_kem_1024::KG::keygen_from_seed(d, z);
         Self {
             public_key: ek.into_bytes().to_vec(),
             secret_key: dk.into_bytes().to_vec(),
@@ -103,22 +110,22 @@ impl KemKeyPair {
     }
 }
 
-/// Encapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-768.
+/// Encapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-1024 (Level 5).
 pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KemError> {
-    let ek_bytes: [u8; ML_KEM_768_EK_LEN] = public_key.try_into().map_err(|_| {
+    let ek_bytes: [u8; ML_KEM_1024_EK_LEN] = public_key.try_into().map_err(|_| {
         KemError::InvalidPublicKey(format!(
-            "Expected {} bytes, got {}",
-            ML_KEM_768_EK_LEN,
+            "Expected {} bytes (ML-KEM-1024), got {}",
+            ML_KEM_1024_EK_LEN,
             public_key.len()
         ))
     })?;
 
-    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes)
-        .map_err(|e| KemError::InvalidPublicKey(format!("Failed to parse ML-KEM-768 key: {}", e)))?;
+    let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_bytes)
+        .map_err(|e| KemError::InvalidPublicKey(format!("Failed to parse ML-KEM-1024 key: {}", e)))?;
 
     let (shared_secret, ciphertext) = ek
         .try_encaps()
-        .map_err(|e| KemError::KeyGenerationFailed(format!("ML-KEM-768 encaps failed: {}", e)))?;
+        .map_err(|e| KemError::KeyGenerationFailed(format!("ML-KEM-1024 encaps failed: {}", e)))?;
 
     Ok((
         ciphertext.into_bytes().to_vec(),
@@ -126,45 +133,45 @@ pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KemError> {
     ))
 }
 
-/// Decapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-768.
+/// Decapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-1024 (Level 5).
 pub fn decapsulate(secret_key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemError> {
-    let dk_bytes: [u8; ML_KEM_768_DK_LEN] = secret_key.try_into().map_err(|_| {
+    let dk_bytes: [u8; ML_KEM_1024_DK_LEN] = secret_key.try_into().map_err(|_| {
         KemError::InvalidSecretKey(format!(
-            "Invalid secret key size: expected {} bytes, got {}",
-            ML_KEM_768_DK_LEN,
+            "Invalid secret key size: expected {} bytes (ML-KEM-1024), got {}",
+            ML_KEM_1024_DK_LEN,
             secret_key.len()
         ))
     })?;
 
-    let ct_bytes: [u8; ML_KEM_768_CT_LEN] = ciphertext.try_into().map_err(|_| {
+    let ct_bytes: [u8; ML_KEM_1024_CT_LEN] = ciphertext.try_into().map_err(|_| {
         KemError::InvalidCiphertext(format!(
-            "Invalid ciphertext size: expected {} bytes, got {}",
-            ML_KEM_768_CT_LEN,
+            "Invalid ciphertext size: expected {} bytes (ML-KEM-1024), got {}",
+            ML_KEM_1024_CT_LEN,
             ciphertext.len()
         ))
     })?;
 
-    let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_bytes).map_err(|e| {
-        KemError::InvalidSecretKey(format!("Failed to parse ML-KEM-768 secret key: {}", e))
+    let dk = ml_kem_1024::DecapsKey::try_from_bytes(dk_bytes).map_err(|e| {
+        KemError::InvalidSecretKey(format!("Failed to parse ML-KEM-1024 secret key: {}", e))
     })?;
 
-    let ct = ml_kem_768::CipherText::try_from_bytes(ct_bytes).map_err(|e| {
-        KemError::InvalidCiphertext(format!("Failed to parse ML-KEM-768 ciphertext: {}", e))
+    let ct = ml_kem_1024::CipherText::try_from_bytes(ct_bytes).map_err(|e| {
+        KemError::InvalidCiphertext(format!("Failed to parse ML-KEM-1024 ciphertext: {}", e))
     })?;
 
     let shared_secret = dk
         .try_decaps(&ct)
-        .map_err(|e| KemError::DecapsulationFailed(format!("ML-KEM-768 decaps failed: {}", e)))?;
+        .map_err(|e| KemError::DecapsulationFailed(format!("ML-KEM-1024 decaps failed: {}", e)))?;
 
     Ok(shared_secret.into_bytes().to_vec())
 }
 
 /// Derive a 32-byte hybrid post-quantum P2P session key by combining a
-/// classical ECDH/Noise secret with a NIST FIPS 203 ML-KEM-768 shared secret
-/// and handshake transcript context via domain-separated SHA3-512.
+/// classical X25519 ECDH secret with a NIST FIPS 203 ML-KEM-1024 (Level 5, `k = 4`)
+/// shared secret and handshake transcript context via domain-separated SHA3-512.
 ///
-/// The resulting key remains confidential as long as *either* the classical
-/// key exchange *or* ML-KEM-768 remains unbroken (IND-CCA2 hybrid combiner).
+/// The resulting key remains confidential as long as *either* X25519 *or*
+/// ML-KEM-1024 remains unbroken (IND-CCA2 hybrid combiner).
 pub fn derive_hybrid_p2p_session_key(
     classical_secret: &[u8],
     ml_kem_secret: &[u8],
@@ -178,7 +185,7 @@ pub fn derive_hybrid_p2p_session_key(
         )));
     }
     let mut hasher = Sha3_512::new();
-    hasher.update(b"supernova-p2p-hybrid-x25519-mlkem768-v1");
+    hasher.update(b"supernova-p2p-hybrid-x25519-mlkem1024-v2");
     hasher.update((classical_secret.len() as u32).to_be_bytes());
     hasher.update(classical_secret);
     hasher.update((ml_kem_secret.len() as u32).to_be_bytes());
@@ -214,19 +221,19 @@ fn test_kem_debug_redacts_secret_key() {
 
 #[test]
 fn test_kem_key_generation() {
-    // SECURITY FIX (P0-001): Verify key generation produces valid Kyber-768 keys
+    // Verify key generation produces valid NIST FIPS 203 ML-KEM-1024 (Level 5) keys
     let keypair = KemKeyPair::generate().expect("Key generation should succeed");
 
-    // Verify key sizes match NIST FIPS 203 ML-KEM-768 specification
+    // Verify key sizes match NIST FIPS 203 ML-KEM-1024 specification (1568B ek, 3168B dk)
     assert_eq!(
         keypair.public_key.len(),
-        ML_KEM_768_EK_LEN,
-        "Public key size must match ML-KEM-768 specification"
+        ML_KEM_1024_EK_LEN,
+        "Public key size must match ML-KEM-1024 specification"
     );
     assert_eq!(
         keypair.secret_key.len(),
-        ML_KEM_768_DK_LEN,
-        "Secret key size must match ML-KEM-768 specification"
+        ML_KEM_1024_DK_LEN,
+        "Secret key size must match ML-KEM-1024 specification"
     );
 
     // Verify keys are not all zeros (were actually generated)
@@ -242,25 +249,25 @@ fn test_kem_key_generation() {
 
 #[test]
 fn test_kem_encapsulation_decapsulation() {
-    // SECURITY FIX (P0-001): Verify encapsulation/decapsulation works correctly
+    // Verify ML-KEM-1024 encapsulation/decapsulation works correctly
     let keypair = KemKeyPair::generate().expect("Key generation should succeed");
 
     // Encapsulate shared secret
     let (ciphertext, shared_secret1) = encapsulate(&keypair.public_key)
         .expect("Encapsulation should succeed");
 
-    // Verify ciphertext size
+    // Verify ciphertext size (1568 bytes for ML-KEM-1024)
     assert_eq!(
         ciphertext.len(),
-        ML_KEM_768_CT_LEN,
-        "Ciphertext size must match ML-KEM-768 specification"
+        ML_KEM_1024_CT_LEN,
+        "Ciphertext size must match ML-KEM-1024 specification"
     );
 
-    // Verify shared secret size (ML-KEM-768 produces 32 bytes)
+    // Verify shared secret size (ML-KEM-1024 produces 32 bytes)
     assert_eq!(
         shared_secret1.len(),
         ML_KEM_SHARED_SECRET_LEN,
-        "Shared secret size must match ML-KEM-768 specification"
+        "Shared secret size must match ML-KEM-1024 specification"
     );
 
     // Decapsulate shared secret

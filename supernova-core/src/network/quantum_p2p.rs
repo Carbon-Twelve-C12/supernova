@@ -115,15 +115,15 @@ impl QuantumP2PConfig {
         })
     }
 
-    /// Infallible deterministic constructor (NIST FIPS 204 ML-DSA-65 + FIPS 203 ML-KEM-768)
+    /// Infallible deterministic constructor (NIST FIPS 204 ML-DSA-87 + FIPS 203 ML-KEM-1024, Level 5)
     /// from a 32-byte seed. Useful for deterministic tests and panic-free fallback paths.
     pub fn from_seed(seed: [u8; 32]) -> Self {
         use crate::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel};
         use sha3::{Digest, Sha3_512};
 
-        let mldsa = MLDSAPrivateKey::from_seed(&seed, MLDSASecurityLevel::Level3);
+        let mldsa = MLDSAPrivateKey::from_seed(&seed, MLDSASecurityLevel::Level5);
         let mut h = Sha3_512::new();
-        h.update(b"supernova-p2p-kem-seed-v1");
+        h.update(b"supernova-p2p-kem1024-seed-v2");
         h.update(seed);
         let d = h.finalize();
         let mut kem_d = [0u8; 32];
@@ -134,7 +134,7 @@ impl QuantumP2PConfig {
 
         let params = QuantumParameters {
             scheme: QuantumScheme::Dilithium,
-            security_level: 3,
+            security_level: 5,
         };
         let mut sk_seed = [0u8; 64];
         sk_seed[..32].copy_from_slice(&seed);
@@ -559,13 +559,14 @@ fn x25519_diffie_hellman(secret_bytes: &[u8; 32], peer_public: &[u8; 32]) -> Res
     Ok(shared)
 }
 
-/// Initiator's first handshake message for Hybrid `X25519 + NIST FIPS 203 ML-KEM-768`
-/// authenticated with NIST FIPS 204 ML-DSA.
+/// Initiator's first handshake message for Hybrid `X25519 + NIST FIPS 203 ML-KEM-1024`
+/// (NIST Level 5, module rank `k = 4`) authenticated with NIST FIPS 204 ML-DSA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HybridHandshakeInit {
     pub protocol_version: u8,
     pub initiator_ephemeral_x25519_pk: [u8; 32],
-    pub initiator_ml_kem_768_ek: Vec<u8>,
+    #[serde(alias = "initiator_ml_kem_768_ek")]
+    pub initiator_ml_kem_1024_ek: Vec<u8>,
     pub initiator_mldsa_pk: Vec<u8>,
     pub security_level: u8,
     pub nonce: [u8; 16],
@@ -584,19 +585,20 @@ pub struct HybridHandshakePending {
     init_transcript: Vec<u8>,
 }
 
-/// Responder's reply completing Hybrid `X25519 + NIST FIPS 203 ML-KEM-768` key exchange.
+/// Responder's reply completing Hybrid `X25519 + NIST FIPS 203 ML-KEM-1024` key exchange.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HybridHandshakeResponse {
     pub protocol_version: u8,
     pub responder_ephemeral_x25519_pk: [u8; 32],
-    pub ml_kem_768_ciphertext: Vec<u8>,
+    #[serde(alias = "ml_kem_768_ciphertext")]
+    pub ml_kem_1024_ciphertext: Vec<u8>,
     pub responder_mldsa_pk: Vec<u8>,
     pub security_level: u8,
     pub nonce: [u8; 16],
     pub mldsa_signature: Vec<u8>,
 }
 
-/// Active forward-secret Hybrid `X25519 + ML-KEM-768` P2P session using
+/// Active forward-secret Hybrid `X25519 + ML-KEM-1024` (NIST Level 5) P2P session using
 /// directional ChaCha20-Poly1305 AEAD keys and monotonic sequence counters
 /// (defeating replay, reflection, and "Harvest Now, Decrypt Later" attacks).
 #[derive(Clone)]
@@ -756,9 +758,9 @@ impl QuantumP2PConfig {
         let signature = sign_quantum(&self.quantum_identity, &transcript)?;
 
         let init = HybridHandshakeInit {
-            protocol_version: 1,
+            protocol_version: 2,
             initiator_ephemeral_x25519_pk: x25519_pk,
-            initiator_ml_kem_768_ek: ephemeral_kem.public_key.clone(),
+            initiator_ml_kem_1024_ek: ephemeral_kem.public_key.clone(),
             initiator_mldsa_pk: self.quantum_identity.public_key.clone(),
             security_level: self.security_params.security_level,
             nonce,
@@ -775,18 +777,18 @@ impl QuantumP2PConfig {
     }
 
     /// Step 2 (Responder): verify initiator's ML-DSA signature, perform X25519 ECDH
-    /// + FIPS 203 ML-KEM-768 encapsulation, sign the response, and return the active session.
+    /// + FIPS 203 ML-KEM-1024 encapsulation, sign the response, and return the active session.
     pub fn respond_hybrid_handshake(
         &self,
         init: &HybridHandshakeInit,
     ) -> Result<(HybridHandshakeResponse, HybridPqSession), P2PError> {
         use rand::{rngs::OsRng, RngCore};
-        if init.protocol_version != 1 {
+        if init.protocol_version != 2 {
             return Err(P2PError::InvalidMessage);
         }
         let init_transcript = Self::hybrid_init_signing_bytes(
             &init.initiator_ephemeral_x25519_pk,
-            &init.initiator_ml_kem_768_ek,
+            &init.initiator_ml_kem_1024_ek,
             &init.initiator_mldsa_pk,
             init.security_level,
             &init.nonce,
@@ -810,7 +812,7 @@ impl QuantumP2PConfig {
             &resp_x25519_sk,
             &init.initiator_ephemeral_x25519_pk,
         )?);
-        let (ml_kem_ct, ml_kem_ss) = encapsulate(&init.initiator_ml_kem_768_ek)?;
+        let (ml_kem_ct, ml_kem_ss) = encapsulate(&init.initiator_ml_kem_1024_ek)?;
         let ml_kem_ss = Zeroizing::new(ml_kem_ss);
 
         let mut resp_nonce = [0u8; 16];
@@ -834,9 +836,9 @@ impl QuantumP2PConfig {
         let (send_key, recv_key) = HybridPqSession::derive_directional_keys(&master_key, false);
 
         let response = HybridHandshakeResponse {
-            protocol_version: 1,
+            protocol_version: 2,
             responder_ephemeral_x25519_pk: resp_x25519_pk,
-            ml_kem_768_ciphertext: ml_kem_ct,
+            ml_kem_1024_ciphertext: ml_kem_ct,
             responder_mldsa_pk: self.quantum_identity.public_key.clone(),
             security_level: self.security_params.security_level,
             nonce: resp_nonce,
@@ -853,19 +855,19 @@ impl QuantumP2PConfig {
     }
 
     /// Step 3 (Initiator): verify responder's ML-DSA signature, perform X25519 ECDH
-    /// + FIPS 203 ML-KEM-768 decapsulation, and establish the matching AEAD session.
+    /// + FIPS 203 ML-KEM-1024 decapsulation, and establish the matching AEAD session.
     pub fn complete_hybrid_handshake(
         &self,
         pending: HybridHandshakePending,
         resp: &HybridHandshakeResponse,
     ) -> Result<HybridPqSession, P2PError> {
-        if resp.protocol_version != 1 {
+        if resp.protocol_version != 2 {
             return Err(P2PError::InvalidMessage);
         }
         let resp_transcript = Self::hybrid_resp_signing_bytes(
             &pending.init_transcript,
             &resp.responder_ephemeral_x25519_pk,
-            &resp.ml_kem_768_ciphertext,
+            &resp.ml_kem_1024_ciphertext,
             &resp.responder_mldsa_pk,
             resp.security_level,
             &resp.nonce,
@@ -890,7 +892,7 @@ impl QuantumP2PConfig {
         )?);
         let ml_kem_ss = Zeroizing::new(decapsulate(
             &pending.ephemeral_kem.secret_key,
-            &resp.ml_kem_768_ciphertext,
+            &resp.ml_kem_1024_ciphertext,
         )?);
 
         let master_key = Zeroizing::new(crate::crypto::kem::derive_hybrid_p2p_session_key(
@@ -1176,13 +1178,21 @@ mod tests {
     }
 
     #[test]
-    fn test_hybrid_x25519_mlkem768_p2p_session_and_replay_protection() {
-        let alice = QuantumP2PConfig::new(3).unwrap();
-        let bob = QuantumP2PConfig::new(3).unwrap();
+    fn test_hybrid_x25519_mlkem1024_p2p_session_and_replay_protection() {
+        use crate::crypto::kem::{ML_KEM_1024_CT_LEN, ML_KEM_1024_EK_LEN};
 
-        // 1. Complete 3-step mutual ML-DSA + X25519 + NIST FIPS 203 ML-KEM-768 handshake
+        let alice = QuantumP2PConfig::new(5).unwrap();
+        let bob = QuantumP2PConfig::new(5).unwrap();
+
+        // 1. Complete 3-step mutual ML-DSA-87 + X25519 + NIST FIPS 203 ML-KEM-1024 (Level 5) handshake
         let (init, pending) = alice.initiate_hybrid_handshake().unwrap();
+        assert_eq!(init.protocol_version, 2);
+        assert_eq!(init.initiator_ml_kem_1024_ek.len(), ML_KEM_1024_EK_LEN);
+
         let (resp, mut bob_session) = bob.respond_hybrid_handshake(&init).unwrap();
+        assert_eq!(resp.protocol_version, 2);
+        assert_eq!(resp.ml_kem_1024_ciphertext.len(), ML_KEM_1024_CT_LEN);
+
         let mut alice_session = alice.complete_hybrid_handshake(pending, &resp).unwrap();
 
         // 2. Bidirectional ChaCha20-Poly1305 AEAD framing
