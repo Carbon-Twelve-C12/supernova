@@ -1,7 +1,7 @@
 {
   "name": "@supernova/mcp-server",
-  "version": "1.0.0",
-  "description": "Non-custodial Model Context Protocol (MCP) server for Supernova — live post-quantum chain inspection, v3 Recovery Vault analysis, BTC-to-NOVA atomic swap planning, formal verification status, and node/miner setup.",
+  "version": "1.1.0",
+  "description": "Non-custodial Model Context Protocol (MCP 2026-07-28) server for Supernova — live post-quantum chain inspection, v3 Recovery Vault analysis, BTC-to-NOVA atomic swap planning, formal verification status, and node/miner setup.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
+    "start:http": "node dist/index.js --http",
     "dev": "tsc --watch",
     "test": "npm run build && node --test dist/tests/*.test.js"
   },

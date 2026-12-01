@@ -19,6 +19,7 @@ import {
   readFormalVerificationStatus,
 } from '../src/ops.js';
 import { createSupernovaMcpServer } from '../src/server.js';
+import { startStatelessHttpServer } from '../src/http.js';
 
 function buildV3VaultHex(delayBlocks: number, commitmentByte = 0xab): string {
   const buf = Buffer.alloc(38);
@@ -136,14 +137,15 @@ describe('Security guards & config generators', () => {
   });
 });
 
-describe('End-to-end MCP server tools & resources over InMemoryTransport', () => {
-  it('registers all 12 tools + 3 resources and serves live RPC & indexer queries', async () => {
-    // Ephemeral mock HTTP server responding to both JSON-RPC and Indexer routes
+describe('MCP 2026-07-28 compliance over InMemoryTransport', () => {
+  it('registers 12 annotated/schema-bound tools, 3 resources, 3 prompts, structuredContent, and isError handling', async () => {
     const mockHttp = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'application/json');
       if (req.method === 'POST') {
         let body = '';
-        req.on('data', (chunk) => { body += chunk; });
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
         req.on('end', () => {
           const parsed = JSON.parse(body);
           if (parsed.method === 'getblockchaininfo') {
@@ -186,21 +188,40 @@ describe('End-to-end MCP server tools & resources over InMemoryTransport', () =>
       });
 
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      const client = new Client({ name: 'test-client', version: '1.0.0' });
+      const client = new Client({ name: 'test-client', version: '1.1.0' });
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
+      // 1. Verify all 12 tools declare annotations + outputSchema
       const tools = await client.listTools();
       assert.equal(tools.tools.length, 12);
+      for (const t of tools.tools) {
+        assert.equal(t.annotations?.readOnlyHint, true, `Tool ${t.name} must declare readOnlyHint=true`);
+        assert.equal(t.annotations?.destructiveHint, false, `Tool ${t.name} must declare destructiveHint=false`);
+        assert.equal(t.annotations?.idempotentHint, true, `Tool ${t.name} must declare idempotentHint=true`);
+        assert.ok(t.outputSchema, `Tool ${t.name} must declare outputSchema`);
+      }
 
+      // 2. Verify all 3 resources
       const resources = await client.listResources();
       assert.equal(resources.resources.length, 3);
 
+      // 3. Verify all 3 prompts
+      const prompts = await client.listPrompts();
+      assert.equal(prompts.prompts.length, 3);
+      const minerPrompt = await client.getPrompt({
+        name: 'setup_supernova_miner',
+        arguments: { network: 'mainnet' },
+      });
+      assert.equal(minerPrompt.messages.length, 1);
+      assert.match(String((minerPrompt.messages[0].content as { text: string }).text), /check_miner_readiness/);
+
+      // 4. Verify structuredContent alongside text content on live calls
       const chainRes = await client.callTool({ name: 'get_chain_status', arguments: {} });
-      const chainText = (chainRes.content as Array<{ text: string }>)[0].text;
-      const chainJson = JSON.parse(chainText);
-      assert.equal(chainJson.connected, true);
-      assert.equal(chainJson.source, 'node_rpc+indexer');
-      assert.equal(chainJson.height, 12345);
+      assert.notEqual(chainRes.isError, true);
+      const chainStructured = chainRes.structuredContent as Record<string, unknown>;
+      assert.equal(chainStructured.connected, true);
+      assert.equal(chainStructured.source, 'node_rpc+indexer');
+      assert.equal(chainStructured.height, 12345);
 
       const vaultRes = await client.callTool({
         name: 'inspect_recovery_vault',
@@ -210,19 +231,111 @@ describe('End-to-end MCP server tools & resources over InMemoryTransport', () =>
           currentHeight: 1200,
         },
       });
-      const vaultJson = JSON.parse((vaultRes.content as Array<{ text: string }>)[0].text);
-      assert.equal(vaultJson.hotSpendAllowedNow, false);
-      assert.equal(vaultJson.blocksUntilHotSpend, 376);
-      assert.equal(vaultJson.recoverySweepAllowedNow, true);
+      const vaultStructured = vaultRes.structuredContent as Record<string, unknown>;
+      assert.equal(vaultStructured.hotSpendAllowedNow, false);
+      assert.equal(vaultStructured.blocksUntilHotSpend, 376);
+      assert.equal(vaultStructured.recoverySweepAllowedNow, true);
+
+      // 5. Verify spec-compliant isError: true on actionable user input mistakes
+      const badMinerRes = await client.callTool({
+        name: 'generate_miner_config',
+        arguments: {
+          network: 'mainnet',
+          payoutAddress: 'tnova1' + 'q'.repeat(50),
+        },
+      });
+      assert.equal(badMinerRes.isError, true);
+      assert.match((badMinerRes.content as Array<{ text: string }>)[0].text, /Refusing to use a testnet address/);
 
       const fvRes = await client.callTool({ name: 'get_formal_verification_status', arguments: {} });
-      const fvJson = JSON.parse((fvRes.content as Array<{ text: string }>)[0].text);
-      assert.equal(fvJson.found, true);
+      const fvStructured = fvRes.structuredContent as Record<string, unknown>;
+      assert.equal(fvStructured.found, true);
 
       await client.close();
       await server.close();
     } finally {
       await new Promise<void>((resolve) => mockHttp.close(() => resolve()));
+    }
+  });
+});
+
+describe('Stateless Streamable HTTP transport (2026-07-28 spec)', () => {
+  it('serves POST /mcp statelessly, exposes /health, and enforces Origin & Bearer auth', async () => {
+    const started = await startStatelessHttpServer({
+      host: '127.0.0.1',
+      port: 0,
+      authToken: 'secret-test-token',
+      repoRoot: path.resolve(process.cwd(), '..'),
+    });
+
+    const base = `http://${started.host}:${started.port}`;
+
+    try {
+      // Health check works without auth
+      const healthRes = await fetch(`${base}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as Record<string, unknown>;
+      assert.equal(healthJson.transport, 'streamable-http-stateless');
+      assert.equal(healthJson.mcpSpec, '2026-07-28');
+
+      // Blocks untrusted cross-origin browser requests (DNS rebinding / CSRF defense)
+      const badOriginRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://evil.example',
+          Authorization: 'Bearer secret-test-token',
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      assert.equal(badOriginRes.status, 403);
+
+      // Enforces Bearer token when configured
+      const unauthRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // Rejects GET /mcp with 405 in stateless mode
+      const getRes = await fetch(`${base}/mcp`, {
+        method: 'GET',
+        headers: { Authorization: 'Bearer secret-test-token' },
+      });
+      assert.equal(getRes.status, 405);
+
+      // Stateless JSON-RPC tool invocation succeeds with zero Mcp-Session-Id header
+      const callRes = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer secret-test-token',
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 42,
+          method: 'tools/call',
+          params: {
+            name: 'get_protocol_specs',
+            arguments: {},
+          },
+        }),
+      });
+      assert.equal(callRes.status, 200);
+      assert.equal(callRes.headers.get('mcp-session-id'), null);
+      const rpcJson = (await callRes.json()) as {
+        result: { structuredContent: { ticker: string; monetary: { maxSupplyNova: number } } };
+      };
+      assert.equal(rpcJson.result.structuredContent.ticker, 'NOVA');
+      assert.equal(rpcJson.result.structuredContent.monetary.maxSupplyNova, 42_000_000);
+    } finally {
+      await new Promise<void>((resolve) => started.server.close(() => resolve()));
     }
   });
 });

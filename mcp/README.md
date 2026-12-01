@@ -1,6 +1,16 @@
 # Supernova MCP Server (`@supernova/mcp-server`)
 
-A **non-custodial** [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that lets AI assistants (Antigravity, Claude Code, Claude Desktop, Cursor, and custom agent runtimes) inspect live Supernova blockchain data, decode post-quantum witness programs, analyze `v3` Timelocked Recovery Vaults, plan trustless BTC → NOVA atomic swaps, check formal verification proofs, and generate hardened node/miner configurations.
+A **non-custodial** [Model Context Protocol (MCP `2026-07-28`)](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro) server that lets AI assistants (Antigravity, Claude Code, Claude Desktop, Cursor, and custom agent runtimes) inspect live Supernova blockchain data, decode post-quantum witness programs, analyze `v3` Timelocked Recovery Vaults, plan trustless BTC → NOVA atomic swaps, check formal verification proofs, and generate hardened node/miner configurations.
+
+---
+
+## MCP `2026-07-28` Specification Compliance
+
+- **All 3 MCP Primitives:** 12 Tools (`registerTool`), 3 Resources (`registerResource`), and 3 Prompts (`registerPrompt`).
+- **Explicit Tool Safety Annotations:** Every tool declares `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and accurate `openWorldHint` so MCP hosts do not trigger unnecessary destructive-action warnings.
+- **Typed `structuredContent` + `outputSchema`:** Every tool validates and returns structured JSON alongside human/LLM-readable text `content`.
+- **Actionable Tool Errors (`isError: true`):** Operational and input validation errors return `{ content, isError: true }` with recovery hints so agents can self-correct.
+- **Dual Transports:** Local `stdio` (default) + optional **stateless `Streamable HTTP`** (`POST /mcp`, zero `Mcp-Session-Id` state, DNS-rebinding `Origin` checks, optional constant-time Bearer token auth).
 
 ---
 
@@ -22,7 +32,7 @@ npm run build
 npm test
 ```
 
-### Configure in Antigravity / Claude Desktop / Cursor
+### Option A — Local `stdio` (Antigravity / Claude Desktop / Cursor)
 
 Add to your MCP server config (`mcp_config.json` / `claude_desktop_config.json` / `.cursor/mcp.json`):
 
@@ -42,6 +52,19 @@ Add to your MCP server config (`mcp_config.json` / `claude_desktop_config.json` 
   }
 }
 ```
+
+### Option B — Stateless Streamable HTTP (Remote / Shared Endpoint)
+
+```bash
+SUPERNOVA_MCP_HOST=127.0.0.1 \
+SUPERNOVA_MCP_PORT=3333 \
+SUPERNOVA_MCP_AUTH_TOKEN="$(openssl rand -hex 32)" \
+npm run start:http
+```
+
+Endpoints:
+- `POST /mcp` — Stateless JSON-RPC 2.0 Streamable HTTP MCP endpoint
+- `GET /health` — Liveness & spec version check
 
 ---
 
@@ -67,3 +90,9 @@ Add to your MCP server config (`mcp_config.json` / `claude_desktop_config.json` 
 - `supernova://protocol/specs`
 - `supernova://protocol/vault-guide`
 - `supernova://protocol/formal-verification`
+
+## Available Prompts (3)
+
+- `setup_supernova_miner` — Guided local hardware check + hardened `node.toml` & non-custodial `miner.toml` setup
+- `audit_recovery_vault` — Live `v3` Timelocked Recovery Vault timelock & recovery sweep audit
+- `plan_btc_to_nova_migration` — Trustless 1-Click BTC → NOVA HTLC atomic swap planning workflow
