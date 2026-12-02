@@ -8,7 +8,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::address::Address;
-use super::keystore::{KeyPair, Keystore};
+use super::keystore::{KeyPair, KeyScheme, Keystore};
 use super::utxo_index::Utxo;
 
 #[derive(Error, Debug)]
@@ -220,12 +220,13 @@ impl TransactionBuilder {
         
         let change = input_total - total_spent;
         
-        // Build outputs
+        // Build outputs using canonical versioned post-quantum output descriptors
+        // (defaults to `v1` NIST FIPS 204 ML-DSA-87, CNSA 2.0 Level 5).
         let mut tx_outputs = Vec::new();
         for output_spec in &self.outputs {
             tx_outputs.push(TransactionOutput::new(
                 output_spec.value,
-                output_spec.address.pubkey_hash().to_vec(),
+                output_spec.address.to_script_pubkey(),
             ));
         }
         
@@ -236,7 +237,7 @@ impl TransactionBuilder {
             
             tx_outputs.push(TransactionOutput::new(
                 change,
-                change_addr.pubkey_hash().to_vec(),
+                change_addr.to_script_pubkey(),
             ));
         }
         
@@ -285,10 +286,16 @@ impl TransactionBuilder {
         if let Some(first_input) = self.inputs.first() {
             let signature = first_input.keypair.sign(&tx_hash)
                 .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+
+            let (scheme, security_level) = match first_input.keypair.scheme {
+                KeyScheme::MlDsa87 => (SignatureSchemeType::Dilithium, 5),
+                KeyScheme::MlDsa65 => (SignatureSchemeType::Dilithium, 3),
+                KeyScheme::SlhDsa256sColdVault => (SignatureSchemeType::SlhDsaVault, 5),
+            };
             
             let sig_data = TransactionSignatureData {
-                scheme: SignatureSchemeType::Dilithium,
-                security_level: 5,
+                scheme,
+                security_level,
                 data: signature,
                 public_key: first_input.keypair.public_key.clone(),
             };
@@ -342,7 +349,7 @@ impl TransactionBuilder {
         const BASE_SIZE: usize = 10;
         const INPUT_SIZE: usize = 32 + 4 + 100 + 4; // txid + vout + script_sig + sequence
         const OUTPUT_SIZE: usize = 8 + 34; // value + script_pubkey (standard)
-        const QUANTUM_SIG_SIZE: usize = 4595; // Dilithium5 signature size
+        const QUANTUM_SIG_SIZE: usize = 4627; // NIST FIPS 204 ML-DSA-87 signature size
         
         BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE) + QUANTUM_SIG_SIZE
     }

@@ -96,6 +96,20 @@ pub enum KeyScheme {
     SlhDsa256sColdVault,
 }
 
+impl KeyScheme {
+    /// Canonical witness descriptor version for this key scheme:
+    /// - `MlDsa65` -> `0` (`v0`)
+    /// - `MlDsa87` -> `1` (`v1`, CNSA 2.0 Level 5 default)
+    /// - `SlhDsa256sColdVault` -> `2` (`v2`, zero-lattice hash-only cold vault)
+    pub const fn witness_version(self) -> u8 {
+        match self {
+            Self::MlDsa65 => 0,
+            Self::MlDsa87 => 1,
+            Self::SlhDsa256sColdVault => 2,
+        }
+    }
+}
+
 /// Quantum-resistant keypair
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeyPair {
@@ -194,7 +208,7 @@ impl KeyPair {
             }
         };
 
-        let address = Address::from_public_key(&public_key)
+        let address = Address::from_public_key_with_version(&public_key, scheme.witness_version())
             .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?;
 
         let created_at = std::time::SystemTime::now()
@@ -483,6 +497,15 @@ impl Keystore {
     ) -> Result<Address, KeystoreError> {
         let idx = self.next_hd_index.fetch_add(1, Ordering::SeqCst);
         self.derive_hd_address(idx, scheme, label)
+    }
+
+    /// Derive the next sequential default receive address (`v1` NIST FIPS 204 ML-DSA-87,
+    /// NSA CNSA 2.0 Level 5 aligned).
+    pub fn derive_next_default_address(
+        &self,
+        label: Option<String>,
+    ) -> Result<Address, KeystoreError> {
+        self.derive_next_address(KeyScheme::default(), label)
     }
     
     /// Initialize keystore with passphrase.

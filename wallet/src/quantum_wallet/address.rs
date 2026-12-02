@@ -36,6 +36,14 @@ pub enum AddressType {
     ScriptHash,
 }
 
+/// Default witness version for new Supernova receive addresses:
+/// `v1` (`0x01`) = NIST FIPS 204 ML-DSA-87 (NIST Level 5 / NSA CNSA 2.0 aligned).
+pub const DEFAULT_WITNESS_VERSION: u8 = 1;
+
+fn default_witness_version() -> u8 {
+    DEFAULT_WITNESS_VERSION
+}
+
 /// Quantum-resistant address
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Address {
@@ -45,27 +53,48 @@ pub struct Address {
     address_type: AddressType,
     /// Public key hash (32 bytes from SHA3-512)
     pubkey_hash: [u8; 32],
+    /// Post-quantum witness program version (`0` = ML-DSA-65, `1` = ML-DSA-87 default, `2` = SLH-DSA-256s Cold Vault)
+    #[serde(default = "default_witness_version")]
+    witness_version: u8,
 }
 
 impl Address {
-    /// Create address from quantum-resistant public key
+    /// Create a default `v1` (NIST FIPS 204 ML-DSA-87 / CNSA 2.0 Level 5) address
+    /// from a quantum-resistant public key.
     pub fn from_public_key(public_key: &[u8]) -> Result<Self, AddressError> {
+        Self::from_public_key_with_version(public_key, DEFAULT_WITNESS_VERSION)
+    }
+
+    /// Create a versioned post-quantum address (`v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA-256s)
+    /// from a public key.
+    pub fn from_public_key_with_version(
+        public_key: &[u8],
+        witness_version: u8,
+    ) -> Result<Self, AddressError> {
+        if witness_version > 15 {
+            return Err(AddressError::UnsupportedType(format!(
+                "Invalid witness version: {} (must be 0..=15)",
+                witness_version
+            )));
+        }
+
         // Hash the public key using SHA3-512, then take first 32 bytes
         let mut hasher = Sha3_512::new();
         hasher.update(public_key);
         let full_hash = hasher.finalize();
-        
+
         let mut pubkey_hash = [0u8; 32];
         pubkey_hash.copy_from_slice(&full_hash[..32]);
-        
-        // Encode as Bech32 with 'nova' prefix
+
+        // Encode as Bech32m with 'nova' prefix
         let address = bech32::encode("nova", pubkey_hash.to_base32(), Variant::Bech32m)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
-        
+
         Ok(Self {
             address,
             address_type: AddressType::Standard,
             pubkey_hash,
+            witness_version,
         })
     }
     
@@ -116,6 +145,7 @@ impl Address {
             address: address.to_string(),
             address_type: AddressType::Standard,
             pubkey_hash,
+            witness_version: DEFAULT_WITNESS_VERSION,
         })
     }
     
@@ -127,6 +157,21 @@ impl Address {
     /// Get public key hash
     pub fn pubkey_hash(&self) -> &[u8; 32] {
         &self.pubkey_hash
+    }
+
+    /// Get the witness program version (`0` = ML-DSA-65, `1` = ML-DSA-87 default, `2` = SLH-DSA-256s)
+    pub fn witness_version(&self) -> u8 {
+        self.witness_version
+    }
+
+    /// Encode this address as a canonical 34-byte versioned `OutputDescriptor` scriptPubKey:
+    /// `[witness_version: u8][0x20][32-byte SHA3-512(pk)[..32]]`.
+    pub fn to_script_pubkey(&self) -> Vec<u8> {
+        let mut script = Vec::with_capacity(34);
+        script.push(self.witness_version);
+        script.push(0x20);
+        script.extend_from_slice(&self.pubkey_hash);
+        script
     }
     
     /// Get address type
@@ -213,6 +258,24 @@ mod tests {
         // Should be identical
         assert_eq!(addr1, addr2);
         assert_eq!(addr1.to_string(), addr2.to_string());
+    }
+
+    #[test]
+    fn test_default_v1_mldsa87_cnsa2_script_pubkey() {
+        let (pk, _sk) = ml_dsa_87::KG::try_keygen().unwrap();
+        let pk_bytes = pk.into_bytes();
+        let addr = Address::from_public_key(&pk_bytes).unwrap();
+        assert_eq!(addr.witness_version(), DEFAULT_WITNESS_VERSION);
+        assert_eq!(addr.witness_version(), 1);
+
+        let script = addr.to_script_pubkey();
+        assert_eq!(script.len(), 34);
+        assert_eq!(script[0], 0x01); // v1 NIST FIPS 204 ML-DSA-87 (CNSA 2.0 L5)
+        assert_eq!(script[1], 0x20); // 32-byte SHA3-512 commitment
+        assert_eq!(&script[2..34], addr.pubkey_hash());
+
+        let v2_vault = Address::from_public_key_with_version(&pk_bytes, 2).unwrap();
+        assert_eq!(v2_vault.to_script_pubkey()[0], 0x02);
     }
 }
 
