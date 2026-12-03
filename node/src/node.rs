@@ -1168,27 +1168,69 @@ impl Node {
         serde_json::to_value(&*config).map_err(|e| NodeError::ConfigError(e.to_string()))
     }
 
-    /// Create backup
-    pub fn create_backup(
+    /// Create backup (async, strictly confined to configured `backup.backup_dir` with 0o700 permissions)
+    pub async fn create_backup(
         &self,
         destination: Option<&str>,
         include_wallet: bool,
-        _encrypt: bool,
+        encrypt: bool,
     ) -> Result<crate::api::types::BackupInfo, NodeError> {
         use crate::storage::backup::BackupManager;
         use std::time::Duration;
 
-        let backup_dir = std::path::PathBuf::from(destination.unwrap_or("/tmp/supernova_backup"));
+        if encrypt {
+            return Err(NodeError::General(
+                "backup encryption not yet supported: refusing to create an \
+                 unencrypted backup while encrypt=true was requested"
+                    .to_string(),
+            ));
+        }
+
+        let base_dir = self
+            .config
+            .read()
+            .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?
+            .backup
+            .backup_dir
+            .clone();
+
+        let backup_dir = match destination.map(str::trim).filter(|s| !s.is_empty()) {
+            None => base_dir,
+            Some(label) => {
+                let valid = label != "."
+                    && label != ".."
+                    && label.len() <= 64
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid {
+                    return Err(NodeError::ConfigError(
+                        "Invalid backup destination: only a relative alphanumeric subdirectory label is permitted"
+                            .to_string(),
+                    ));
+                }
+                base_dir.join(label)
+            }
+        };
+
+        std::fs::create_dir_all(&backup_dir).map_err(NodeError::IoError)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(NodeError::IoError)?;
+        }
+
         let backup_manager = BackupManager::new(
             self.db.clone(),
-            backup_dir.clone(),
+            backup_dir,
             10,                        // max_backups
             Duration::from_secs(3600), // backup_interval: 1 hour
         );
 
-        // Create the backup asynchronously
-        let backup_path = tokio::runtime::Handle::current()
-            .block_on(async { backup_manager.create_backup().await })
+        let backup_path = backup_manager
+            .create_backup()
+            .await
             .map_err(NodeError::StorageError)?;
 
         // Get file metadata for size

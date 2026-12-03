@@ -319,7 +319,7 @@ pub fn is_expensive_endpoint(method: &str) -> bool {
     matches!(
         method,
         "generate" | "generatetoaddress" | "getblocktemplate" |
-        "submitblock" | "sendrawtransaction" | "sendfrom"
+        "submitblock" | "sendrawtransaction" | "sendfrom" | "sendtoaddress"
     )
 }
 

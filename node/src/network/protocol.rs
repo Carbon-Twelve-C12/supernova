@@ -200,6 +200,21 @@ pub enum Message {
     FilterAdd { element: Vec<u8> },
     /// Bloom filter clear
     FilterClear,
+    /// Hybrid X25519 + NIST FIPS 203 ML-KEM-1024 P2P handshake initiation (bound to PeerIds)
+    PqHandshakeInit {
+        target_peer: Vec<u8>,
+        init: supernova_core::network::quantum_p2p::HybridHandshakeInit,
+    },
+    /// Hybrid X25519 + NIST FIPS 203 ML-KEM-1024 P2P handshake response
+    PqHandshakeResponse {
+        target_peer: Vec<u8>,
+        response: supernova_core::network::quantum_p2p::HybridHandshakeResponse,
+    },
+    /// Forward-secret ChaCha20-Poly1305 AEAD frame encrypted under an active `HybridPqSession`
+    PqEncryptedFrame {
+        target_peer: Vec<u8>,
+        frame: Vec<u8>,
+    },
 }
 
 /// Checkpoint information for validation

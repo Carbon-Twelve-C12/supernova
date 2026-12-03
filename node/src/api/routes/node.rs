@@ -265,7 +265,10 @@ pub async fn create_backup(node: NodeData, request: web::Json<BackupRequest>) ->
     let include_wallet = request.include_wallet;
     let encrypt = request.encrypt;
 
-    match node.create_backup(request.destination.as_deref(), include_wallet, encrypt) {
+    match node
+        .create_backup(request.destination.as_deref(), include_wallet, encrypt)
+        .await
+    {
         Ok(backup) => {
             info!("Backup created: {}", backup.id);
             HttpResponse::Ok().json(backup)

@@ -319,41 +319,14 @@ impl ShutdownCoordinator {
         })
         .await?;
 
-        // Phase 6: Flush all database writes
-        {
-            let mut status = self.status.write().await;
-            status.phase = ShutdownPhase::Flushing;
-        }
-        info!("Phase 6: Flushing database");
-        let db = self.node.db();
-        let db_shutdown_handler = self.node.db_shutdown_handler.clone();
-        self.shutdown_component("database", move || {
-            let db_clone = Arc::clone(&db);
-            let handler_clone = db_shutdown_handler.clone();
-            async move {
-                if let Some(handler) = handler_clone {
-                    handler
-                        .shutdown()
-                        .await
-                        .map_err(|e| format!("Database shutdown failed: {}", e))?;
-                } else {
-                    // Fallback: just flush the database
-                    db_clone.flush().map_err(|e| {
-                        format!("Database flush failed: {}", e)
-                    })?;
-                }
-                Ok(())
-            }
-        })
-        .await?;
-
-        // Phase 7: Close network connections
-        info!("Phase 7: Closing network connections");
-        // Call stop directly - handle timeout manually to avoid Send issues
+        // Phase 6: Close network connections BEFORE flushing database (W2-06: prevents
+        // inbound P2P block/tx writes landing after the final DB flush while preserving
+        // strict ShutdownPhaseMonotonic progression Draining -> Flushing -> Complete).
+        info!("Phase 6: Closing network connections");
         let start_time = Instant::now();
         let stop_future = self.node.stop();
         let timeout_future = tokio::time::sleep(self.config.component_timeout);
-        
+
         tokio::select! {
             result = stop_future => {
                 match result {
@@ -378,6 +351,33 @@ impl ShutdownCoordinator {
                 return Err("network: timeout".to_string());
             }
         }
+
+        // Phase 7: Flush and cleanly close database (all network writers are now stopped)
+        {
+            let mut status = self.status.write().await;
+            status.phase = ShutdownPhase::Flushing;
+        }
+        info!("Phase 7: Flushing database");
+        let db = self.node.db();
+        let db_shutdown_handler = self.node.db_shutdown_handler.clone();
+        self.shutdown_component("database", move || {
+            let db_clone = Arc::clone(&db);
+            let handler_clone = db_shutdown_handler.clone();
+            async move {
+                if let Some(handler) = handler_clone {
+                    handler
+                        .shutdown()
+                        .await
+                        .map_err(|e| format!("Database shutdown failed: {}", e))?;
+                } else {
+                    db_clone
+                        .flush()
+                        .map_err(|e| format!("Database flush failed: {}", e))?;
+                }
+                Ok(())
+            }
+        })
+        .await?;
 
         // Phase 8: Metrics.
         //

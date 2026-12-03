@@ -445,6 +445,23 @@ impl NetworkRateLimiter {
             }
         }
 
+        // Check per-IP ban status FIRST so banned/abusive IPs cannot exhaust the
+        // global message bucket and starve honest peers (W2-05).
+        {
+            let mut limits = self.ip_limits.write().map_err(|_| {
+                warn!("IP limits lock poisoned");
+                RateLimitError::GlobalRateLimitExceeded
+            })?;
+            if let Some(limit) = limits.get_mut(&ip) {
+                limit.clear_expired_ban();
+                if let Some(banned_until) = limit.banned_until {
+                    if Instant::now() < banned_until {
+                        return Err(RateLimitError::IpBanned(ip, banned_until));
+                    }
+                }
+            }
+        }
+
         // Check global message limit
         self.check_global_message_limit()?;
 
@@ -510,13 +527,15 @@ impl NetworkRateLimiter {
                 }
             }
 
-            // Ban if too many violations
+            // Ban if too many violations and immediately surface IpBanned so P2P disconnects
             if limit.violations >= self.config.violations_before_ban {
-                limit.banned_until = Some(Instant::now() + self.config.ban_duration);
+                let banned_until = Instant::now() + self.config.ban_duration;
+                limit.banned_until = Some(banned_until);
                 if let Ok(mut metrics) = self.metrics.write() {
                     metrics.banned_ips += 1;
                 }
                 warn!("Banned IP {} for repeated rate limit violations", ip);
+                return Err(RateLimitError::IpBanned(ip, banned_until));
             }
 
             return Err(RateLimitError::MessageTypeRateLimitExceeded(
@@ -532,12 +551,11 @@ impl NetworkRateLimiter {
         Ok(())
     }
 
-    /// SECURITY FIX [P1-010]: Check global message limit
+    /// SECURITY FIX [P1-010 / W2-05]: Sliding-window global message limit
     fn check_global_message_limit(&self) -> Result<(), RateLimitError> {
         let window = Duration::from_secs(60); // 1 minute
         let now = Instant::now();
         
-        // Clean up old messages
         {
             let mut messages = self.global_messages.write().map_err(|_| {
                 warn!("Global messages lock poisoned");
@@ -549,7 +567,10 @@ impl NetworkRateLimiter {
                 RateLimitError::GlobalRateLimitExceeded
             })?;
             
-            if now.duration_since(*last_cleanup) > window {
+            // Prune expired entries whenever the bucket is near capacity or >5s elapsed
+            if messages.len() >= self.config.global_message_limit
+                || now.duration_since(*last_cleanup) > Duration::from_secs(5)
+            {
                 messages.retain(|&t| now.duration_since(t) <= window);
                 *last_cleanup = now;
             }
@@ -557,7 +578,6 @@ impl NetworkRateLimiter {
             let count = messages.len();
             
             if count >= self.config.global_message_limit {
-                // Update metrics
                 if let Ok(mut metrics) = self.metrics.write() {
                     metrics.global_message_limit_hits += 1;
                     metrics.rejected_requests += 1;
@@ -566,7 +586,6 @@ impl NetworkRateLimiter {
                 return Err(RateLimitError::GlobalRateLimitExceeded);
             }
             
-            // Record this message
             messages.push(now);
         }
         

@@ -211,7 +211,7 @@ pub async fn create_backup(node: web::Data<Arc<ApiFacade>>) -> ApiResult<impl Re
     debug!("Create wallet backup");
 
     // Use the node's backup functionality
-    match node.create_backup(None, true, false) {
+    match node.create_backup(None, true, false).await {
         Ok(backup_info) => {
             // Compute a checksum over the actual backup file bytes so callers can
             // verify the integrity of the real payload on disk, rather than a

@@ -121,11 +121,11 @@ export function generateNodeConfig(input: NodeConfigInput): GeneratedConfigBundl
     `prune_witnesses = ${pruneWitnesses} # SegWit archival witness pruning (>80% disk reduction when true)`,
     `wal_sync_mode = "strict"`,
     ``,
-    `[rpc]`,
+    `[api]`,
     `enabled = true`,
     `bind_address = "${rpcBind}"`,
     `port = ${rpcPort}`,
-    `require_bearer_auth = true # Set SUPERNOVA_RPC_TOKEN in environment`,
+    `enable_auth = true # Configure API keys via SUPERNOVA_RPC_TOKEN or api.api_keys`,
     ``,
     `[mempool]`,
     `mev_commit_reveal = true`,
@@ -178,8 +178,17 @@ export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBun
     throw new Error('Refusing to use a mainnet address ("nova1...") in a testnet miner config.');
   }
 
-  const nodeRpcUrl = (input.nodeRpcUrl?.trim() || (isMainnet ? 'http://127.0.0.1:8332' : 'http://127.0.0.1:18332'));
-  assertSafeHttpUrl(nodeRpcUrl, 'nodeRpcUrl');
+  const rawNodeRpcUrl = input.nodeRpcUrl?.trim() || (isMainnet ? 'http://127.0.0.1:8332' : 'http://127.0.0.1:18332');
+  const parsedRpcUrl = assertSafeHttpUrl(rawNodeRpcUrl, 'nodeRpcUrl');
+  // SECURITY (W2-09): Canonicalize and reject query/fragment/shell/TOML metacharacters
+  // so `nodeRpcUrl` can never inject TOML keys or shell commands into `launchCommand`.
+  if (parsedRpcUrl.search || parsedRpcUrl.hash || (parsedRpcUrl.pathname && parsedRpcUrl.pathname !== '/')) {
+    throw new Error('nodeRpcUrl must be a plain origin URL (scheme://host[:port]) without path, query, or fragment');
+  }
+  const nodeRpcUrl = parsedRpcUrl.origin;
+  if (!/^https?:\/\/[A-Za-z0-9.\-:\[\]]+$/.test(nodeRpcUrl)) {
+    throw new Error('nodeRpcUrl contains disallowed characters');
+  }
 
   const hw = inspectLocalHardware();
   const threads = input.threads ?? hw.recommendedMiningThreads;
@@ -209,8 +218,8 @@ export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBun
 
   const launchCommand = [
     `SUPERNOVA_MINING_THREADS=${threads} \\`,
-    `SUPERNOVA_COINBASE_ADDRESS="${payoutAddress}" \\`,
-    `SUPERNOVA_RPC_URL="${nodeRpcUrl}" \\`,
+    `SUPERNOVA_COINBASE_ADDRESS='${payoutAddress}' \\`,
+    `SUPERNOVA_RPC_URL='${nodeRpcUrl}' \\`,
     `./target/release/supernova-miner --network ${input.network} --config miner.${input.network}.toml`,
   ].join('\n');
 

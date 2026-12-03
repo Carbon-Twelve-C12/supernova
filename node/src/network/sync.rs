@@ -538,26 +538,22 @@ impl ChainSync {
             // Record the start time for this response
             let start_time = Instant::now();
 
-            // Update peer state with headers
+            // Update peer state with headers directly on the held DashMap guard
+            // (W2-03: avoids deterministic self-deadlock from re-locking the same
+            // DashMap shard via async helpers while `peer_data` guard is live).
             if let Some(mut peer_data) = self.peer_data.get_mut(&peer_id) {
-                // Update headers metrics and chain state
                 let old_height = peer_data.reported_height;
-                if headers_count > 0 {
-                    let last_header_height = peer_data.reported_height + headers_count as u64;
+                if headers_count > 0 && headers_valid {
+                    let last_header_height =
+                        peer_data.reported_height.saturating_add(headers_count as u64);
                     peer_data.reported_height = last_header_height;
                     peer_data.reported_difficulty = total_difficulty;
                 }
 
-                // Record response time
                 let response_time = start_time.elapsed().as_millis() as u64;
-                self.record_peer_response_time(&peer_id, response_time)
-                    .await;
+                peer_data.record_response_time(response_time);
+                peer_data.record_headers_provided(headers_count as u64, headers_valid);
 
-                // Record headers provided by this peer
-                self.record_peer_headers(&peer_id, headers_count as u64, headers_valid)
-                    .await;
-
-                // Additional debugging and metrics
                 debug!(
                     "Updated peer {} height from {} to {}",
                     peer_id, old_height, peer_data.reported_height
@@ -1581,13 +1577,20 @@ impl ChainSync {
                 }
             }
             SyncState::SyncingBlocks {
-                last_request_time, ..
+                last_request_time,
+                blocks_requested,
+                ..
             } => {
                 if last_request_time.elapsed() > BLOCK_DOWNLOAD_TIMEOUT {
                     warn!("Block download timed out");
 
-                    // Retry block requests
-                    self.request_next_blocks().await?;
+                    if blocks_requested.is_empty() {
+                        // Break SyncingBlocks empty-set livelock (W2-03) by resetting to Idle
+                        self.sync_state = SyncState::Idle;
+                    } else {
+                        // Retry block requests from remaining queue / rotate peers
+                        self.request_next_blocks().await?;
+                    }
                 }
             }
             // SECURITY FIX: Add timeout for block verification (was missing - deadlock!)

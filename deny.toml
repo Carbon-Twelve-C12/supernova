@@ -88,8 +88,8 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 # the existing offenders.
 multiple-versions = "warn"
 # Wildcards (`"*"`) are dangerous because they silently pull in any
-# upstream major version. We don't use them, but allow until enforced.
-wildcards = "allow"
+# upstream major version. Enforce strictly.
+wildcards = "deny"
 highlight = "all"
 # Crates we never want in the dependency graph (typically because we
 # replaced them with a hardened equivalent). Empty for now.
@@ -108,9 +108,7 @@ skip-tree = []
 [sources]
 # Crates from a registry we don't recognise are rejected outright.
 unknown-registry = "deny"
-# Direct-from-git dependencies are flagged loudly. They bypass the crates.io
-# yank/audit path and are a common supply-chain weak spot. Switch to "deny"
-# once every transitive git dep has been removed or vendored.
-unknown-git = "warn"
+# Direct-from-git dependencies bypass the crates.io yank/audit path.
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []

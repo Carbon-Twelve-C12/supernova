@@ -157,8 +157,11 @@ impl TransactionPool {
             .map_err(|e| MempoolError::SerializationError(e.to_string()))?
             .len();
 
-        // CRITICAL SECURITY CHECK: Rate limiting and memory validation
-        self.rate_limiter.check_rate_limit(peer_id, tx_size, fee_rate)?;
+        // CRITICAL SECURITY CHECK: Size, fee-floor, and per-peer rate limiting (W2-04).
+        // Memory-cap eviction runs below after signature & double-spend checks so high-fee
+        // transactions can displace low-fee PQ transactions even when 300 MiB is full.
+        self.rate_limiter
+            .check_peer_and_size_limits(peer_id, tx_size, fee_rate)?;
 
         // Check minimum fee rate (redundant but explicit)
         if fee_rate < self.config.min_fee_rate {
@@ -209,10 +212,26 @@ impl TransactionPool {
             }
         }
 
-        // Check pool size limit
-        if self.transactions.len() >= self.config.max_size {
-            // Try to evict lower-fee transaction if this one pays more
+        // Check BOTH transaction-count cap AND 300 MiB global byte cap (W2-04):
+        // loop fee-rate eviction until both caps can accommodate `tx_size`.
+        while self.transactions.len() >= self.config.max_size
+            || self
+                .rate_limiter
+                .current_memory_usage()
+                .saturating_add(tx_size)
+                > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
+        {
             if !self.try_evict_for_better_fee(fee_rate, tx_size)? {
+                let current_bytes = self.rate_limiter.current_memory_usage();
+                if current_bytes.saturating_add(tx_size)
+                    > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
+                {
+                    return Err(MempoolError::MemoryLimitExceeded {
+                        current: current_bytes,
+                        max: super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES,
+                        tx_size,
+                    });
+                }
                 return Err(MempoolError::MempoolFull {
                     current: self.transactions.len(),
                     max: self.config.max_size,
@@ -345,21 +364,27 @@ impl TransactionPool {
         let max_age = Duration::from_secs(self.config.max_age);
         let mut removed = 0;
 
+        let mut removed_bytes: usize = 0;
+
         self.transactions.retain(|_, entry| {
             let age = now
                 .duration_since(entry.timestamp)
                 .unwrap_or(Duration::ZERO);
             if age > max_age {
-                // Deregister the expired transaction's spent outputs.
                 for input_ref in Self::input_refs(&entry.transaction) {
                     self.spent_outputs.remove(&input_ref);
                 }
+                removed_bytes = removed_bytes.saturating_add(entry.size);
                 removed += 1;
                 false
             } else {
                 true
             }
         });
+
+        if removed_bytes > 0 {
+            self.rate_limiter.record_removal(removed_bytes);
+        }
 
         removed
     }
@@ -409,10 +434,11 @@ impl TransactionPool {
 
     /// Clear all transactions from the pool
     pub fn clear_all(&self) -> Result<(), MempoolError> {
-        // SECURITY (R3-53): Clear both maps under the lock so they stay consistent.
+        // SECURITY (R3-53 / W2-04): Clear maps and reset global memory counter under the lock.
         let _guard = self.modification_lock.lock();
         self.transactions.clear();
         self.spent_outputs.clear();
+        self.rate_limiter.reset_memory_usage();
         Ok(())
     }
 
@@ -422,57 +448,81 @@ impl TransactionPool {
         new_transaction: Transaction,
         fee_rate: u64,
     ) -> Result<Option<Transaction>, MempoolError> {
-        // Check if RBF is enabled
         if !self.config.enable_rbf {
             return Err(MempoolError::InvalidTransaction(
                 "Replace-By-Fee is disabled".to_string(),
             ));
         }
 
-        // SECURITY (R3-53): Serialize RBF with the admission critical section so the
-        // conflict discovery, removals, and insert are atomic and the spent-output
-        // index cannot be observed inconsistent by a concurrent add.
         let _guard = self.modification_lock.lock();
 
         let tx_hash = new_transaction.hash();
-
-        // Check if the transaction already exists
         if self.transactions.contains_key(&tx_hash) {
             return Err(MempoolError::TransactionExists(hex::encode(tx_hash)));
         }
+
+        // W2-04: Enforce size ceiling, fee bounds, and cryptographic signature verification
+        // on RBF replacements identically to normal mempool admission.
+        let new_tx_size = match bincode::serialize(&new_transaction) {
+            Ok(bytes) => bytes.len(),
+            Err(e) => return Err(MempoolError::SerializationError(e.to_string())),
+        };
+        if new_tx_size > super::rate_limiter::MempoolDoSConfig::MAX_SINGLE_TX_SIZE {
+            return Err(MempoolError::TransactionTooLarge {
+                size: new_tx_size,
+                max: super::rate_limiter::MempoolDoSConfig::MAX_SINGLE_TX_SIZE,
+            });
+        }
+        if fee_rate < self.config.min_fee_rate {
+            return Err(MempoolError::FeeTooLow {
+                required: self.config.min_fee_rate,
+                provided: fee_rate,
+            });
+        }
+        if fee_rate > self.config.max_fee_rate {
+            return Err(MempoolError::FeeTooHigh {
+                max_allowed: self.config.max_fee_rate,
+                provided: fee_rate,
+            });
+        }
+        new_transaction
+            .verify_signature_only()
+            .map_err(|e| MempoolError::InvalidTransaction(e.to_string()))?;
 
         // Find transactions in the mempool that have inputs overlapping with the new transaction
         let conflicting_txs: Vec<([u8; 32], MempoolEntry)> =
             self.find_conflicting_transactions(&new_transaction);
 
         if conflicting_txs.is_empty() {
-            // No conflicts, this is not an RBF but a new transaction
             return Err(MempoolError::InvalidTransaction(
                 "No conflicting transactions found for RBF".to_string(),
             ));
         }
 
-        // Calculate the total fee of the conflicting transactions
-        let _total_conflicting_size: usize =
-            conflicting_txs.iter().map(|(_, entry)| entry.size).sum();
+        // BIP-125 rules: require BOTH higher fee rate AND higher absolute fee (overflow-safe)
         let total_conflicting_fee: u64 = conflicting_txs
             .iter()
-            .map(|(_, entry)| entry.fee_rate * entry.size as u64)
-            .sum();
+            .fold(0u64, |acc, (_, entry)| {
+                acc.saturating_add(entry.fee_rate.saturating_mul(entry.size as u64))
+            });
+        let max_conflicting_fee_rate: u64 = conflicting_txs
+            .iter()
+            .map(|(_, entry)| entry.fee_rate)
+            .max()
+            .unwrap_or(0);
 
-        // Calculate the new transaction size
-        let new_tx_size = match bincode::serialize(&new_transaction) {
-            Ok(bytes) => bytes.len(),
-            Err(e) => return Err(MempoolError::SerializationError(e.to_string())),
-        };
-
-        // Calculate the new transaction fee
-        let new_tx_fee = fee_rate * new_tx_size as u64;
-
-        // Check if the new transaction's fee is sufficiently higher than the conflicting transactions
+        let new_tx_fee = fee_rate.saturating_mul(new_tx_size as u64);
         let min_increase = 1.0 + (self.config.min_rbf_fee_increase / 100.0);
-        let min_required_fee = ((total_conflicting_fee as f64) * min_increase) as u64;
+        let min_required_fee = ((total_conflicting_fee as f64) * min_increase).ceil() as u64;
+        let min_required_fee_rate =
+            ((max_conflicting_fee_rate as f64) * min_increase).ceil() as u64;
 
+        if fee_rate < min_required_fee_rate {
+            return Err(MempoolError::FeeTooLow {
+                required: min_required_fee_rate,
+                provided: fee_rate,
+            });
+        }
         if new_tx_fee < min_required_fee {
             return Err(MempoolError::FeeTooLow {
                 required: min_required_fee,
@@ -480,25 +530,26 @@ impl TransactionPool {
             });
         }
 
-        // Remove all conflicting transactions
+        // Remove all conflicting transactions and account for freed bytes
         let mut removed_txs = Vec::new();
+        let mut freed_bytes: usize = 0;
         for (hash, _entry) in conflicting_txs {
             if let Some((_, entry)) = self.transactions.remove(&hash) {
-                // SECURITY (R3-53): Deregister the replaced transaction's spent outputs
-                // so the index reflects only live transactions.
                 for input_ref in Self::input_refs(&entry.transaction) {
                     self.spent_outputs.remove(&input_ref);
                 }
+                freed_bytes = freed_bytes.saturating_add(entry.size);
                 removed_txs.push(entry.transaction);
             }
         }
+        if freed_bytes > 0 {
+            self.rate_limiter.record_removal(freed_bytes);
+        }
 
-        // SECURITY (R3-53): Register the replacement transaction's spent outputs.
         for input_ref in Self::input_refs(&new_transaction) {
             self.spent_outputs.insert(input_ref, tx_hash);
         }
 
-        // Add the new transaction
         let new_entry = MempoolEntry {
             transaction: new_transaction.clone(),
             timestamp: SystemTime::now(),
@@ -507,12 +558,11 @@ impl TransactionPool {
         };
 
         self.transactions.insert(tx_hash, new_entry);
+        self.rate_limiter.record_addition(new_tx_size);
 
-        // If we only replaced one transaction, return it
         if removed_txs.len() == 1 {
             Ok(Some(removed_txs.remove(0)))
         } else {
-            // We replaced multiple transactions, return None to indicate this wasn't a 1:1 replacement
             Ok(None)
         }
     }
@@ -571,8 +621,8 @@ impl TransactionPool {
             .map(|entry| entry.fee_rate * entry.size as u64)
             .sum();
 
-        // Calculate average fee rate
-        let avg_fee_rate = if transaction_count > 0 {
+        // Calculate average fee rate (guard total_size > 0 against divide-by-zero panic)
+        let avg_fee_rate = if total_size > 0 {
             total_fee / total_size as u64
         } else {
             0
@@ -631,9 +681,9 @@ impl TransactionPool {
             _ => entries.sort_by(|a, b| b.fee_rate.cmp(&a.fee_rate)), // Default to fee_rate desc
         }
 
-        // Apply pagination
+        // Apply pagination (saturating_add prevents usize::MAX overflow slice panic)
         let start = offset.min(entries.len());
-        let end = (offset + limit).min(entries.len());
+        let end = offset.saturating_add(limit).min(entries.len());
 
         Ok(entries[start..end].to_vec())
     }
@@ -749,28 +799,24 @@ impl TransactionPool {
     /// Estimate fee for target confirmation
     pub fn estimate_fee(&self, target_conf: u32) -> Result<TransactionFees, MempoolError> {
         // Simple fee estimation based on current mempool state
-        let transaction_count = self.transactions.len();
+        let mut fee_rates: Vec<u64> = self
+            .transactions
+            .iter()
+            .map(|entry| entry.fee_rate)
+            .collect();
+        fee_rates.sort_unstable();
 
-        let (low_priority, normal_priority, high_priority) = if transaction_count == 0 {
-            // Empty mempool, use minimum rates
+        let (low_priority, normal_priority, high_priority) = if fee_rates.is_empty() {
             (
                 self.config.min_fee_rate,
-                self.config.min_fee_rate * 2,
-                self.config.min_fee_rate * 5,
+                self.config.min_fee_rate.saturating_mul(2),
+                self.config.min_fee_rate.saturating_mul(5),
             )
         } else {
-            // Calculate percentiles from current mempool
-            let mut fee_rates: Vec<u64> = self
-                .transactions
-                .iter()
-                .map(|entry| entry.fee_rate)
-                .collect();
-            fee_rates.sort();
-
             let len = fee_rates.len();
             let low = fee_rates[len / 4].max(self.config.min_fee_rate);
-            let normal = fee_rates[len / 2].max(self.config.min_fee_rate * 2);
-            let high = fee_rates[len * 3 / 4].max(self.config.min_fee_rate * 5);
+            let normal = fee_rates[len / 2].max(self.config.min_fee_rate.saturating_mul(2));
+            let high = fee_rates[len * 3 / 4].max(self.config.min_fee_rate.saturating_mul(5));
 
             (low, normal, high)
         };

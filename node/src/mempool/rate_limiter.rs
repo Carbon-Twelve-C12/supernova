@@ -283,14 +283,70 @@ impl MempoolRateLimiter {
         Ok(())
     }
     
+    /// Check size, minimum fee rate, and per-peer rate limits WITHOUT rejecting on
+    /// global memory cap (used by `TransactionPool` so higher-fee transactions can
+    /// evict lower-fee entries when the 300 MiB ceiling is reached — W2-04).
+    pub fn check_peer_and_size_limits(
+        &self,
+        peer_id: Option<&str>,
+        tx_size: usize,
+        fee_rate: u64,
+    ) -> Result<(), MempoolError> {
+        if tx_size > MempoolDoSConfig::MAX_SINGLE_TX_SIZE {
+            self.rejected_by_size.fetch_add(1, Ordering::Relaxed);
+            return Err(MempoolError::TransactionTooLarge {
+                size: tx_size,
+                max: MempoolDoSConfig::MAX_SINGLE_TX_SIZE,
+            });
+        }
+
+        if fee_rate < self.min_fee_rate {
+            return Err(MempoolError::FeeTooLow {
+                required: self.min_fee_rate,
+                provided: fee_rate,
+            });
+        }
+
+        if let Some(peer) = peer_id {
+            let mut rate_limit = self
+                .peer_limits
+                .entry(peer.to_string())
+                .or_insert_with(PeerRateLimit::new);
+
+            if !rate_limit.check_and_update(tx_size) {
+                self.rejected_by_rate_limit.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "Peer {} exceeded rate limit: {} txs/minute",
+                    peer,
+                    MempoolDoSConfig::MAX_TXS_PER_PEER_PER_MINUTE
+                );
+                return Err(MempoolError::RateLimitExceeded {
+                    peer: peer.to_string(),
+                    limit: MempoolDoSConfig::MAX_TXS_PER_PEER_PER_MINUTE,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Record transaction addition (updates memory usage)
     pub fn record_addition(&self, tx_size: usize) {
         self.global_memory_usage.fetch_add(tx_size, Ordering::Relaxed);
     }
     
-    /// Record transaction removal (updates memory usage)
+    /// Record transaction removal (saturating CAS prevents wraparound to `usize::MAX`)
     pub fn record_removal(&self, tx_size: usize) {
-        self.global_memory_usage.fetch_sub(tx_size, Ordering::Relaxed);
+        let _ = self
+            .global_memory_usage
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(tx_size))
+            });
+    }
+
+    /// Reset global memory usage counter to zero (called by `clear_all()`)
+    pub fn reset_memory_usage(&self) {
+        self.global_memory_usage.store(0, Ordering::Relaxed);
     }
     
     /// Get current memory usage

@@ -1,58 +1,60 @@
 /* =====================================================================
-   Supernova Environmental Dashboard — Plain CSS Design System
-   Inspired by aicss.dev, beautifului.dev, mdxcn.dev, marcjohnson.xyz
-   Zero Bootstrap bloat · Dark-first obsidian telemetry aesthetic
+   Supernova Environmental Dashboard — Unified Plain CSS Design System
+   Synthesizing Zcash, Paradigm, beautifului.dev, aicss.dev, mdxcn.dev
    ===================================================================== */
-:root {
-    --sn-bg: #07080b;
-    --sn-bg-elevated: #0d1016;
-    --sn-surface: #11151e;
-    --sn-surface-hover: #161c28;
-    --sn-terminal-bg: #050608;
-    --sn-border: rgba(255, 255, 255, 0.08);
-    --sn-border-strong: rgba(255, 255, 255, 0.16);
-    --sn-text: #eef2f7;
-    --sn-text-secondary: #98a2b3;
-    --sn-text-muted: #667085;
-    --sn-accent: #10b981;
-    --sn-accent-soft: rgba(16, 185, 129, 0.14);
-    --sn-cyan: #22d3ee;
-    --sn-cyan-soft: rgba(34, 211, 238, 0.12);
-    --sn-amber: #f59e0b;
-    --sn-amber-soft: rgba(245, 158, 11, 0.14);
-    --sn-crimson: #f43f5e;
-    --sn-crimson-soft: rgba(244, 63, 94, 0.14);
-    --sn-violet: #a78bfa;
-    --sn-violet-soft: rgba(167, 139, 250, 0.14);
-    --sn-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px rgba(0, 0, 0, 0.45);
-    --sn-radius: 10px;
-    --sn-radius-sm: 6px;
-    --sn-font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", Roboto, sans-serif;
-    --sn-font-mono: ui-monospace, "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace;
+:root,
+[data-theme="light"] {
+    --sn-bg: #F6F4EF;
+    --sn-bg-elevated: #FFFFFF;
+    --sn-surface: #FFFFFF;
+    --sn-surface-hover: #EFECE5;
+    --sn-terminal-bg: #0E1014;
+    --sn-border: rgba(11, 12, 14, 0.10);
+    --sn-border-strong: rgba(11, 12, 14, 0.20);
+    --sn-text: #0B0C0E;
+    --sn-text-secondary: #4E5056;
+    --sn-text-muted: #787A82;
+    --sn-accent: #C6862A;
+    --sn-accent-soft: rgba(198, 134, 42, 0.11);
+    --sn-cyan: #15803D;
+    --sn-cyan-soft: rgba(21, 128, 61, 0.10);
+    --sn-amber: #C6862A;
+    --sn-amber-soft: rgba(198, 134, 42, 0.11);
+    --sn-crimson: #B91C1C;
+    --sn-crimson-soft: rgba(185, 28, 28, 0.10);
+    --sn-violet: #4E5056;
+    --sn-violet-soft: rgba(78, 80, 86, 0.10);
+    --sn-pinstripe: rgba(11, 12, 14, 0.036);
+    --sn-shadow: 0 0 0 0.5px rgba(11, 12, 14, 0.11), 0 1px 2px rgba(11, 12, 14, 0.04), 0 4px 12px rgba(11, 12, 14, 0.03);
+    --sn-radius: 2px;
+    --sn-radius-sm: 2px;
+    --sn-font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --sn-font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
-[data-theme="light"] {
-    --sn-bg: #f7f8fa;
-    --sn-bg-elevated: #ffffff;
-    --sn-surface: #ffffff;
-    --sn-surface-hover: #f2f4f7;
-    --sn-terminal-bg: #0b0e14;
-    --sn-border: rgba(15, 23, 42, 0.09);
-    --sn-border-strong: rgba(15, 23, 42, 0.18);
-    --sn-text: #0f172a;
-    --sn-text-secondary: #475569;
-    --sn-text-muted: #64748b;
-    --sn-accent: #059669;
-    --sn-accent-soft: rgba(5, 150, 105, 0.12);
-    --sn-cyan: #0891b2;
-    --sn-cyan-soft: rgba(8, 145, 178, 0.12);
-    --sn-amber: #d97706;
-    --sn-amber-soft: rgba(217, 119, 6, 0.12);
-    --sn-crimson: #e11d48;
-    --sn-crimson-soft: rgba(225, 29, 72, 0.12);
-    --sn-violet: #7c3aed;
-    --sn-violet-soft: rgba(124, 58, 237, 0.12);
-    --sn-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.04);
+[data-theme="dark"] {
+    --sn-bg: #0B0C0E;
+    --sn-bg-elevated: #121418;
+    --sn-surface: #121418;
+    --sn-surface-hover: #171A21;
+    --sn-terminal-bg: #08090C;
+    --sn-border: rgba(242, 240, 234, 0.10);
+    --sn-border-strong: rgba(242, 240, 234, 0.20);
+    --sn-text: #F2F0EA;
+    --sn-text-secondary: #A1A3AA;
+    --sn-text-muted: #6C6F78;
+    --sn-accent: #E2A84B;
+    --sn-accent-soft: rgba(226, 168, 75, 0.14);
+    --sn-cyan: #22C55E;
+    --sn-cyan-soft: rgba(34, 197, 94, 0.12);
+    --sn-amber: #E2A84B;
+    --sn-amber-soft: rgba(226, 168, 75, 0.14);
+    --sn-crimson: #E07A7A;
+    --sn-crimson-soft: rgba(224, 122, 122, 0.14);
+    --sn-violet: #A1A3AA;
+    --sn-violet-soft: rgba(161, 163, 170, 0.12);
+    --sn-pinstripe: rgba(242, 240, 234, 0.032);
+    --sn-shadow: 0 0 0 0.5px rgba(242, 240, 234, 0.13), 0 1px 2px rgba(0, 0, 0, 0.45), 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
 *, *::before, *::after {
@@ -66,9 +68,13 @@ body {
     flex-direction: column;
     font-family: var(--sn-font-sans);
     background-color: var(--sn-bg);
-    background-image:
-        radial-gradient(960px 440px at 12% -12%, rgba(16, 185, 129, 0.09), transparent 60%),
-        radial-gradient(760px 380px at 88% -10%, rgba(34, 211, 238, 0.06), transparent 60%);
+    background-image: repeating-linear-gradient(
+        -45deg,
+        var(--sn-pinstripe) 0px,
+        var(--sn-pinstripe) 1px,
+        transparent 1px,
+        transparent 9px
+    );
     color: var(--sn-text);
     -webkit-font-smoothing: antialiased;
 }

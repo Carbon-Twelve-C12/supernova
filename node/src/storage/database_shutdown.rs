@@ -66,11 +66,10 @@ impl DatabaseShutdownHandler {
         }
     }
 
-    /// Perform a graceful database shutdown
+    /// Perform a graceful database shutdown (always resets `shutdown_in_progress` on exit — SM-NODE-08)
     pub async fn shutdown(&self) -> Result<(), StorageError> {
         let start_time = Instant::now();
 
-        // Check if shutdown is already in progress
         {
             let mut in_progress = self.shutdown_in_progress.write().await;
             if *in_progress {
@@ -80,6 +79,13 @@ impl DatabaseShutdownHandler {
             *in_progress = true;
         }
 
+        let result = self.shutdown_steps(start_time).await;
+        // Always reset flag even if an intermediate step returned Err (prevents wedged retry)
+        *self.shutdown_in_progress.write().await = false;
+        result
+    }
+
+    async fn shutdown_steps(&self, start_time: Instant) -> Result<(), StorageError> {
         info!("Starting graceful database shutdown...");
 
         // Step 1: Stop accepting new writes
@@ -109,14 +115,17 @@ impl DatabaseShutdownHandler {
         // Step 7: Close write-ahead log
         self.close_wal().await?;
 
+        // Clear dirty-open marker before final sync so next boot knows shutdown was clean
+        {
+            let db = self.db.read().await;
+            db.store_metadata(b"db_open_dirty", b"false")?;
+        }
+
         // Step 8: Final sync and close database
         self.close_database().await?;
 
         let duration = start_time.elapsed();
         info!("Database shutdown completed in {:?}", duration);
-
-        // Reset shutdown flag
-        *self.shutdown_in_progress.write().await = false;
 
         Ok(())
     }
@@ -339,19 +348,27 @@ impl DatabaseStartupHandler {
 
     /// Check if the database was cleanly shut down
     pub async fn check_clean_shutdown(&self, db: &BlockchainDB) -> Result<bool, StorageError> {
-        // Check shutdown flags
+        // W2-06: Catch SIGKILL crashes even after an earlier clean shutdown
+        if let Some(open_dirty) = db.get_metadata(b"db_open_dirty")? {
+            if open_dirty.as_ref() == b"true" {
+                warn!("Database was still marked open/dirty (possible SIGKILL) — recovery required");
+                return Ok(false);
+            }
+        }
+
         if let Some(shutdown_flag) = db.get_metadata(b"shutdown_in_progress")? {
-            if shutdown_flag == b"true" {
+            if shutdown_flag.as_ref() == b"true" {
                 warn!("Database was not cleanly shut down - shutdown was in progress");
                 return Ok(false);
             }
         }
 
-        if let Some(_) = db.get_metadata(b"emergency_shutdown")? {
-            warn!("Database underwent emergency shutdown");
-            // Clear the emergency flag
-            db.store_metadata(b"emergency_shutdown", b"")?;
-            return Ok(false);
+        if let Some(emergency_flag) = db.get_metadata(b"emergency_shutdown")? {
+            if !emergency_flag.is_empty() && emergency_flag.as_ref() != b"false" {
+                warn!("Database underwent emergency shutdown");
+                db.store_metadata(b"emergency_shutdown", b"false")?;
+                return Ok(false);
+            }
         }
 
         if let Some(last_shutdown) = db.get_metadata(b"last_clean_shutdown")? {
@@ -372,7 +389,8 @@ impl DatabaseStartupHandler {
         Ok(false)
     }
 
-    /// Perform database recovery if needed
+    /// Perform database recovery if needed, then arm `db_open_dirty = true` durably
+    /// so any subsequent SIGKILL crash is guaranteed to trigger recovery on restart.
     pub async fn recover_if_needed(&self, db: &mut BlockchainDB) -> Result<(), StorageError> {
         let was_clean = self.check_clean_shutdown(db).await?;
 
@@ -394,10 +412,15 @@ impl DatabaseStartupHandler {
             info!("Database recovery completed");
         }
 
+        // Arm dirty-open marker durably until graceful shutdown clears it
+        db.store_metadata(b"db_open_dirty", b"true")?;
+        db.flush()?;
+
         Ok(())
     }
 
-    /// Replay write-ahead log entries
+    /// Replay write-ahead log entries (covers ALL data-mutating JournalEntry variants and
+    /// flushes DB durably BEFORE clearing the WAL — W2-06).
     async fn replay_wal(&self, db: &mut BlockchainDB) -> Result<(), StorageError> {
         info!("Replaying write-ahead log...");
 
@@ -419,16 +442,31 @@ impl DatabaseStartupHandler {
                 JournalEntry::TransactionWrite { hash, data } => {
                     db.store_transaction(&hash, &data)?;
                 }
+                JournalEntry::UtxoWrite {
+                    tx_hash,
+                    index,
+                    data,
+                } => {
+                    db.store_utxo(&tx_hash, index, &data)?;
+                }
+                JournalEntry::UtxoDelete { tx_hash, index } => {
+                    db.remove_utxo(&tx_hash, index)?;
+                }
                 JournalEntry::MetadataWrite { key, value } => {
                     db.store_metadata(&key, &value)?;
                 }
-                _ => {
-                    // Handle other entry types
+                JournalEntry::HeightIndexWrite { height, block_hash } => {
+                    db.store_block_height_index(height, &block_hash)?;
                 }
+                JournalEntry::BatchStart { .. }
+                | JournalEntry::BatchCommit { .. }
+                | JournalEntry::BatchRollback { .. }
+                | JournalEntry::Checkpoint { .. } => {}
             }
         }
 
-        // Clear the replayed entries
+        // Flush replayed DB writes durably BEFORE clearing WAL (crash-safe order!)
+        db.flush()?;
         wal.clear_pending().await?;
 
         info!("WAL replay completed");

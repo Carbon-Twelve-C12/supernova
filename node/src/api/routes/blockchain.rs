@@ -449,21 +449,58 @@ pub async fn submit_transaction(
     request: web::Json<SubmitTxRequest>,
     node: NodeData,
 ) -> ApiResult<TransactionSubmissionResponse> {
+    // Bound raw hex size before decoding to prevent OOM DoS
+    let max_hex_len = crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE * 2;
+    if request.raw_tx.len() > max_hex_len {
+        return Err(ApiError::bad_request(
+            "Transaction exceeds maximum allowed size",
+        ));
+    }
+
     // Parse the raw transaction
     let tx_data = hex::decode(&request.raw_tx)
         .map_err(|_| ApiError::bad_request("Invalid transaction format"))?;
 
-    // Deserialize the transaction
-    let tx = bincode::deserialize::<supernova_core::types::transaction::Transaction>(&tx_data)
-        .map_err(|_| ApiError::bad_request("Invalid transaction format"))?;
+    // Bounded deserialization
+    let tx = crate::network::message::bincode_deserialize_bounded::<
+        supernova_core::types::transaction::Transaction,
+    >(
+        &tx_data,
+        crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE,
+    )
+    .map_err(|_| ApiError::bad_request("Invalid transaction format"))?;
 
     let txid = hex::encode(tx.hash());
 
-    // Add to mempool with default fee rate
-    match node.mempool().add_transaction(tx.clone(), 1000) {
+    // SECURITY (W2-08): Verify cryptographic authorization against the UTXO set,
+    // reject reserved soft-fork witness versions, and compute the real UTXO-backed
+    // fee rate before admitting to the mempool (fail-closed, matching sendrawtransaction).
+    let fee_rate = {
+        let chain_arc = node.chain_state();
+        let chain = chain_arc
+            .read()
+            .map_err(|_| ApiError::internal_error("Chain state lock unavailable"))?;
+        if chain.spends_reserved_soft_fork(&tx) {
+            return Err(ApiError::bad_request(
+                "Non-standard transaction: spends reserved soft-fork witness version (v4..v15)",
+            ));
+        }
+        if let Err(e) = chain.verify_transaction_authorization(&tx) {
+            return Err(ApiError::bad_request(format!(
+                "Transaction authorization failed: {}",
+                e
+            )));
+        }
+        chain.calculate_transaction_fee_rate(&tx).ok_or_else(|| {
+            ApiError::bad_request("Transaction inputs missing or fee invalid")
+        })?
+    };
+
+    // Add to mempool with the real UTXO-backed fee rate
+    match node.mempool().add_transaction(tx.clone(), fee_rate) {
         Ok(()) => {
-            // Broadcast to network
-            node.broadcast_transaction(&tx);
+            // Broadcast directly to the P2P network (tx is already in mempool)
+            node.network().broadcast_transaction(&tx);
 
             Ok(TransactionSubmissionResponse {
                 txid: Some(txid),

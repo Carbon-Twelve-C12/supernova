@@ -349,7 +349,28 @@ impl ApiServer {
         // The `handle_jsonrpc` / `handle_jsonrpc_batch` handlers extract this
         // as `web::Data<Arc<ApiRateLimiter>>`; without registering it here,
         // actix data extraction fails and every POST to `/` returns 500.
-        let api_rate_limiter = web::Data::new(Arc::new(ApiRateLimiter::new()));
+        let api_rate_limiter_inner = Arc::new(ApiRateLimiter::new());
+        let _api_rl_cleanup = api_rate_limiter_inner.spawn_cleanup_task();
+        let api_rate_limiter = web::Data::new(api_rate_limiter_inner);
+
+        // SECURITY (W2-08): Periodically evict expired AuthRateLimiter entries
+        // so credential-stuffing sweeps cannot grow `failed_attempts` unboundedly.
+        {
+            let auth_rl_cleanup = Arc::clone(&auth_rate_limiter);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    auth_rl_cleanup.cleanup();
+                }
+            });
+        }
+
+        // SECURITY (W2-08): Construct a single shared REST `RateLimiter` outside
+        // `HttpServer::new` so all Actix workers share one `Arc<RateLimiterState>`
+        // instead of multiplying the per-IP limit by the worker count.
+        let rest_rate_limiter = rate_limiting::RateLimiter::new(rate_limit);
 
         // Set up the HTTP server. The factory closure is invoked per worker;
         // middleware values must be freshly constructed each call because
@@ -390,7 +411,7 @@ impl ApiServer {
                 .wrap(auth)
                 .wrap(build_cors(&allowed_origins))
                 .wrap(middleware::Logger::default())
-                .wrap(rate_limiting::RateLimiter::new(rate_limit))
+                .wrap(rest_rate_limiter.clone())
                 .configure(routes::configure);
 
             if enable_docs {

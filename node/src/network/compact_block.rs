@@ -23,39 +23,26 @@ use std::time::Instant;
 
 use crate::network::message::MessageSizeLimits;
 
-/// Hard cap on the decompressed output of any compact-block payload.
-///
-/// A zstd frame can claim an arbitrary "content size" and, more importantly,
-/// a small frame can legitimately expand to an unbounded amount of data. An
-/// attacker can therefore send a ~kilobyte payload that would decompress to
-/// gigabytes (a classic "decompression bomb") and exhaust node memory.
-///
-/// We bound the output at [`MessageSizeLimits::MAX_BLOCK_SIZE`] (4 MiB) — the
-/// same cap enforced on inbound P2P messages — and stream-decode so we can
-/// abort as soon as the limit is crossed rather than allocating first and
-/// checking afterwards.
+/// Hard cap on the cumulative decompressed output across an entire compact block.
 const MAX_DECOMPRESSED_SIZE: usize = MessageSizeLimits::MAX_BLOCK_SIZE;
 
+/// Hard cap on any single decompressed prefilled transaction inside a compact block.
+const MAX_SINGLE_TX_DECOMPRESSED_SIZE: usize = MessageSizeLimits::MAX_TRANSACTION_SIZE;
+
 /// Conservative lower bound on the serialized size of a single transaction.
-///
-/// Used only to derive a sane upper bound on how many transactions a valid
-/// block can possibly contain. A minimal transaction (version, one input, one
-/// output, lock time) serializes to well over this many bytes, so this is a
-/// safe floor that never rejects a legitimate block.
 const MIN_TRANSACTION_SIZE: usize = 64;
 
-/// Maximum number of transactions a valid block can hold, and therefore the
-/// maximum length we accept for any of the attacker-controlled, per-index
-/// vectors in a decoded [`CompactBlock`] (`short_ids`, `prefilled_txs`,
-/// `missing_indices`).
-///
-/// A `CompactBlock` is a fully peer-supplied `Deserialize` struct with no
-/// intrinsic length caps. Without this bound a malicious peer could send a
-/// ~4 MiB message whose vectors are large enough to force expensive
-/// allocation and reconstruction work *before* any block/PoW validation runs.
-/// This equals `MAX_BLOCK_SIZE / MIN_TRANSACTION_SIZE` (65536), which also
-/// matches the `u16` index space used for `prefilled_txs`/`missing_indices`.
-const MAX_COMPACT_BLOCK_TXS: usize = MessageSizeLimits::MAX_BLOCK_SIZE / MIN_TRANSACTION_SIZE;
+/// Maximum number of transactions accepted in a `CompactBlock` (`short_ids`,
+/// `prefilled_txs`, `missing_indices`), strictly bounded to `u16::MAX` so
+/// `i as u16` indexing can never wrap or collide.
+const MAX_COMPACT_BLOCK_TXS: usize = {
+    let by_size = MessageSizeLimits::MAX_BLOCK_SIZE / MIN_TRANSACTION_SIZE;
+    if by_size > u16::MAX as usize {
+        u16::MAX as usize
+    } else {
+        by_size
+    }
+};
 
 /// Compact block structure optimized for Supernova
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,12 +154,16 @@ pub fn compress_quantum_data(data: &[u8]) -> Vec<u8> {
 /// payload that would expand beyond that cap is rejected without materialising
 /// the full decompressed buffer (decompression-bomb defense).
 pub fn decompress_quantum_data(data: &[u8]) -> Result<Vec<u8>, String> {
-    // Check minimum size
+    decompress_quantum_data_with_limit(data, MAX_DECOMPRESSED_SIZE)
+}
+
+/// Decompress quantum signature data with an explicit hard byte ceiling `max_bytes`
+/// (used to enforce BOTH per-transaction and cumulative compact-block budgets).
+pub fn decompress_quantum_data_with_limit(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     if data.len() < 5 {
         return Err("Data too short".to_string());
     }
 
-    // Verify magic bytes
     if &data[0..4] != &QUANTUM_COMPRESSION_MAGIC {
         return Err("Invalid compression format".to_string());
     }
@@ -182,37 +173,28 @@ pub fn decompress_quantum_data(data: &[u8]) -> Result<Vec<u8>, String> {
 
     match compression_type {
         0x00 => {
-            // Uncompressed — still reject anything above the cap so a single
-            // large uncompressed envelope can't slip past the streaming cap
-            // applied to the zstd branch below.
-            if payload.len() > MAX_DECOMPRESSED_SIZE {
+            if payload.len() > max_bytes {
                 return Err(format!(
                     "Uncompressed payload exceeds {} byte cap: {} bytes",
-                    MAX_DECOMPRESSED_SIZE,
+                    max_bytes,
                     payload.len()
                 ));
             }
             Ok(payload.to_vec())
         }
         0x01 => {
-            // Zstd compressed — stream-decode with a hard output cap.
-            //
-            // We take `MAX_DECOMPRESSED_SIZE + 1` bytes out of the decoder so
-            // that exceeding the cap by even a single byte is observable: if
-            // the final buffer length is > cap, the frame was too large and
-            // we error out before the caller ever sees partial data.
             let mut decoder = zstd::stream::read::Decoder::new(payload)
                 .map_err(|e| format!("Decompression failed: {}", e))?;
             let mut output = Vec::new();
             decoder
                 .by_ref()
-                .take(MAX_DECOMPRESSED_SIZE as u64 + 1)
+                .take((max_bytes as u64).saturating_add(1))
                 .read_to_end(&mut output)
                 .map_err(|e| format!("Decompression failed: {}", e))?;
-            if output.len() > MAX_DECOMPRESSED_SIZE {
+            if output.len() > max_bytes {
                 return Err(format!(
                     "Decompressed size exceeds {} byte cap (possible decompression bomb)",
-                    MAX_DECOMPRESSED_SIZE
+                    max_bytes
                 ));
             }
             Ok(output)
@@ -358,13 +340,28 @@ impl CompactBlockEncoder {
         compress_quantum_data(&serialized)
     }
 
-    /// Decompress a transaction
+    /// Decompress a transaction under the single-transaction size cap (`1 MiB`)
     pub fn decompress_transaction(compressed: &[u8]) -> Result<Transaction, CompactBlockError> {
-        let decompressed = decompress_quantum_data(compressed)
-            .map_err(|e| CompactBlockError::DeserializationError(e))?;
+        let (tx, _) = Self::decompress_transaction_with_budget(
+            compressed,
+            MAX_SINGLE_TX_DECOMPRESSED_SIZE,
+        )?;
+        Ok(tx)
+    }
 
-        bincode::deserialize(&decompressed)
-            .map_err(|e| CompactBlockError::DeserializationError(e.to_string()))
+    /// Decompress a transaction under an explicit byte budget, returning `(tx, decompressed_bytes)`
+    /// so callers can enforce a cumulative block-wide decompression ceiling (W2-01).
+    pub fn decompress_transaction_with_budget(
+        compressed: &[u8],
+        budget_bytes: usize,
+    ) -> Result<(Transaction, usize), CompactBlockError> {
+        let cap = budget_bytes.min(MAX_SINGLE_TX_DECOMPRESSED_SIZE);
+        let decompressed = decompress_quantum_data_with_limit(compressed, cap)
+            .map_err(CompactBlockError::DeserializationError)?;
+        let len = decompressed.len();
+        let tx = crate::network::message::bincode_deserialize_bounded(&decompressed, cap)
+            .map_err(CompactBlockError::DeserializationError)?;
+        Ok((tx, len))
     }
 
     /// Get the SipHash keys (needed for decoding)
@@ -442,18 +439,25 @@ impl CompactBlockDecoder {
 
         let mut transactions = Vec::new();
         let mut missing_index = 0;
+        // Cumulative decompression budget across ALL prefilled txs (prevents ~195 GiB OOM bomb)
+        let mut remaining_decompressed_budget: usize = MAX_DECOMPRESSED_SIZE;
 
         // Reconstruct transactions in order
         for (i, short_id) in compact.short_ids.iter().enumerate() {
             let index = i as u16;
-            // Check if this index is prefilled. The encoder wraps each
-            // prefilled transaction in the QSC compression envelope (see
-            // `compress_transaction`), so we must decompress before the
-            // bincode deserialization — going straight to bincode would
-            // try to parse the QSC magic bytes as a `Transaction` and fail
-            // every single time.
             if let Some(prefilled) = prefilled_by_index.get(&index) {
-                let tx = CompactBlockEncoder::decompress_transaction(&prefilled.transaction)?;
+                if remaining_decompressed_budget == 0 {
+                    return Err(CompactBlockError::DeserializationError(
+                        "CompactBlock cumulative decompressed size exceeds MAX_BLOCK_SIZE"
+                            .to_string(),
+                    ));
+                }
+                let (tx, used_bytes) = CompactBlockEncoder::decompress_transaction_with_budget(
+                    &prefilled.transaction,
+                    remaining_decompressed_budget,
+                )?;
+                remaining_decompressed_budget =
+                    remaining_decompressed_budget.saturating_sub(used_bytes);
                 transactions.push(tx);
                 continue;
             }

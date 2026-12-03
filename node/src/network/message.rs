@@ -48,8 +48,30 @@ impl MessageSizeLimits {
     
     /// Maximum header message size
     /// 
-    /// Block headers are small (~80 bytes each), but allow batches.
+    /// Block headers are small (~84 bytes each), but allow batches.
     pub const MAX_HEADERS_SIZE: usize = 2 * 1024 * 1024; // 2 MB (~25,000 headers)
+}
+
+/// Deserialize untrusted bytes with `bincode` under strict byte/allocation bounds
+/// and trailing-byte rejection (prevents allocation amplification and trailing garbage).
+pub fn bincode_deserialize_bounded<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<T, String> {
+    use bincode::Options;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "payload exceeds max size ({} > {} bytes)",
+            bytes.len(),
+            max_bytes
+        ));
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(max_bytes as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)
+        .map_err(|e| e.to_string())
 }
 
 /// Maximum size of a network message in bytes
@@ -417,6 +439,33 @@ impl MessageHandler {
             | ProtocolMessage::FilterClear => {
                 // Simple messages or messages with validation handled elsewhere
                 // No additional validation needed at this layer
+            }
+            ProtocolMessage::PqHandshakeInit { target_peer, init } => {
+                if target_peer.is_empty() || target_peer.len() > 256 {
+                    return Err(format!("Invalid PQ handshake target_peer length: {}", target_peer.len()));
+                }
+                if init.initiator_ml_kem_1024_ek.is_empty() || init.initiator_ml_kem_1024_ek.len() > 4096 {
+                    return Err("Invalid ML-KEM encapsulation key length".to_string());
+                }
+            }
+            ProtocolMessage::PqHandshakeResponse { target_peer, response } => {
+                if target_peer.is_empty() || target_peer.len() > 256 {
+                    return Err(format!("Invalid PQ handshake target_peer length: {}", target_peer.len()));
+                }
+                if response.ml_kem_1024_ciphertext.is_empty() || response.ml_kem_1024_ciphertext.len() > 4096 {
+                    return Err("Invalid ML-KEM ciphertext length".to_string());
+                }
+            }
+            ProtocolMessage::PqEncryptedFrame { target_peer, frame } => {
+                if target_peer.is_empty() || target_peer.len() > 256 {
+                    return Err(format!("Invalid PQ encrypted frame target_peer length: {}", target_peer.len()));
+                }
+                if frame.is_empty() || frame.len() > MessageSizeLimits::MAX_MESSAGE_SIZE {
+                    return Err(format!(
+                        "Invalid PQ encrypted frame size: {} bytes",
+                        frame.len()
+                    ));
+                }
             }
         }
         Ok(())

@@ -533,18 +533,25 @@ impl QuantumProtocolHandler {
 }
 
 /// P2P Errors
-/// Protocol identifier advertised via libp2p Identify for Hybrid X25519 + ML-KEM-768 sessions.
-pub const HYBRID_PQ_P2P_PROTOCOL_VERSION: &str = "/supernova/pq-hybrid-mlkem768/1.0.0";
+/// Protocol identifier advertised via libp2p Identify for Hybrid X25519 + NIST FIPS 203 ML-KEM-1024 sessions.
+pub const HYBRID_PQ_P2P_PROTOCOL_VERSION: &str = "/supernova/pq-hybrid-mlkem1024/2.0.0";
 
-/// Ephemeral X25519 scalar + Montgomery public point helper using `curve25519-dalek`.
-fn generate_ephemeral_x25519() -> ([u8; 32], [u8; 32]) {
+/// Minimum allowed ML-DSA security level on Hybrid PQ P2P handshakes (rejects Level 1 downgrade).
+pub const MIN_HYBRID_PQ_SECURITY_LEVEL: u8 = 3;
+
+/// Ephemeral X25519 scalar + Montgomery public point helper using RFC 7748 clamping & zeroization.
+fn generate_ephemeral_x25519() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     use curve25519_dalek::{constants::X25519_BASEPOINT, Scalar};
     use rand::{rngs::OsRng, RngCore};
-    let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
-    let scalar = Scalar::from_bytes_mod_order(secret);
+    let mut secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *secret);
+    // RFC 7748 §5 X25519 scalar clamping (clears low 3 bits for cofactor 8, sets bit 254, clears bit 255)
+    secret[0] &= 248;
+    secret[31] &= 127;
+    secret[31] |= 64;
+    let scalar = Scalar::from_bytes_mod_order(*secret);
     let public = (X25519_BASEPOINT * scalar).to_bytes();
-    (scalar.to_bytes(), public)
+    (Zeroizing::new(scalar.to_bytes()), public)
 }
 
 fn x25519_diffie_hellman(secret_bytes: &[u8; 32], peer_public: &[u8; 32]) -> Result<[u8; 32], P2PError> {
@@ -629,17 +636,18 @@ impl HybridPqSession {
     ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
         use sha3::{Digest, Sha3_512};
         let mut h = Sha3_512::new();
-        h.update(b"supernova-p2p-directional-keys-v1");
+        h.update(b"supernova-p2p-directional-keys-v2");
         h.update(master_key);
-        let digest = h.finalize();
-        let mut init_to_resp = [0u8; 32];
-        let mut resp_to_init = [0u8; 32];
+        let mut digest = Zeroizing::new([0u8; 64]);
+        digest.copy_from_slice(&h.finalize());
+        let mut init_to_resp = Zeroizing::new([0u8; 32]);
+        let mut resp_to_init = Zeroizing::new([0u8; 32]);
         init_to_resp.copy_from_slice(&digest[..32]);
         resp_to_init.copy_from_slice(&digest[32..64]);
         if is_initiator {
-            (Zeroizing::new(init_to_resp), Zeroizing::new(resp_to_init))
+            (init_to_resp, resp_to_init)
         } else {
-            (Zeroizing::new(resp_to_init), Zeroizing::new(init_to_resp))
+            (resp_to_init, init_to_resp)
         }
     }
 
@@ -682,7 +690,9 @@ impl HybridPqSession {
         let seq = u64::from_be_bytes([
             frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7],
         ]);
-        if seq < self.recv_counter {
+        // Reject replayed/out-of-order frames AND `u64::MAX` (prevents saturating_add
+        // counter pinning / infinite replay at u64::MAX; matches encrypt_frame's checked_add).
+        if seq == u64::MAX || seq < self.recv_counter {
             return Err(P2PError::DecryptionFailed);
         }
 
@@ -704,44 +714,71 @@ impl HybridPqSession {
 
 impl QuantumP2PConfig {
     fn hybrid_init_signing_bytes(
+        protocol_version: u8,
         x25519_pk: &[u8; 32],
         ml_kem_ek: &[u8],
         mldsa_pk: &[u8],
         security_level: u8,
         nonce: &[u8; 16],
+        channel_binding: &[u8],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64 + ml_kem_ek.len() + mldsa_pk.len());
-        buf.extend_from_slice(b"supernova-hybrid-init-v1");
+        let mut buf = Vec::with_capacity(
+            96 + ml_kem_ek.len() + mldsa_pk.len() + channel_binding.len(),
+        );
+        buf.extend_from_slice(b"supernova-hybrid-init-v2");
+        buf.push(protocol_version);
         buf.extend_from_slice(x25519_pk);
+        buf.extend_from_slice(&(ml_kem_ek.len() as u32).to_le_bytes());
         buf.extend_from_slice(ml_kem_ek);
+        buf.extend_from_slice(&(mldsa_pk.len() as u32).to_le_bytes());
         buf.extend_from_slice(mldsa_pk);
         buf.push(security_level);
         buf.extend_from_slice(nonce);
+        buf.extend_from_slice(&(channel_binding.len() as u32).to_le_bytes());
+        buf.extend_from_slice(channel_binding);
         buf
     }
 
     fn hybrid_resp_signing_bytes(
+        protocol_version: u8,
         init_transcript: &[u8],
         resp_x25519_pk: &[u8; 32],
         ml_kem_ct: &[u8],
         resp_mldsa_pk: &[u8],
         security_level: u8,
         nonce: &[u8; 16],
+        channel_binding: &[u8],
     ) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(64 + init_transcript.len() + ml_kem_ct.len() + resp_mldsa_pk.len());
-        buf.extend_from_slice(b"supernova-hybrid-resp-v1");
+        let mut buf = Vec::with_capacity(
+            96 + init_transcript.len() + ml_kem_ct.len() + resp_mldsa_pk.len() + channel_binding.len(),
+        );
+        buf.extend_from_slice(b"supernova-hybrid-resp-v2");
+        buf.push(protocol_version);
+        buf.extend_from_slice(&(init_transcript.len() as u32).to_le_bytes());
         buf.extend_from_slice(init_transcript);
         buf.extend_from_slice(resp_x25519_pk);
+        buf.extend_from_slice(&(ml_kem_ct.len() as u32).to_le_bytes());
         buf.extend_from_slice(ml_kem_ct);
+        buf.extend_from_slice(&(resp_mldsa_pk.len() as u32).to_le_bytes());
         buf.extend_from_slice(resp_mldsa_pk);
         buf.push(security_level);
         buf.extend_from_slice(nonce);
+        buf.extend_from_slice(&(channel_binding.len() as u32).to_le_bytes());
+        buf.extend_from_slice(channel_binding);
         buf
     }
 
-    /// Step 1 (Initiator): generate ephemeral X25519 + FIPS 203 ML-KEM-768 keys
+    /// Step 1 (Initiator): generate ephemeral X25519 + FIPS 203 ML-KEM-1024 keys
     /// and sign the handshake init with our long-term FIPS 204 ML-DSA identity.
     pub fn initiate_hybrid_handshake(&self) -> Result<(HybridHandshakeInit, HybridHandshakePending), P2PError> {
+        self.initiate_hybrid_handshake_bound(b"")
+    }
+
+    /// Step 1 (Initiator) with explicit transport/PeerId channel binding (defeats MitM).
+    pub fn initiate_hybrid_handshake_bound(
+        &self,
+        channel_binding: &[u8],
+    ) -> Result<(HybridHandshakeInit, HybridHandshakePending), P2PError> {
         use rand::{rngs::OsRng, RngCore};
         let (x25519_sk, x25519_pk) = generate_ephemeral_x25519();
         let ephemeral_kem = KemKeyPair::generate()?;
@@ -749,11 +786,13 @@ impl QuantumP2PConfig {
         OsRng.fill_bytes(&mut nonce);
 
         let transcript = Self::hybrid_init_signing_bytes(
+            2,
             &x25519_pk,
             &ephemeral_kem.public_key,
             &self.quantum_identity.public_key,
             self.security_params.security_level,
             &nonce,
+            channel_binding,
         );
         let signature = sign_quantum(&self.quantum_identity, &transcript)?;
 
@@ -767,7 +806,7 @@ impl QuantumP2PConfig {
             mldsa_signature: signature,
         };
         let pending = HybridHandshakePending {
-            ephemeral_x25519_sk: x25519_sk,
+            ephemeral_x25519_sk: *x25519_sk,
             ephemeral_x25519_pk: x25519_pk,
             ephemeral_kem,
             nonce,
@@ -782,16 +821,33 @@ impl QuantumP2PConfig {
         &self,
         init: &HybridHandshakeInit,
     ) -> Result<(HybridHandshakeResponse, HybridPqSession), P2PError> {
+        self.respond_hybrid_handshake_bound(init, b"")
+    }
+
+    /// Step 2 (Responder) with explicit transport/PeerId channel binding and minimum
+    /// security-level enforcement (rejects ML-DSA security-level downgrade).
+    pub fn respond_hybrid_handshake_bound(
+        &self,
+        init: &HybridHandshakeInit,
+        channel_binding: &[u8],
+    ) -> Result<(HybridHandshakeResponse, HybridPqSession), P2PError> {
         use rand::{rngs::OsRng, RngCore};
         if init.protocol_version != 2 {
             return Err(P2PError::InvalidMessage);
         }
+        // Reject ML-DSA security-level downgrade below floor (Level 3 minimum; Level 5 if required)
+        let min_level = self.security_params.security_level.max(MIN_HYBRID_PQ_SECURITY_LEVEL);
+        if init.security_level < min_level {
+            return Err(P2PError::InvalidMessage);
+        }
         let init_transcript = Self::hybrid_init_signing_bytes(
+            init.protocol_version,
             &init.initiator_ephemeral_x25519_pk,
             &init.initiator_ml_kem_1024_ek,
             &init.initiator_mldsa_pk,
             init.security_level,
             &init.nonce,
+            channel_binding,
         );
         let init_params = QuantumParameters {
             scheme: QuantumScheme::Dilithium,
@@ -819,12 +875,14 @@ impl QuantumP2PConfig {
         OsRng.fill_bytes(&mut resp_nonce);
 
         let resp_transcript = Self::hybrid_resp_signing_bytes(
+            2,
             &init_transcript,
             &resp_x25519_pk,
             &ml_kem_ct,
             &self.quantum_identity.public_key,
             self.security_params.security_level,
             &resp_nonce,
+            channel_binding,
         );
         let resp_sig = sign_quantum(&self.quantum_identity, &resp_transcript)?;
 
@@ -861,16 +919,32 @@ impl QuantumP2PConfig {
         pending: HybridHandshakePending,
         resp: &HybridHandshakeResponse,
     ) -> Result<HybridPqSession, P2PError> {
+        self.complete_hybrid_handshake_bound(pending, resp, b"")
+    }
+
+    /// Step 3 (Initiator) with explicit transport/PeerId channel binding & security-level floor.
+    pub fn complete_hybrid_handshake_bound(
+        &self,
+        pending: HybridHandshakePending,
+        resp: &HybridHandshakeResponse,
+        channel_binding: &[u8],
+    ) -> Result<HybridPqSession, P2PError> {
         if resp.protocol_version != 2 {
             return Err(P2PError::InvalidMessage);
         }
+        let min_level = self.security_params.security_level.max(MIN_HYBRID_PQ_SECURITY_LEVEL);
+        if resp.security_level < min_level {
+            return Err(P2PError::InvalidMessage);
+        }
         let resp_transcript = Self::hybrid_resp_signing_bytes(
+            resp.protocol_version,
             &pending.init_transcript,
             &resp.responder_ephemeral_x25519_pk,
             &resp.ml_kem_1024_ciphertext,
             &resp.responder_mldsa_pk,
             resp.security_level,
             &resp.nonce,
+            channel_binding,
         );
         let resp_params = QuantumParameters {
             scheme: QuantumScheme::Dilithium,

@@ -352,8 +352,52 @@ impl ApiFacade {
         serde_json::to_value(&*config).map_err(|e| NodeError::ConfigError(e.to_string()))
     }
 
-    /// Create backup
-    pub fn create_backup(
+    /// Resolve a safe, confined backup directory inside the node's configured
+    /// `config.backup.backup_dir` (never `/tmp`, never arbitrary filesystem paths).
+    ///
+    /// If `destination` is provided, it must be a single relative subdirectory
+    /// label (`[A-Za-z0-9._-]+`, rejecting `.` / `..`, slashes, and NUL bytes).
+    fn resolve_safe_backup_dir(&self, destination: Option<&str>) -> Result<std::path::PathBuf, NodeError> {
+        let base_dir = self
+            .config
+            .read()
+            .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?
+            .backup
+            .backup_dir
+            .clone();
+
+        let target_dir = match destination.map(str::trim).filter(|s| !s.is_empty()) {
+            None => base_dir,
+            Some(label) => {
+                let valid = label != "."
+                    && label != ".."
+                    && label.len() <= 64
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid {
+                    return Err(NodeError::ConfigError(
+                        "Invalid backup destination: only a relative alphanumeric subdirectory label is permitted"
+                            .to_string(),
+                    ));
+                }
+                base_dir.join(label)
+            }
+        };
+
+        std::fs::create_dir_all(&target_dir).map_err(NodeError::IoError)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(NodeError::IoError)?;
+        }
+
+        Ok(target_dir)
+    }
+
+    /// Create backup (async so Actix workers never panic via `Handle::block_on`)
+    pub async fn create_backup(
         &self,
         destination: Option<&str>,
         include_wallet: bool,
@@ -375,16 +419,17 @@ impl ApiFacade {
             ));
         }
 
-        let backup_dir = std::path::PathBuf::from(destination.unwrap_or("/tmp/supernova_backup"));
+        let backup_dir = self.resolve_safe_backup_dir(destination)?;
         let backup_manager = BackupManager::new(
             self.db.clone(),
-            backup_dir.clone(),
+            backup_dir,
             10,
             Duration::from_secs(3600),
         );
 
-        let backup_path = tokio::runtime::Handle::current()
-            .block_on(async { backup_manager.create_backup().await })
+        let backup_path = backup_manager
+            .create_backup()
+            .await
             .map_err(NodeError::StorageError)?;
 
         let metadata = std::fs::metadata(&backup_path).map_err(NodeError::IoError)?;
@@ -405,14 +450,17 @@ impl ApiFacade {
 
     /// Get backup info
     ///
-    /// Enumerates the default backup directory used by [`create_backup`] when
-    /// no destination is supplied (`/tmp/supernova_backup`). Each backup is a
-    /// directory named `supernova_backup_{unix_timestamp}.db` (see
-    /// [`crate::storage::backup::BackupManager::create_backup`]). Backups
-    /// written to a custom per-call destination are not tracked here, so this
-    /// enumeration is best-effort over the default location.
+    /// Enumerates the configured `backup.backup_dir` directory used by [`create_backup`].
+    /// Each backup is a directory named `supernova_backup_{unix_timestamp}.db`.
     pub fn get_backup_info(&self) -> Result<Vec<BackupInfo>, NodeError> {
-        enumerate_backups(&std::path::PathBuf::from("/tmp/supernova_backup"))
+        let base_dir = self
+            .config
+            .read()
+            .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?
+            .backup
+            .backup_dir
+            .clone();
+        enumerate_backups(&base_dir)
     }
 
     /// Restart node

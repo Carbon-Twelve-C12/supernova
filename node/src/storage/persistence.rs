@@ -326,10 +326,15 @@ impl ChainState {
 
     /// Add a block to the chain
     pub async fn add_block(&mut self, block: &Block) -> Result<(), StorageError> {
-        // Process the block using existing async logic
-        let block_clone = block.clone();
-        self.process_block(block_clone).await?;
+        let _ = self.add_block_checked(block).await?;
         Ok(())
+    }
+
+    /// Add a block and return `Ok(true)` only if it extended or reorganized the active best chain
+    /// (returns `Ok(false)` for duplicates, lower-work forks, or rejected reorgs).
+    pub async fn add_block_checked(&mut self, block: &Block) -> Result<bool, StorageError> {
+        let block_clone = block.clone();
+        self.process_block(block_clone).await
     }
 
     /// Get a block by hash

@@ -402,22 +402,13 @@ impl AdvancedNetworkService {
             Err(_) => return None,
         };
 
-        match geo_db.lookup::<City>(ip_addr) {
-            Ok(city) => {
-                let country = city
-                    .country
-                    .as_ref()
-                    .and_then(|c| c.iso_code.map(|code| code.to_string()));
-                let country_name = city.country.as_ref().and_then(|c| {
-                    c.names
-                        .as_ref()
-                        .and_then(|n| n.get("en").map(|&s| s.to_string()))
-                });
-                let city_name = city
-                    .city
-                    .and_then(|c| c.names.and_then(|n| n.get("en").map(|&s| s.to_string())));
-                let latitude = city.location.as_ref().and_then(|l| l.latitude);
-                let longitude = city.location.as_ref().and_then(|l| l.longitude);
+        match geo_db.lookup(ip_addr).and_then(|r| r.decode::<City>()) {
+            Ok(Some(city)) => {
+                let country = city.country.iso_code.map(str::to_string);
+                let country_name = city.country.names.english.map(str::to_string);
+                let city_name = city.city.names.english.map(str::to_string);
+                let latitude = city.location.latitude;
+                let longitude = city.location.longitude;
 
                 Some(PeerGeoInfo {
                     ip: ip.to_string(),
@@ -430,6 +421,7 @@ impl AdvancedNetworkService {
                     isp: None, // ISP not available in basic City database
                 })
             }
+            Ok(None) => None,
             Err(e) => {
                 debug!("GeoIP lookup error for {}: {}", ip, e);
                 None

@@ -81,6 +81,15 @@ pub enum CacheEntryState {
     Fresh,
 }
 
+/// Monotonic per-entry version counter used to prevent `flush()` Phase 1->3 TOCTOU
+/// races from dropping concurrent spends from `dirty_set` (W2-06).
+static NEXT_CACHE_ENTRY_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_entry_version() -> u64 {
+    NEXT_CACHE_ENTRY_VERSION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A cached UTXO entry
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
@@ -92,6 +101,8 @@ pub struct CacheEntry {
     pub memory_size: usize,
     /// Last access time (for debugging)
     pub last_access: Instant,
+    /// Monotonic generation bumped on every state change (add/spend)
+    pub version: u64,
 }
 
 impl CacheEntry {
@@ -103,6 +114,7 @@ impl CacheEntry {
             state: CacheEntryState::Clean,
             memory_size,
             last_access: Instant::now(),
+            version: next_entry_version(),
         }
     }
 
@@ -114,6 +126,7 @@ impl CacheEntry {
             state: CacheEntryState::Fresh,
             memory_size,
             last_access: Instant::now(),
+            version: next_entry_version(),
         }
     }
 
@@ -124,6 +137,7 @@ impl CacheEntry {
             state: CacheEntryState::Deleted,
             memory_size: 64, // Minimal tombstone size
             last_access: Instant::now(),
+            version: next_entry_version(),
         }
     }
 
@@ -469,9 +483,11 @@ impl UtxoCache {
         // Acquire write lock on database
         let mut db = self.db.write();
 
-        // Phase 1: Stage dirty writes into DB without clearing cache dirty state yet.
-        // If `db.save()?` fails, dirty entries and tombstones remain intact for retry (SM-NODE-09).
-        let mut flushed_outpoints: Vec<(OutPoint, bool)> = Vec::with_capacity(dirty_entries.len());
+        // Phase 1: Stage dirty writes into DB without clearing cache dirty state yet,
+        // capturing each entry's monotonic `version` so Phase 3 never clears a concurrent
+        // spend/add that occurred while `db.save()` ran (W2-06 / SM-NODE-09).
+        let mut flushed_outpoints: Vec<(OutPoint, bool, u64)> =
+            Vec::with_capacity(dirty_entries.len());
         {
             let cache = self.cache.lock();
 
@@ -482,13 +498,13 @@ impl UtxoCache {
                             if let Some(ref utxo) = entry.utxo {
                                 db.add(*outpoint, utxo.clone());
                                 flushed += 1;
-                                flushed_outpoints.push((*outpoint, false));
+                                flushed_outpoints.push((*outpoint, false, entry.version));
                             }
                         }
                         CacheEntryState::Deleted => {
                             db.remove(outpoint);
                             flushed += 1;
-                            flushed_outpoints.push((*outpoint, true));
+                            flushed_outpoints.push((*outpoint, true, entry.version));
                         }
                         CacheEntryState::Clean => {}
                     }
@@ -499,20 +515,31 @@ impl UtxoCache {
         // Phase 2: Persist to disk BEFORE marking entries Clean or dropping tombstones.
         db.save()?;
 
-        // Phase 3: Disk save succeeded — now commit cache state transitions and clear dirty set.
+        // Phase 3: Disk save succeeded — only commit transitions for entries whose
+        // `version` matches what we actually staged & persisted (leaves concurrently
+        // spent/updated entries in `dirty_set` for the next flush!).
         {
             let mut cache = self.cache.lock();
             let mut dirty_set = self.dirty_set.lock();
 
-            for (outpoint, was_deleted) in flushed_outpoints {
+            for (outpoint, was_deleted, staged_version) in flushed_outpoints {
+                let unchanged = cache
+                    .peek(&outpoint)
+                    .map(|e| e.version == staged_version)
+                    .unwrap_or(false);
+                if !unchanged {
+                    continue;
+                }
                 if was_deleted {
                     if let Some(old) = cache.pop(&outpoint) {
-                        self.memory_usage.fetch_sub(old.memory_size, Ordering::Relaxed);
+                        let _ = self.memory_usage.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(old.memory_size)),
+                        );
                     }
                 } else if let Some(entry) = cache.peek_mut(&outpoint) {
-                    if entry.state != CacheEntryState::Deleted {
-                        entry.state = CacheEntryState::Clean;
-                    }
+                    entry.state = CacheEntryState::Clean;
                 }
                 dirty_set.remove(&outpoint);
             }
@@ -588,69 +615,77 @@ impl UtxoCache {
     // Internal Methods
     // ========================================================================
 
-    /// Insert a clean entry (from database read)
+    /// Insert a clean entry (from database read), refusing to clobber any entry
+    /// concurrently inserted or tombstoned (prevents get() vs spend() UTXO resurrection).
     fn insert_clean(&self, outpoint: OutPoint, utxo: UnspentOutput) {
         let entry = CacheEntry::clean(utxo);
         let memory_size = entry.memory_size;
 
         let mut cache = self.cache.lock();
+        if cache.peek(&outpoint).is_some() {
+            return;
+        }
 
         // Check if we need to evict entries
         self.maybe_evict(&mut cache, memory_size);
 
-        // Insert the entry
+        // If still at capacity with no clean entries, skip caching this clean read rather
+        // than silently evicting a dirty entry/tombstone via `LruCache::put`.
+        if cache.len() >= cache.cap().get() {
+            return;
+        }
+
         if let Some(old_entry) = cache.put(outpoint, entry) {
-            self.memory_usage
-                .fetch_sub(old_entry.memory_size, Ordering::Relaxed);
+            let _ = self.memory_usage.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(old_entry.memory_size)),
+            );
         }
         self.memory_usage.fetch_add(memory_size, Ordering::Relaxed);
     }
 
-    /// Evict entries if necessary to stay under memory limit
+    /// Evict clean LRU entries if necessary to stay under memory or capacity limit
     fn maybe_evict(&self, cache: &mut LruCache<OutPoint, CacheEntry>, needed: usize) {
         let current = self.memory_usage.load(Ordering::Relaxed);
         let limit = self.config.max_memory_bytes;
+        let at_cap = cache.len() >= cache.cap().get();
 
-        if current + needed <= limit {
+        if current.saturating_add(needed) <= limit && !at_cap {
             return;
         }
 
         trace!(
-            "Cache memory pressure: {} + {} > {}, evicting",
+            "Cache memory/cap pressure: {} + {} > {} (at_cap={}), evicting",
             current,
             needed,
-            limit
+            limit,
+            at_cap
         );
 
-        // Evict LRU entries until we have enough space
-        // But don't evict dirty entries
-        let target = limit - needed;
+        let target = limit.saturating_sub(needed);
         let mut evicted = 0;
 
-        while self.memory_usage.load(Ordering::Relaxed) > target {
-            // Peek at LRU entry without removing
-            let lru_key = {
-                let mut iter = cache.iter();
-                // Find first clean entry to evict
-                loop {
-                    if let Some((key, entry)) = iter.next() {
-                        if !entry.needs_flush() {
-                            break Some(*key);
-                        }
-                    } else {
-                        break None;
-                    }
-                }
-            };
+        while self.memory_usage.load(Ordering::Relaxed) > target
+            || cache.len() >= cache.cap().get()
+        {
+            // Iterate LRU -> MRU (`iter().rev()`) to evict the coldest clean entry first
+            let lru_key = cache
+                .iter()
+                .rev()
+                .find(|(_, entry)| !entry.needs_flush())
+                .map(|(key, _)| *key);
 
             if let Some(key) = lru_key {
                 if let Some(entry) = cache.pop(&key) {
-                    self.memory_usage
-                        .fetch_sub(entry.memory_size, Ordering::Relaxed);
+                    let _ = self.memory_usage.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |cur| Some(cur.saturating_sub(entry.memory_size)),
+                    );
                     evicted += 1;
                 }
             } else {
-                // No clean entries to evict, need to flush first
                 warn!(
                     "Cache full with only dirty entries, consider increasing cache size or flush frequency"
                 );

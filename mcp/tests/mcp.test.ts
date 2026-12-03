@@ -90,9 +90,13 @@ describe('BTC -> NOVA atomic swap planner', () => {
 });
 
 describe('Security guards & config generators', () => {
-  it('blocks SSRF metadata hosts, non-HTTP protocols, and mutating RPC methods', async () => {
+  it('blocks SSRF metadata hosts (IPv4/IPv6/mapped), userinfo, non-HTTP protocols, and mutating RPC methods', async () => {
     assert.throws(() => assertSafeHttpUrl('file:///etc/passwd', 'test'), /http:\/\/ or https:\/\//);
     assert.throws(() => assertSafeHttpUrl('http://169.254.169.254/latest/meta-data', 'test'), /blocked/);
+    assert.throws(() => assertSafeHttpUrl('http://[::ffff:169.254.169.254]/latest/meta-data', 'test'), /blocked/);
+    assert.throws(() => assertSafeHttpUrl('http://[fd00:ec2::254]/latest/meta-data', 'test'), /blocked/);
+    assert.throws(() => assertSafeHttpUrl('http://[fe80::1]/', 'test'), /blocked/);
+    assert.throws(() => assertSafeHttpUrl('http://user:pass@127.0.0.1:8332', 'test'), /credentials\/userinfo/);
 
     const client = new SupernovaRpcClient('http://127.0.0.1:8332');
     await assert.rejects(
@@ -115,14 +119,26 @@ describe('Security guards & config generators', () => {
       () => generateMinerConfig({ network: 'testnet', payoutAddress: mainnetAddr }),
       /Refusing to use a mainnet address/
     );
+    assert.throws(
+      () =>
+        generateMinerConfig({
+          network: 'mainnet',
+          payoutAddress: mainnetAddr,
+          nodeRpcUrl: 'http://127.0.0.1:8332/$(whoami)',
+        }),
+      /plain origin URL/
+    );
 
     const miner = generateMinerConfig({ network: 'mainnet', payoutAddress: mainnetAddr, threads: 4 });
     assert.match(miner.toml, /coinbase_address = "nova1q+/);
     assert.match(miner.toml, /threads = 4/);
+    assert.match(miner.launchCommand, /SUPERNOVA_RPC_URL='http:\/\/127\.0\.0\.1:8332'/);
 
     const node = generateNodeConfig({ network: 'mainnet', pruneWitnesses: true });
     assert.match(node.toml, /enable_hybrid_pq_p2p = true/);
     assert.match(node.toml, /prune_witnesses = true/);
+    assert.match(node.toml, /\[api\]/);
+    assert.match(node.toml, /enable_auth = true/);
 
     const hw = inspectLocalHardware();
     assert.ok(hw.logicalCores >= 1);
@@ -334,6 +350,31 @@ describe('Stateless Streamable HTTP transport (2026-07-28 spec)', () => {
       };
       assert.equal(rpcJson.result.structuredContent.ticker, 'NOVA');
       assert.equal(rpcJson.result.structuredContent.monetary.maxSupplyNova, 42_000_000);
+      // Blocks untrusted Host headers (DNS-rebinding defense) without crashing
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: started.host,
+            port: started.port,
+            path: '/health',
+            method: 'GET',
+            headers: { Host: 'evil.example:3333' },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(badHostStatus, 403);
+
+      // Refuses non-loopback binding without authToken
+      await assert.rejects(
+        () => startStatelessHttpServer({ host: '0.0.0.0', port: 0 }),
+        /without authToken/
+      );
     } finally {
       await new Promise<void>((resolve) => started.server.close(() => resolve()));
     }

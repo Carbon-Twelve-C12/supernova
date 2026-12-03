@@ -116,9 +116,14 @@ impl ApiError {
             .replace("private", "internal")
             .replace("internal error", "service error");
 
-        // Limit message length to prevent verbose error leakage
+        // Limit message length to prevent verbose error leakage without
+        // panicking on multi-byte UTF-8 character boundaries.
         if sanitized.len() > 200 {
-            format!("{}...", &sanitized[..197])
+            let mut end = 197;
+            while end > 0 && !sanitized.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &sanitized[..end])
         } else {
             sanitized
         }

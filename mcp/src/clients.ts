@@ -11,8 +11,13 @@
 
 const BLOCKED_HOSTS = new Set([
   '169.254.169.254',
+  '0.0.0.0',
+  '::',
+  'fd00:ec2::254',
   'metadata.google.internal',
   'metadata.goog',
+  'metadata',
+  'instance-data',
   '100.100.100.200',
 ]);
 
@@ -55,8 +60,31 @@ export function assertSafeHttpUrl(rawUrl: string, label: string): URL {
     throw new Error(`${label} URL must use http:// or https://`);
   }
 
-  const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOSTS.has(host) || host.startsWith('169.254.')) {
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} URL must not embed credentials/userinfo`);
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const host =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+
+  // Block IPv4/IPv6 cloud metadata, unspecified, link-local (fe80::/10, 169.254.0.0/16),
+  // AWS IPv6 metadata (fd00:ec2::254), and IPv4-mapped IPv6 equivalents (::ffff:a9fe:*, ::ffff:169.254.*).
+  const isIpv6LinkLocal = /^fe[89ab][0-9a-f]:/.test(host);
+  const isIpv4MappedBlocked =
+    host.startsWith('::ffff:169.254.') ||
+    host.startsWith('::ffff:a9fe:') ||
+    host === '::ffff:0.0.0.0' ||
+    host === '::ffff:0:0' ||
+    host.startsWith('::ffff:100.100.100.200') ||
+    host === '::ffff:6464:64c8';
+
+  if (
+    BLOCKED_HOSTS.has(host) ||
+    host.startsWith('169.254.') ||
+    isIpv6LinkLocal ||
+    isIpv4MappedBlocked
+  ) {
     throw new Error(`${label} URL targets a blocked link-local/metadata address`);
   }
 
@@ -67,6 +95,31 @@ async function readBoundedText(response: Response): Promise<string> {
   const contentLength = response.headers.get('content-length');
   if (contentLength && Number(contentLength) > MAX_RESPONSE_BYTES) {
     throw new Error(`Response exceeded ${MAX_RESPONSE_BYTES} byte safety limit`);
+  }
+
+  // SECURITY (W2-09): Stream-read with an incremental byte ceiling so chunked
+  // responses without Content-Length cannot OOM the MCP server process.
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_RESPONSE_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Response body exceeded ${MAX_RESPONSE_BYTES} byte safety limit`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
   }
 
   const text = await response.text();

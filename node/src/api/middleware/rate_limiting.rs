@@ -16,8 +16,7 @@ use actix_web::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::future::{ready, Ready};
-use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -88,15 +87,16 @@ struct RateLimiterState {
 }
 
 /// Rate limiting middleware
+#[derive(Clone)]
 pub struct RateLimiter {
-    state: Rc<RateLimiterState>,
+    state: Arc<RateLimiterState>,
 }
 
 impl RateLimiter {
     /// Create a new rate limiter with the given rate (requests per minute)
     pub fn new(rate: u32) -> Self {
         Self {
-            state: Rc::new(RateLimiterState {
+            state: Arc::new(RateLimiterState {
                 clients: Mutex::new(HashMap::new()),
                 rate,
                 window_secs: 60, // 1 minute window
@@ -107,7 +107,7 @@ impl RateLimiter {
     /// Create a new rate limiter with custom window duration
     pub fn with_window(rate: u32, window_secs: u64) -> Self {
         Self {
-            state: Rc::new(RateLimiterState {
+            state: Arc::new(RateLimiterState {
                 clients: Mutex::new(HashMap::new()),
                 rate,
                 window_secs,
@@ -139,7 +139,7 @@ where
 /// Rate limiting middleware service
 pub struct RateLimiterMiddleware<S> {
     service: S,
-    state: Rc<RateLimiterState>,
+    state: Arc<RateLimiterState>,
 }
 
 impl<S, B> Service<ServiceRequest> for RateLimiterMiddleware<S>
@@ -190,12 +190,11 @@ where
         let mut clients = match self.state.clients.lock() {
             Ok(clients) => clients,
             Err(_) => {
-                // Lock is poisoned, continue without rate limiting
-                let fut = self.service.call(req);
-                return Box::pin(async move {
-                    let res = fut.await?;
-                    Ok(res)
-                });
+                // SECURITY (W2-08): Fail closed on poisoned rate-limiter mutex
+                // rather than silently disabling DoS protection.
+                warn!("Rate limiter state lock poisoned; rejecting request fail-closed");
+                let error = RateLimitError { rate, window_secs };
+                return Box::pin(async move { Err(error.into()) });
             }
         };
 

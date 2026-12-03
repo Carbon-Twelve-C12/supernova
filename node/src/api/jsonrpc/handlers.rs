@@ -679,6 +679,16 @@ async fn send_raw_transaction(
         }
     };
 
+    // Enforce hex cap before decoding & bounded bincode deserialization (W2-07)
+    let max_tx_hex = crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE.saturating_mul(2);
+    if raw_tx_hex.len() > max_tx_hex {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Raw transaction exceeds maximum allowed size".to_string(),
+            data: None,
+        });
+    }
+
     // Decode hex
     let tx_bytes = hex::decode(raw_tx_hex).map_err(|_| JsonRpcError {
         code: ErrorCode::InvalidParams as i32,
@@ -686,14 +696,17 @@ async fn send_raw_transaction(
         data: None,
     })?;
 
-    // Deserialize transaction
-    let transaction =
-        bincode::deserialize::<supernova_core::types::transaction::Transaction>(&tx_bytes)
-            .map_err(|_| JsonRpcError {
-                code: ErrorCode::InvalidParams as i32,
-                message: "Invalid raw transaction format".to_string(),
-                data: None,
-            })?;
+    // Bounded deserialization
+    let transaction: supernova_core::types::transaction::Transaction =
+        crate::network::message::bincode_deserialize_bounded(
+            &tx_bytes,
+            crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE,
+        )
+        .map_err(|_| JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Invalid raw transaction format".to_string(),
+            data: None,
+        })?;
 
     let txid = hex::encode(transaction.hash());
 
@@ -1156,21 +1169,38 @@ async fn submit_block(
         }
     };
 
+    // Enforce hex length cap before decoding to prevent OOM amplification (W2-07)
+    let max_hex_len = crate::network::message::MessageSizeLimits::MAX_BLOCK_SIZE.saturating_mul(2);
+    if block_hex.len() > max_hex_len {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: format!(
+                "Block hex exceeds max size ({} > {} chars)",
+                block_hex.len(),
+                max_hex_len
+            ),
+            data: None,
+        });
+    }
+
     // Decode hex
-    let block_bytes = hex::decode(block_hex)
-        .map_err(|_| JsonRpcError {
+    let block_bytes = hex::decode(block_hex).map_err(|_| JsonRpcError {
         code: ErrorCode::InvalidParams as i32,
-            message: "Invalid block hex encoding".to_string(),
+        message: "Invalid block hex encoding".to_string(),
         data: None,
     })?;
 
-    // Deserialize block
-    let block: supernova_core::types::block::Block = bincode::deserialize(&block_bytes)
+    // Bounded block deserialization (prevents bincode allocation amplification)
+    let block: supernova_core::types::block::Block =
+        crate::network::message::bincode_deserialize_bounded(
+            &block_bytes,
+            crate::network::message::MessageSizeLimits::MAX_BLOCK_SIZE,
+        )
         .map_err(|e| JsonRpcError {
-        code: ErrorCode::InvalidParams as i32,
+            code: ErrorCode::InvalidParams as i32,
             message: format!("Failed to deserialize block: {}", e),
-        data: None,
-    })?;
+            data: None,
+        })?;
 
     // Validate block
     if !block.validate() {
@@ -1205,7 +1235,7 @@ async fn submit_block(
     let add_result = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
             match chain_state.write() {
-                Ok(mut chain) => chain.add_block(&block_for_add).await,
+                Ok(mut chain) => chain.add_block_checked(&block_for_add).await,
                 Err(e) => Err(crate::storage::StorageError::DatabaseError(format!(
                     "Chain state lock poisoned: {}",
                     e
@@ -1214,7 +1244,7 @@ async fn submit_block(
         })
     })
     .await;
-    add_result
+    let accepted = add_result
         .map_err(|e| JsonRpcError {
             code: -1,
             message: format!("Block processing task failed: {}", e),
@@ -1225,6 +1255,12 @@ async fn submit_block(
             message: format!("Failed to add block: {}", e),
             data: None,
         })?;
+
+    // W2-07: Do NOT broadcast or report accepted when the block was a duplicate,
+    // lower-work side branch, or rejected reorg (return BIP-22 rejection string).
+    if !accepted {
+        return Ok(Value::String("duplicate-or-inconclusive".to_string()));
+    }
 
     // Scan block for wallet transactions
     let wallet_manager = node.wallet_manager();

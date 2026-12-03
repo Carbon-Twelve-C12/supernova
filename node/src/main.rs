@@ -136,12 +136,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the Prometheus metrics recorder and scrape endpoint when the
     // operator has enabled metrics. Without this, every counter!/gauge!/
     // histogram! call across the node routes to the metrics crate's no-op
-    // default recorder and nothing is recorded or exported. Bind on all
-    // interfaces (matching the exporter's own default) at the configured
-    // metrics port so an external Prometheus can scrape it.
+    // default recorder and nothing is recorded or exported.
+    // SECURITY (W2-08): Bind to loopback (127.0.0.1) by default so unauthenticated
+    // node telemetry is never exposed to the public internet. Operators scraping
+    // remotely should proxy or tunnel to localhost.
     if config.node.metrics_enabled {
         let metrics_addr = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             config.node.metrics_port,
         );
         match node::metrics::init_metrics_with_endpoint(metrics_addr) {

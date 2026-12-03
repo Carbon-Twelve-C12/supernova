@@ -2,7 +2,6 @@ use crate::api::error::ApiError;
 use crate::api::types::MempoolTransactionSubmissionResponse;
 use crate::api_facade::ApiFacade;
 use actix_web::{web, HttpResponse};
-use bincode;
 use serde::Deserialize;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
@@ -157,6 +156,13 @@ pub async fn submit_transaction(
     request: web::Json<SubmitTxRequest>,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
+    // Bound raw hex size before decoding to prevent OOM DoS
+    let max_hex_len = crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE * 2;
+    if request.raw_tx.len() > max_hex_len {
+        return Ok(HttpResponse::BadRequest()
+            .json(ApiError::bad_request("Transaction exceeds maximum allowed size")));
+    }
+
     // Parse the raw transaction
     let tx_data = match hex::decode(&request.raw_tx) {
         Ok(data) => data,
@@ -166,8 +172,13 @@ pub async fn submit_transaction(
         }
     };
 
-    // Deserialize the transaction
-    let tx = match bincode::deserialize::<supernova_core::types::transaction::Transaction>(&tx_data) {
+    // Bounded deserialization
+    let tx = match crate::network::message::bincode_deserialize_bounded::<
+        supernova_core::types::transaction::Transaction,
+    >(
+        &tx_data,
+        crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE,
+    ) {
         Ok(tx) => tx,
         Err(_) => {
             return Ok(HttpResponse::BadRequest()
@@ -177,11 +188,43 @@ pub async fn submit_transaction(
 
     let txid = hex::encode(tx.hash());
 
-    // Add to mempool with default fee rate
-    match node.mempool().add_transaction(tx.clone(), 1000) {
+    // SECURITY (W2-08): Verify cryptographic authorization against the UTXO set,
+    // reject reserved soft-fork witness versions, and compute the real UTXO-backed
+    // fee rate before admitting to the mempool (fail-closed, matching sendrawtransaction).
+    let fee_rate = {
+        let chain_arc = node.chain_state();
+        let chain = match chain_arc.read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Ok(HttpResponse::InternalServerError()
+                    .json(ApiError::internal_error("Chain state lock unavailable")))
+            }
+        };
+        if chain.spends_reserved_soft_fork(&tx) {
+            return Ok(HttpResponse::BadRequest().json(ApiError::bad_request(
+                "Non-standard transaction: spends reserved soft-fork witness version (v4..v15)",
+            )));
+        }
+        if let Err(e) = chain.verify_transaction_authorization(&tx) {
+            return Ok(HttpResponse::BadRequest().json(ApiError::bad_request(format!(
+                "Transaction authorization failed: {}",
+                e
+            ))));
+        }
+        match chain.calculate_transaction_fee_rate(&tx) {
+            Some(rate) => rate,
+            None => {
+                return Ok(HttpResponse::BadRequest()
+                    .json(ApiError::bad_request("Transaction inputs missing or fee invalid")))
+            }
+        }
+    };
+
+    // Add to mempool with the real UTXO-backed fee rate
+    match node.mempool().add_transaction(tx.clone(), fee_rate) {
         Ok(()) => {
-            // Broadcast to network
-            node.broadcast_transaction(&tx);
+            // Broadcast directly to the P2P network (tx is already in mempool)
+            node.network().broadcast_transaction(&tx);
 
             Ok(
                 HttpResponse::Ok().json(MempoolTransactionSubmissionResponse {
@@ -229,6 +272,12 @@ pub async fn validate_transaction(
     request: web::Json<SubmitTxRequest>,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<HttpResponse, actix_web::Error> {
+    let max_hex_len = crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE * 2;
+    if request.raw_tx.len() > max_hex_len {
+        return Ok(HttpResponse::BadRequest()
+            .json(ApiError::bad_request("Transaction exceeds maximum allowed size")));
+    }
+
     // Parse the raw transaction
     let tx_data = match hex::decode(&request.raw_tx) {
         Ok(data) => data,
