@@ -1,23 +1,23 @@
 /* Main Styles for SuperNova Environmental Dashboard */
 
 :root {
-  --primary: #3498db;
-  --primary-light: #5dade2;
-  --primary-dark: #2980b9;
-  --success: #2ecc71;
-  --warning: #f39c12;
-  --danger: #e74c3c;
-  --dark: #34495e;
-  --light: #ecf0f1;
-  --bg-color: #f8f9fa;
-  --card-bg: #ffffff;
-  --border-color: #e0e0e0;
+  --primary: #C6862A;
+  --primary-light: #E2A84B;
+  --primary-dark: #A96E1B;
+  --success: #15803D;
+  --warning: #C6862A;
+  --danger: #DC2626;
+  --dark: #0B0C0E;
+  --light: #EFECE5;
+  --bg-color: #F6F4EF;
+  --card-bg: #FFFFFF;
+  --border-color: rgba(11, 12, 14, 0.12);
 }
 
 body {
   font-family: 'Inter', sans-serif;
   background-color: var(--bg-color);
-  color: #333;
+  color: #0B0C0E;
   padding-bottom: 30px;
 }
 
@@ -381,7 +381,7 @@ body {
   z-index: 1000;
   display: none;
   font-size: 0.85rem;
-  border-top: 2px solid #3498db;
+  border-top: 2px solid var(--primary);
 }
 
 .debug-time {
