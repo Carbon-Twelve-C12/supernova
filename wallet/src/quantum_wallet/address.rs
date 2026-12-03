@@ -66,15 +66,37 @@ impl Address {
     }
 
     /// Create a versioned post-quantum address (`v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA-256s)
-    /// from a public key.
+    /// from a public key using the default mainnet HRP (`"nova"`).
+    ///
+    /// Wire format matches `supernova_core::types::witness_program::OutputDescriptor::to_bech32m`:
+    /// Bech32m encoding of `[witness_version: u8 || SHA3-512(public_key)[..32]]` (33 bytes).
     pub fn from_public_key_with_version(
         public_key: &[u8],
         witness_version: u8,
     ) -> Result<Self, AddressError> {
+        Self::from_public_key_with_version_and_hrp(public_key, witness_version, "nova")
+    }
+
+    /// Create a versioned post-quantum address with an explicit network HRP
+    /// (`"nova"` mainnet, `"tnova"` testnet, `"rnova"` regtest).
+    pub fn from_public_key_with_version_and_hrp(
+        public_key: &[u8],
+        witness_version: u8,
+        hrp: &str,
+    ) -> Result<Self, AddressError> {
+        if public_key.is_empty() {
+            return Err(AddressError::InvalidPublicKey);
+        }
         if witness_version > 15 {
             return Err(AddressError::UnsupportedType(format!(
                 "Invalid witness version: {} (must be 0..=15)",
                 witness_version
+            )));
+        }
+        if !matches!(hrp, "nova" | "tnova" | "rnova") {
+            return Err(AddressError::InvalidFormat(format!(
+                "Invalid network HRP '{}': expected 'nova', 'tnova', or 'rnova'",
+                hrp
             )));
         }
 
@@ -86,8 +108,14 @@ impl Address {
         let mut pubkey_hash = [0u8; 32];
         pubkey_hash.copy_from_slice(&full_hash[..32]);
 
-        // Encode as Bech32m with 'nova' prefix
-        let address = bech32::encode("nova", pubkey_hash.to_base32(), Variant::Bech32m)
+        // Encode `[witness_version || pubkey_hash]` (33 bytes) as Bech32m so the
+        // witness version round-trips losslessly and is 100% wire-compatible with
+        // `supernova_core::types::witness_program::OutputDescriptor::to_bech32m`.
+        let mut payload = Vec::with_capacity(33);
+        payload.push(witness_version);
+        payload.extend_from_slice(&pubkey_hash);
+
+        let address = bech32::encode(hrp, payload.to_base32(), Variant::Bech32m)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
 
         Ok(Self {
@@ -98,54 +126,63 @@ impl Address {
         })
     }
     
-    /// Parse address from string
+    /// Parse address from Bech32m string (case-insensitive per BIP-350; accepts
+    /// `"nova"`, `"tnova"`, or `"rnova"` network HRPs and preserves exact witness version).
     pub fn from_str(address: &str) -> Result<Self, AddressError> {
-        // Fast-fail with InvalidFormat when the Bech32 HRP prefix is wrong
-        if !address.starts_with("nova1") {
-            let prefix = address.split('1').next().unwrap_or("");
+        let lower_prefix = address
+            .split('1')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(lower_prefix.as_str(), "nova" | "tnova" | "rnova") {
             return Err(AddressError::InvalidFormat(format!(
-                "Invalid prefix: expected 'nova', got '{}'",
-                prefix
+                "Invalid prefix: expected 'nova', 'tnova', or 'rnova', got '{}'",
+                lower_prefix
             )));
         }
 
-        // Decode Bech32
+        // Decode Bech32m (rejects mixed case & validates checksum per BIP-350)
         let (hrp, data, variant) = bech32::decode(address)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
         
-        // Verify HRP is 'nova'
-        if hrp.as_str() != "nova" {
+        if !matches!(hrp.as_str(), "nova" | "tnova" | "rnova") {
             return Err(AddressError::InvalidFormat(
-                format!("Invalid prefix: expected 'nova', got '{}'", hrp)
+                format!("Invalid prefix: expected 'nova', 'tnova', or 'rnova', got '{}'", hrp)
             ));
         }
         
-        // Verify variant
         if variant != Variant::Bech32m {
             return Err(AddressError::InvalidFormat(
                 "Invalid Bech32 variant: must use Bech32m".to_string()
             ));
         }
         
-        // Convert from base32
         let decoded = Vec::<u8>::from_base32(&data)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
         
-        // Verify length
-        if decoded.len() != 32 {
-            return Err(AddressError::InvalidFormat(
-                format!("Invalid address length: expected 32 bytes, got {}", decoded.len())
-            ));
+        // Canonical payload is 33 bytes: [witness_version (0..=15) || 32-byte pubkey_hash]
+        if decoded.len() != 33 {
+            return Err(AddressError::InvalidFormat(format!(
+                "Invalid address payload length: expected 33 bytes ([version || 32-byte hash]), got {}",
+                decoded.len()
+            )));
+        }
+        let witness_version = decoded[0];
+        if witness_version > 15 {
+            return Err(AddressError::UnsupportedType(format!(
+                "Invalid witness version: {} (must be 0..=15)",
+                witness_version
+            )));
         }
         
         let mut pubkey_hash = [0u8; 32];
-        pubkey_hash.copy_from_slice(&decoded);
+        pubkey_hash.copy_from_slice(&decoded[1..33]);
         
         Ok(Self {
-            address: address.to_string(),
+            address: address.to_ascii_lowercase(),
             address_type: AddressType::Standard,
             pubkey_hash,
-            witness_version: DEFAULT_WITNESS_VERSION,
+            witness_version,
         })
     }
     
@@ -276,6 +313,15 @@ mod tests {
 
         let v2_vault = Address::from_public_key_with_version(&pk_bytes, 2).unwrap();
         assert_eq!(v2_vault.to_script_pubkey()[0], 0x02);
+        // Witness version MUST round-trip losslessly through Bech32m string encoding!
+        let parsed_v2 = Address::from_str(&v2_vault.to_string()).unwrap();
+        assert_eq!(parsed_v2.witness_version(), 2);
+        assert_eq!(parsed_v2.to_script_pubkey(), v2_vault.to_script_pubkey());
+
+        let v0_addr = Address::from_public_key_with_version(&pk_bytes, 0).unwrap();
+        let parsed_v0 = Address::from_str(&v0_addr.to_string()).unwrap();
+        assert_eq!(parsed_v0.witness_version(), 0);
+        assert_eq!(parsed_v0.to_script_pubkey(), v0_addr.to_script_pubkey());
     }
 }
 

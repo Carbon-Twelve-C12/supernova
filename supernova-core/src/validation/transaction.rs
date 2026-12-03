@@ -341,76 +341,16 @@ impl TransactionValidator {
             return Ok(ValidationResult::Valid);
         }
 
-        // Check if transaction has extended signature data
-        if let Some(sig_data) = tx.signature_data() {
-            // Validate the extended signature (version 2+ transactions)
-            // In a real implementation, we would parse the signature data and verify it
-            // against the transaction hash. For now, we'll use the transaction's own verify method.
-            let message_hash = tx.hash();
-
-            if sig_data.scheme == SignatureSchemeType::SlhDsaVault {
-                return match crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
-                    &sig_data.public_key,
-                    &message_hash,
-                    &sig_data.data,
-                ) {
-                    Ok(true) => Ok(ValidationResult::Valid),
-                    Ok(false) => Ok(ValidationResult::Invalid(
-                        ValidationError::InvalidSignature(
-                            "SLH-DSA-256s Cold Vault signature verification failed".to_string(),
-                        ),
-                    )),
-                    Err(e) => Ok(ValidationResult::Invalid(
-                        ValidationError::InvalidSignature(format!(
-                            "SLH-DSA-256s Cold Vault signature error: {}",
-                            e
-                        )),
-                    )),
-                };
-            }
-
-            // Convert SignatureSchemeType to our internal SignatureType
-            let sig_type = match sig_data.scheme {
-                SignatureSchemeType::Legacy => SignatureType::Secp256k1,
-                SignatureSchemeType::Ed25519 => SignatureType::Ed25519,
-                SignatureSchemeType::Dilithium => SignatureType::Dilithium,
-                SignatureSchemeType::Falcon => SignatureType::Falcon,
-                SignatureSchemeType::SphincsPlus | SignatureSchemeType::SlhDsaVault => {
-                    SignatureType::Sphincs
-                }
-                SignatureSchemeType::Hybrid => SignatureType::Hybrid,
+        // Delegate extended PQ / witness-bearing transactions directly to canonical
+        // `Transaction::verify_authorization`, which verifies over `signature_hash()`
+        // AND binds the signing key/scheme to every spent output's `pub_key_script`.
+        if tx.signature_data().is_some() || tx.has_witness() {
+            return match tx.verify_authorization(get_output) {
+                Ok(()) => Ok(ValidationResult::Valid),
+                Err(e) => Ok(ValidationResult::Invalid(
+                    ValidationError::InvalidSignature(e.to_string()),
+                )),
             };
-
-            // Create signature params, honoring the transaction's declared PQC
-            // security level so extended-signature verification uses the same
-            // parameter set the signer used (e.g. Dilithium5 => level 5).
-            let params = SignatureParams {
-                sig_type,
-                security_level: sig_data.security_level,
-                enable_batch: false,
-                additional_params: std::collections::HashMap::new(),
-            };
-
-            // Verify the signature
-            match self.crypto_validator.validate_signature(
-                &sig_data.data,
-                &sig_data.public_key,
-                &message_hash,
-                params,
-            ) {
-                Ok(valid) => {
-                    if valid {
-                        Ok(ValidationResult::Valid)
-                    } else {
-                        Ok(ValidationResult::Invalid(
-                            ValidationError::InvalidSignature(
-                                "Extended signature verification failed".to_string(),
-                            ),
-                        ))
-                    }
-                }
-                Err(e) => Ok(ValidationResult::Invalid(e)),
-            }
         } else {
             // For legacy transactions, verify each input signature
             let mut valid_inputs = 0;

@@ -395,11 +395,16 @@ impl Transaction {
     /// Preserves the exact [`Transaction::txid`] and all UTXO-affecting fields
     /// (inputs, outputs, amounts, output descriptors, locktime) while reducing
     /// historical archival disk footprint by >80% for post-quantum transactions.
+    ///
+    /// Only strips witness data on SegWit (`version >= 2`) transactions so legacy
+    /// `version < 2` transactions never suffer `txid` / `merkle_root` mutation.
     pub fn strip_witness(&self) -> Transaction {
         let mut stripped = self.clone();
-        stripped.signature_data = None;
-        for input in &mut stripped.inputs {
-            input.witness.clear();
+        if stripped.version >= 2 {
+            stripped.signature_data = None;
+            for input in &mut stripped.inputs {
+                input.witness.clear();
+            }
         }
         stripped
     }
@@ -508,8 +513,36 @@ impl Transaction {
         current_height: u64,
         get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> Result<(), TransactionError> {
+        self.verify_authorization_with_heights(current_height, |txid, vout| {
+            get_prevout(txid, vout).map(|out| (out, None))
+        })
+    }
+
+    /// Authoritative consensus authorization that binds each spent UTXO to BOTH its
+    /// `TransactionOutput` script AND its UTXO-DB confirmation height (`Option<u64>`).
+    ///
+    /// Node consensus MUST call this method (supplying `Some(utxo_confirm_height)`) so
+    /// `v3` Recovery Vault hot spends cannot forge `utxo_confirm_height` in the witness.
+    pub fn verify_authorization_with_heights(
+        &self,
+        current_height: u64,
+        get_prevout: impl Fn(&[u8; 32], u32) -> Option<(TransactionOutput, Option<u64>)>,
+    ) -> Result<(), TransactionError> {
         if self.is_coinbase() {
             return Ok(());
+        }
+
+        // Prevent third-party txid malleability on SegWit v2+ witness-authorized txs:
+        // `signature_hash()` clears `signature_script` while `txid` (`strip_witness()`)
+        // retains it, so `signature_script` MUST be empty on all v2+ non-coinbase inputs.
+        if self.version >= 2
+            && (self.signature_data.is_some() || self.has_witness())
+            && self.inputs.iter().any(|i| !i.signature_script.is_empty())
+        {
+            return Err(TransactionError::InvalidInput(
+                "non-empty signature_script is forbidden on SegWit v2+ transactions (txid malleability guard)"
+                    .to_string(),
+            ));
         }
 
         let message = self.signature_hash();
@@ -518,8 +551,8 @@ impl Transaction {
         let mut has_non_vault_inputs = false;
         let mut prevouts = Vec::with_capacity(self.inputs.len());
         for (i, input) in self.inputs.iter().enumerate() {
-            let prevout = get_prevout(&input.prev_tx_hash, input.prev_output_index)
-                .ok_or_else(|| {
+            let (prevout, authoritative_confirm_height) =
+                get_prevout(&input.prev_tx_hash, input.prev_output_index).ok_or_else(|| {
                     TransactionError::InvalidInput(format!(
                         "previous output missing for input {}",
                         i
@@ -551,13 +584,18 @@ impl Transaction {
                     &prevout.pub_key_script,
                 )
                 .map_err(|e| TransactionError::InvalidOutput(e.to_string()))?;
-                desc.verify_v3_vault_spend(&message, &vault_witness, current_height)
-                    .map_err(|e| {
-                        TransactionError::InvalidSignature(format!(
-                            "input {} failed v3 Recovery Vault authorization: {}",
-                            i, e
-                        ))
-                    })?;
+                desc.verify_v3_vault_spend_authoritative(
+                    &message,
+                    &vault_witness,
+                    current_height,
+                    authoritative_confirm_height,
+                )
+                .map_err(|e| {
+                    TransactionError::InvalidSignature(format!(
+                        "input {} failed v3 Recovery Vault authorization: {}",
+                        i, e
+                    ))
+                })?;
             } else {
                 has_non_vault_inputs = true;
             }
@@ -683,11 +721,58 @@ impl Transaction {
             return Ok(());
         }
 
+        // Reject third-party txid malleability on v2+ non-coinbase witness transactions
+        if self.version >= 2
+            && (self.signature_data.is_some() || self.has_witness())
+            && self.inputs.iter().any(|i| !i.signature_script.is_empty())
+        {
+            return Err(TransactionError::InvalidInput(
+                "non-empty signature_script is forbidden on SegWit v2+ transactions".to_string(),
+            ));
+        }
+
+        let message = self.signature_hash();
+
+        // Support pure v3 Recovery Vault spends (including 0-delay SLH-DSA RecoverySweeps)
+        // which carry per-input `VaultSpendWitness` in `input.witness[0]` and `signature_data == None`.
+        if self.signature_data.is_none() {
+            if self.inputs.is_empty() {
+                return Err(TransactionError::InvalidSignature(
+                    "transaction carries no inputs".to_string(),
+                ));
+            }
+            for (i, input) in self.inputs.iter().enumerate() {
+                let raw_witness = input.witness.first().ok_or_else(|| {
+                    TransactionError::InvalidSignature(
+                        "transaction carries no signature".to_string(),
+                    )
+                })?;
+                let vault_witness =
+                    crate::types::witness_program::VaultSpendWitness::decode(raw_witness).map_err(
+                        |e| {
+                            TransactionError::InvalidSignature(format!(
+                                "input {} has malformed VaultSpendWitness: {}",
+                                i, e
+                            ))
+                        },
+                    )?;
+                crate::types::witness_program::verify_vault_witness_signature_only(
+                    &message,
+                    &vault_witness,
+                )
+                .map_err(|e| {
+                    TransactionError::InvalidSignature(format!(
+                        "input {} failed v3 vault signature check: {}",
+                        i, e
+                    ))
+                })?;
+            }
+            return Ok(());
+        }
+
         let sig = self.signature_data.as_ref().ok_or_else(|| {
             TransactionError::InvalidSignature("transaction carries no signature".to_string())
         })?;
-
-        let message = self.signature_hash();
         let crypto_ok = match sig.scheme {
             SignatureSchemeType::Dilithium
             | SignatureSchemeType::Falcon
@@ -739,6 +824,31 @@ impl Transaction {
         }
 
         Ok(())
+    }
+
+    /// Policy / mempool standardness helper (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`):
+    /// returns `true` if any spent input references a reserved future soft-fork witness
+    /// program (`v4..=v15`). Consensus keeps `v4..=v15` forward-compatible, while
+    /// mempool and block template policies MUST reject them so unupgraded nodes never
+    /// relay or mine anyone-can-spend thefts against future soft-fork outputs.
+    pub fn spends_reserved_soft_fork(
+        &self,
+        get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
+    ) -> bool {
+        if self.is_coinbase() {
+            return false;
+        }
+        self.inputs.iter().any(|input| {
+            get_prevout(&input.prev_tx_hash, input.prev_output_index)
+                .and_then(|out| {
+                    crate::types::witness_program::OutputDescriptor::from_script_pubkey(
+                        &out.pub_key_script,
+                    )
+                    .ok()
+                })
+                .map(|desc| desc.version.is_reserved_soft_fork())
+                .unwrap_or(false)
+        })
     }
 
     /// Get the transaction version
@@ -952,8 +1062,26 @@ impl Transaction {
         };
 
         // (2) Key-to-output binding (fail-closed). Mirrors verify_authorization
-        // step (2): the signing key must commit to the output being spent.
-        if pub_key_script != pubkey_commitment(&signature_data.public_key).as_slice() {
+        // step (2): supports both legacy 32-byte pubkey_commitment and canonical
+        // versioned OutputDescriptors (v0 ML-DSA-65, v1 ML-DSA-87, v2 SLH-DSA-256s).
+        if pub_key_script.len() == 32 {
+            if pub_key_script != pubkey_commitment(&signature_data.public_key).as_slice() {
+                return false;
+            }
+        } else if let Ok(desc) =
+            crate::types::witness_program::OutputDescriptor::from_script_pubkey(pub_key_script)
+        {
+            if desc
+                .verify_spend_binding(
+                    signature_data.scheme,
+                    signature_data.security_level,
+                    &signature_data.public_key,
+                )
+                .is_err()
+            {
+                return false;
+            }
+        } else {
             return false;
         }
 
@@ -1395,22 +1523,18 @@ impl Transaction {
         other_priority.cmp(&self_priority)
     }
 
-    /// Check if this is a coinbase transaction
+    /// Check if this is a coinbase transaction (strict BIP-34/Bitcoin rule:
+    /// single input with all-zero `prev_tx_hash` and `prev_output_index == 0xFFFFFFFF`).
     pub fn is_coinbase(&self) -> bool {
         if self.inputs.len() != 1 {
             return false;
         }
 
         let input = &self.inputs[0];
+        let is_zero_hash = input.prev_tx_hash == [0u8; 32];
+        let is_coinbase_index = input.prev_output_index == 0xFFFFFFFF;
 
-        // Check for null previous tx hash (all zeros)
-        let is_zero_hash = input.prev_tx_hash.iter().all(|&byte| byte == 0);
-
-        // Check for special 0xFFFFFFFF or 0 index
-        let is_special_index =
-            input.prev_output_index == 0xFFFFFFFF || input.prev_output_index == 0;
-
-        is_zero_hash && is_special_index
+        is_zero_hash && is_coinbase_index
     }
 
     /// Check if this transaction uses quantum-resistant signatures
@@ -1505,11 +1629,31 @@ impl Transaction {
             return false;
         }
 
-        // Check for negative or zero outputs
+        // Reject zero-value outputs EXCEPT canonical OP_RETURN data/commitment outputs
+        // (e.g., BIP-141 38-byte SegWit witness commitment `0x6a 0x24 0xaa21a9ed ...`).
         for output in &self.outputs {
             if output.amount == 0 {
-                return false;
+                let is_valid_op_return = output.pub_key_script.first() == Some(&0x6a)
+                    && output.pub_key_script.len() <= 83;
+                if !is_valid_op_return {
+                    return false;
+                }
             }
+        }
+
+        // Prevent third-party txid malleability on signed SegWit (v2+) non-coinbase txs:
+        // `signature_hash()` clears `signature_script` while `txid` (`strip_witness()`)
+        // retains it, so non-empty `signature_script` on witness-authorized v2+ inputs
+        // must be rejected at consensus.
+        if !self.is_coinbase()
+            && self.version >= 2
+            && (self.signature_data.is_some() || self.has_witness())
+            && self
+                .inputs
+                .iter()
+                .any(|input| !input.signature_script.is_empty())
+        {
+            return false;
         }
 
         // For coinbase transactions, check they have exactly one input
@@ -1517,9 +1661,9 @@ impl Transaction {
             return false;
         }
 
-        // Make sure transaction size isn't too large
+        // Make sure transaction base size isn't too large
         if self.calculate_size() > 1_000_000 {
-            // 1MB limit (simplified)
+            // 1MB base limit
             return false;
         }
 
@@ -1702,7 +1846,7 @@ mod tests {
     fn test_sign_matches_signature_hash_even_with_nonempty_sig_script() {
         use ed25519_dalek::SigningKey;
 
-        // Non-empty signature_script makes self.hash() != self.signature_hash().
+        // Legacy v1 tx: non-empty signature_script makes self.hash() != self.signature_hash().
         // Transaction::sign must sign signature_hash() so verify_authorization succeeds.
         let inputs = vec![TransactionInput::new(
             [1u8; 32],
@@ -1711,22 +1855,38 @@ mod tests {
             0xffffffff,
         )];
         let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
-        let mut tx = Transaction::new(2, inputs, outputs, 0);
+        let mut v1_tx = Transaction::new(1, inputs.clone(), outputs.clone(), 0);
 
         let signing_key = SigningKey::from_bytes(&[11u8; 32]);
         let verifying_key = signing_key.verifying_key();
-        tx.sign(
-            &signing_key.to_bytes(),
-            verifying_key.as_bytes(),
-            SignatureSchemeType::Ed25519,
-            0,
-        )
-        .expect("ed25519 signing should succeed");
+        v1_tx
+            .sign(
+                &signing_key.to_bytes(),
+                verifying_key.as_bytes(),
+                SignatureSchemeType::Ed25519,
+                0,
+            )
+            .expect("ed25519 signing should succeed");
 
         let owner_script = pubkey_commitment(verifying_key.as_bytes());
         let prevout = TransactionOutput::new(60_000_000, owner_script.clone());
-        assert!(tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
-        assert!(tx.verify_extended_signature(&[], &owner_script, 0));
+        assert!(v1_tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
+        assert!(v1_tx.verify_extended_signature(&[], &owner_script, 0));
+
+        // SegWit v2+ tx (W1-07): non-empty signature_script MUST be rejected to prevent
+        // third-party txid malleability.
+        let mut v2_malleated = Transaction::new(2, inputs, outputs, 0);
+        v2_malleated
+            .sign(
+                &signing_key.to_bytes(),
+                verifying_key.as_bytes(),
+                SignatureSchemeType::Ed25519,
+                0,
+            )
+            .expect("ed25519 signing should succeed");
+        assert!(v2_malleated.verify_authorization(|_, _| Some(prevout.clone())).is_err());
+        assert!(v2_malleated.verify_signature_only().is_err());
+        assert!(!v2_malleated.validate_basic());
     }
 
     #[test]

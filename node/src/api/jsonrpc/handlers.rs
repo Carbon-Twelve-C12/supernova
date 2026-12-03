@@ -706,6 +706,13 @@ async fn send_raw_transaction(
             message: "Chain state lock unavailable".to_string(),
             data: None,
         })?;
+        if chain.spends_reserved_soft_fork(&transaction) {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Non-standard transaction: spends reserved soft-fork witness version (v4..v15)".to_string(),
+                data: None,
+            });
+        }
         if let Err(e) = chain.verify_transaction_authorization(&transaction) {
             return Err(JsonRpcError {
                 code: ErrorCode::InvalidParams as i32,
@@ -1069,8 +1076,9 @@ async fn get_block_template(
         data: None,
     })?;
 
-    // Compute SegWit witness Merkle root commitment for pool/miner validation
-    let witness_merkle_root = template.to_block(0).calculate_witness_merkle_root();
+    // Compute canonical 38-byte BIP-141 SegWit witness commitment script
+    // (`0x6a 0x24 0xaa21a9ed || SHA3-256(witness_root || [0u8; 32])`)
+    let witness_commitment_script = template.to_block(0).witness_commitment_script(&[0u8; 32]);
     let coinbase_hex = template
         .transactions
         .first()
@@ -1115,7 +1123,7 @@ async fn get_block_template(
         "bits": format!("{:08x}", template.bits),
         "height": template.height,
         "merkleroot": hex::encode(template.merkle_root),
-        "default_witness_commitment": hex::encode(witness_merkle_root),
+        "default_witness_commitment": hex::encode(&witness_commitment_script),
         "weightlimit": supernova_core::types::weight::MAX_BLOCK_WEIGHT,
         "sizelimit": 16_777_216u64,
         "rules": ["segwit", "pq-descriptors-v0-v3"],

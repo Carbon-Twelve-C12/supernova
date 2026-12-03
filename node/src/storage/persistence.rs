@@ -1,8 +1,11 @@
 use super::database::{create_utxo_key, BlockchainDB, StorageError};
-use super::reorg::ReorgChangeSet;
+use super::reorg::{
+    block_undo_meta_key, coinbase_height_meta_key, utxo_height_meta_key, BlockUndoRecord,
+    ReorgChangeSet, SpentUtxoUndo,
+};
 use supernova_core::consensus::chainwork::{self, Work};
 use supernova_core::consensus::difficulty_retarget::{self, RetargetParams};
-use supernova_core::types::block::{Block, MAX_BLOCK_SIZE};
+use supernova_core::types::block::{Block, MAX_BLOCK_SIZE, MAX_BLOCK_WEIGHT};
 use supernova_core::types::block_subsidy;
 use supernova_core::types::transaction::{Transaction, TransactionOutput};
 use crate::blockchain::checkpoint::{validate_checkpoint, can_reorganize_below};
@@ -16,12 +19,81 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 const MAX_REORG_DEPTH: u64 = 100;
-const MAX_FORK_DISTANCE: u64 = 6;
+/// Aligned with `MAX_REORG_DEPTH` so valid multi-block forks up to 100 blocks
+/// are not falsely permanently blacklisted before reorg evaluation.
+const MAX_FORK_DISTANCE: u64 = MAX_REORG_DEPTH;
 const FORK_CHOICE_WINDOW: u64 = 10;
 const STALE_TIP_THRESHOLD: Duration = Duration::from_secs(3600);
 /// Maximum seconds a block's timestamp may lead local time (#2.2). Enforced as a
 /// NON-permanent relay/admission rule, mirroring Bitcoin's 2-hour window.
 const MAX_FUTURE_BLOCK_TIME: u64 = 2 * 60 * 60;
+/// BIP-94 / Consensus Cleanup time-warp margin (seconds) at retarget boundaries.
+const TIME_WARP_GRACE_SECS: u64 = 600;
+
+/// In-memory UTXO + metadata overlay layered over `BlockchainDB`.
+///
+/// Tracks additions (`Some`) AND removals (`None` tombstones) so both intra-block
+/// chains and multi-block chain reorganizations validate against the exact evolving
+/// UTXO set without writing to disk until the full atomic commit succeeds.
+#[derive(Default)]
+struct UtxoOverlay {
+    utxos: HashMap<([u8; 32], u32), Option<(TransactionOutput, Option<u64>)>>,
+    coinbase_heights: HashMap<[u8; 32], Option<u64>>,
+}
+
+impl UtxoOverlay {
+    fn get_utxo(
+        &self,
+        db: &BlockchainDB,
+        tx_hash: &[u8; 32],
+        vout: u32,
+    ) -> Result<Option<(TransactionOutput, Option<u64>)>, StorageError> {
+        if let Some(entry) = self.utxos.get(&(*tx_hash, vout)) {
+            return Ok(entry.clone());
+        }
+        match db.get_utxo(tx_hash, vout)? {
+            Some(out) => {
+                let h = db.get_utxo_height(tx_hash, vout)?;
+                Ok(Some((out, h)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn get_coinbase_height(
+        &self,
+        db: &BlockchainDB,
+        tx_hash: &[u8; 32],
+    ) -> Result<Option<u64>, StorageError> {
+        if let Some(entry) = self.coinbase_heights.get(tx_hash) {
+            return Ok(*entry);
+        }
+        db.get_coinbase_height(tx_hash)
+    }
+
+    fn insert_utxo(
+        &mut self,
+        tx_hash: [u8; 32],
+        vout: u32,
+        output: TransactionOutput,
+        confirm_height: Option<u64>,
+    ) {
+        self.utxos
+            .insert((tx_hash, vout), Some((output, confirm_height)));
+    }
+
+    fn remove_utxo(&mut self, tx_hash: [u8; 32], vout: u32) {
+        self.utxos.insert((tx_hash, vout), None);
+    }
+
+    fn set_coinbase_height(&mut self, tx_hash: [u8; 32], height: u64) {
+        self.coinbase_heights.insert(tx_hash, Some(height));
+    }
+
+    fn remove_coinbase_height(&mut self, tx_hash: [u8; 32]) {
+        self.coinbase_heights.insert(tx_hash, None);
+    }
+}
 
 // Add the missing BlockNotFound variant to StorageError in persistence.rs
 impl From<&'static str> for StorageError {
@@ -563,38 +635,38 @@ impl ChainState {
                 }
             }
         } else {
-            // Direct extension of current chain
-            let block_difficulty = block_work_u64(&block);
-
-            // Store block to database with bloom filter and cache updates
+            // Direct extension of current chain: commit block bytes, UTXO diffs,
+            // authoritative UTXO confirmation heights, coinbase maturity metadata,
+            // per-block undo record, height index, tip metadata, and total difficulty
+            // inside ONE atomic sled transaction so a SIGKILL mid-block can never
+            // leave the tip ahead of UTXOs or drop coinbase maturity metadata.
             tracing::debug!("Storing block {} at height {}", hex::encode(&block_hash[..8]), block.height());
             let block_data = bincode::serialize(&block)
                 .map_err(|e| StorageError::DatabaseError(format!("Block serialization failed: {}", e)))?;
-            self.db.store_block(&block_hash, &block_data)?;
-            self.db.flush()?;
-            
-            self.chain_work.insert(block_hash, new_chain_work);
 
-            // Update chain state
+            let mut overlay = UtxoOverlay::default();
+            let mut changes = ReorgChangeSet::new();
+            changes.put_block(block_hash, block_data.clone());
+            self.plan_connect_block(&block, &mut overlay, &mut changes)?;
+
+            let new_total_difficulty = chainwork::work_to_u64_saturating(new_chain_work);
+            changes.put_meta(
+                b"total_difficulty".to_vec(),
+                bincode::serialize(&new_total_difficulty)?,
+            );
+            changes.put_meta(b"height".to_vec(), block.height().to_be_bytes().to_vec());
+            changes.put_meta(b"best_hash".to_vec(), block_hash.to_vec());
+
+            // Atomic commit + flush before touching any in-memory chain tip fields
+            self.db.apply_reorg_atomically(&changes)?;
+            // Refresh bloom filter / block cache (idempotent content-addressed write)
+            self.db.store_block(&block_hash, &block_data)?;
+
+            self.chain_work.insert(block_hash, new_chain_work);
             self.current_height = block.height();
             self.best_block_hash = block_hash;
-            
-            // Store updated height and best hash as big-endian
-            self.db.set_metadata(b"height", &self.current_height.to_be_bytes())?;
-            self.db.set_metadata(b"best_hash", &block_hash)?;
-            // Record this block in the height->hash index (#5). `current_height`
-            // was just set to the stamped/derived `block.height()`, so the key is
-            // the trustworthy height, not an attacker-supplied wire value.
-            self.db.store_block_height_index(self.current_height, &block_hash)?;
-            self.db.flush()?;
-            
-            // Process transactions to update UTXO set
-            self.process_block_transactions(&block)?;
-            
-            tracing::info!("Block added to chain: height={}, hash={}", self.current_height, hex::encode(&block_hash[..8]));
 
-            // Update total difficulty
-            self.update_total_difficulty(block_difficulty)?;
+            tracing::info!("Block added to chain: height={}, hash={}", self.current_height, hex::encode(&block_hash[..8]));
 
             // Update fork info for direct extension
             self.update_fork_info(&block)?;
@@ -775,20 +847,25 @@ impl ChainState {
             hex::encode(block.prev_block_hash())
         );
         
-        // Enforce consensus block size ceiling (4 MiB) on both structural and serialized size
+        // Enforce consensus block size ceiling (16 MiB) and SegWit weight ceiling (16M WU)
         let serialized_block_size = bincode::serialized_size(block)
             .map_err(|e| StorageError::DatabaseError(format!("Failed to measure block size: {}", e)))?;
-        if block.size() > MAX_BLOCK_SIZE || serialized_block_size > MAX_BLOCK_SIZE as u64 {
+        if block.size() > MAX_BLOCK_SIZE
+            || serialized_block_size > MAX_BLOCK_SIZE as u64
+            || block.block_weight() > MAX_BLOCK_WEIGHT
+        {
             tracing::warn!(
-                "Block {} exceeds MAX_BLOCK_SIZE ({} bytes structural, {} bytes serialized, max {})",
+                "Block {} exceeds consensus limits ({} B structural, {} B serialized, {} WU; max {} B / {} WU)",
                 hex::encode(&block_hash[..8]),
                 block.size(),
                 serialized_block_size,
-                MAX_BLOCK_SIZE
+                block.block_weight(),
+                MAX_BLOCK_SIZE,
+                MAX_BLOCK_WEIGHT
             );
             self.invalid_block_tracker.mark_invalid(
                 block_hash,
-                InvalidationReason::InvalidStructure("Block exceeds MAX_BLOCK_SIZE".to_string()),
+                InvalidationReason::InvalidStructure("Block exceeds MAX_BLOCK_SIZE or MAX_BLOCK_WEIGHT".to_string()),
                 Some(*block.prev_block_hash()),
                 Some(block.height()),
             ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
@@ -831,12 +908,21 @@ impl ChainState {
         // slightly ahead becomes valid once local clocks catch up, so it is
         // rejected WITHOUT being blacklisted. Genesis has no ancestors to median.
         let ts_prev_hash = *block.prev_block_hash();
+        let is_regtest =
+            self.retarget_params.pow_limit_bits == RetargetParams::regtest().pow_limit_bits;
         if ts_prev_hash != [0u8; 32] {
             if let Some(ts_parent) = self.db.get_block(&ts_prev_hash)? {
                 let mtp = self.median_time_past(&ts_parent)?;
-                if block.timestamp() < mtp {
+                // Strict BIP-113 MTP monotonicity (`timestamp > mtp`) on mainnet/testnet
+                // prevents MTP pinning; regtest permits equality for sub-second unit tests.
+                let mtp_violated = if is_regtest {
+                    block.timestamp() < mtp
+                } else {
+                    block.timestamp() <= mtp
+                };
+                if mtp_violated {
                     tracing::warn!(
-                        "Block {} timestamp {} is below median-time-past {}",
+                        "Block {} timestamp {} violates median-time-past {}",
                         hex::encode(&block_hash[..8]),
                         block.timestamp(),
                         mtp
@@ -844,7 +930,35 @@ impl ChainState {
                     self.invalid_block_tracker.mark_invalid(
                         block_hash,
                         InvalidationReason::InvalidStructure(
-                            "Timestamp below median-time-past".to_string(),
+                            "Timestamp violates median-time-past".to_string(),
+                        ),
+                        Some(ts_prev_hash),
+                        Some(block.height()),
+                    ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+                    return Ok(false);
+                }
+
+                // BIP-94 / Consensus Cleanup time-warp defense: the first block of a
+                // retarget window (`height % interval == 0`) may not backdate more than
+                // 600s behind its immediate parent, neutralizing epoch-boundary time-warp.
+                if !is_regtest
+                    && block.height() > 0
+                    && self.retarget_params.interval > 0
+                    && block.height() % self.retarget_params.interval == 0
+                    && block.timestamp() < ts_parent.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
+                {
+                    tracing::warn!(
+                        "Block {} at retarget boundary {} backdated >{}s behind parent ({} < {})",
+                        hex::encode(&block_hash[..8]),
+                        block.height(),
+                        TIME_WARP_GRACE_SECS,
+                        block.timestamp(),
+                        ts_parent.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
+                    );
+                    self.invalid_block_tracker.mark_invalid(
+                        block_hash,
+                        InvalidationReason::InvalidStructure(
+                            "Time-warp boundary timestamp violation".to_string(),
                         ),
                         Some(ts_prev_hash),
                         Some(block.height()),
@@ -901,8 +1015,6 @@ impl ChainState {
 
         let mut seen_txids: HashSet<[u8; 32]> =
             HashSet::with_capacity(block.transactions().len());
-        let mut block_spent_outputs: HashSet<([u8; 32], u32)> = HashSet::new();
-        let mut intra_block_utxos: HashMap<([u8; 32], u32), TransactionOutput> = HashMap::new();
 
         for (i, tx) in block.transactions().iter().enumerate() {
             let tx_hash = tx.hash();
@@ -945,69 +1057,130 @@ impl ChainState {
                 ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
                 return Ok(false);
             }
-
-            if !self
-                .validate_transaction_in_block(
-                    tx,
-                    block.height(),
-                    &mut block_spent_outputs,
-                    &intra_block_utxos,
-                )
-                .await?
-            {
-                tracing::warn!("Transaction {} failed validation in block {}", i, hex::encode(&block.hash()[..8]));
-                self.invalid_block_tracker.mark_invalid(
-                    block_hash,
-                    InvalidationReason::TransactionValidation(format!("Transaction {} invalid", i)),
-                    Some(*block.prev_block_hash()),
-                    Some(block.height()),
-                ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
-                return Ok(false);
-            }
-
-            // Allow subsequent non-coinbase transactions in the same block to
-            // spend outputs created by earlier non-coinbase transactions.
-            if !tx.is_coinbase() {
-                for (vout, output) in tx.outputs().iter().enumerate() {
-                    intra_block_utxos.insert((tx_hash, vout as u32), output.clone());
-                }
-            }
         }
 
-        // Coinbase subsidy cap (audit Critical #3): a block may not create value
-        // beyond its block subsidy plus the fees of the transactions it confirms.
-        if !self.check_block_value(block)? {
-            self.invalid_block_tracker
-                .mark_invalid(
-                    block_hash,
-                    InvalidationReason::InvalidStructure(
-                        "Coinbase exceeds block subsidy plus fees".to_string(),
-                    ),
-                    Some(*block.prev_block_hash()),
-                    Some(block.height()),
-                )
-                .map_err(|e| {
-                    StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e))
-                })?;
-            return Ok(false);
+        // Contextual UTXO, authorization, maturity, and subsidy-cap checks depend on the
+        // UTXO state of the block's parent chain:
+        // - For blocks extending the active tip (or genesis), validate immediately against
+        //   the live DB UTXO set.
+        // - For side-branch fork blocks (`*prev != best_block_hash`), defer contextual UTXO
+        //   validation to `handle_chain_reorganization`, where each block in `blocks_to_apply`
+        //   is validated sequentially against the exact post-disconnect UTXO overlay. This
+        //   prevents BOTH (a) false permanent blacklisting of honest forks sharing mempool txs
+        //   and (b) 2-block reorg double-spend / inflation attacks.
+        let is_direct_extension =
+            *block.prev_block_hash() == self.best_block_hash || *block.prev_block_hash() == [0u8; 32];
+        if is_direct_extension {
+            let empty_overlay = UtxoOverlay::default();
+            if let Err(reason) = self
+                .validate_block_context_with_overlay(block, &empty_overlay)
+                .await?
+            {
+                self.invalid_block_tracker
+                    .mark_invalid(
+                        block_hash,
+                        reason,
+                        Some(*block.prev_block_hash()),
+                        Some(block.height()),
+                    )
+                    .map_err(|e| {
+                        StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e))
+                    })?;
+                return Ok(false);
+            }
         }
 
         Ok(true)
     }
 
-    /// Verify that a block does not create monetary value beyond what consensus
-    /// permits (audit Critical #3): the total coinbase output must not exceed
-    /// `block_subsidy(height)` plus the total fees of the block's non-coinbase
-    /// transactions. **Fail-closed** with checked arithmetic — any overflow or a
-    /// missing prevout returns `Ok(false)` (reject) rather than risking a wrap
-    /// that could mint coins. Returns `Ok(true)` if the block conserves value.
+    /// Validate all contextual UTXO, BIP-30 coinbase uniqueness, maturity, value conservation,
+    /// cryptographic authorization (at `block.height()` with authoritative UTXO confirmation
+    /// heights), and coinbase subsidy+fee cap rules against `base_overlay`.
+    ///
+    /// Returns `Ok(Ok(()))` if valid, `Ok(Err(InvalidationReason))` if consensus-invalid,
+    /// or `Err(StorageError)` on transient DB I/O failure.
+    async fn validate_block_context_with_overlay(
+        &self,
+        block: &Block,
+        base_overlay: &UtxoOverlay,
+    ) -> Result<Result<(), InvalidationReason>, StorageError> {
+        let block_hash = block.hash();
+        let spending_height = block.height();
+        let mut block_spent_outputs: HashSet<([u8; 32], u32)> = HashSet::new();
+        let mut intra_block_utxos: HashMap<([u8; 32], u32), (TransactionOutput, Option<u64>)> =
+            HashMap::new();
+
+        for (i, tx) in block.transactions().iter().enumerate() {
+            let tx_hash = tx.hash();
+            if tx.is_coinbase() {
+                // BIP-30: forbid duplicate unspent coinbase outpoints that would overwrite
+                // historical coinbase UTXOs or their maturity metadata.
+                for vout in 0..tx.outputs().len() as u32 {
+                    if base_overlay.get_utxo(&self.db, &tx_hash, vout)?.is_some() {
+                        tracing::warn!(
+                            "BIP-30 violation: coinbase tx {} vout {} collides with existing unspent UTXO",
+                            hex::encode(&tx_hash[..8]),
+                            vout
+                        );
+                        return Ok(Err(InvalidationReason::TransactionValidation(
+                            "Duplicate unspent coinbase outpoint (BIP-30)".to_string(),
+                        )));
+                    }
+                }
+                continue;
+            }
+
+            if !self
+                .validate_transaction_in_block_with_overlay(
+                    tx,
+                    spending_height,
+                    &mut block_spent_outputs,
+                    base_overlay,
+                    &intra_block_utxos,
+                )
+                .await?
+            {
+                tracing::warn!(
+                    "Transaction {} failed validation in block {}",
+                    i,
+                    hex::encode(&block_hash[..8])
+                );
+                return Ok(Err(InvalidationReason::TransactionValidation(format!(
+                    "Transaction {} invalid",
+                    i
+                ))));
+            }
+
+            for (vout, output) in tx.outputs().iter().enumerate() {
+                intra_block_utxos.insert(
+                    (tx_hash, vout as u32),
+                    (output.clone(), Some(spending_height)),
+                );
+            }
+        }
+
+        if !self.check_block_value_with_overlay(block, base_overlay)? {
+            return Ok(Err(InvalidationReason::InvalidStructure(
+                "Coinbase exceeds block subsidy plus fees".to_string(),
+            )));
+        }
+
+        Ok(Ok(()))
+    }
+
+    #[cfg(test)]
     fn check_block_value(&self, block: &Block) -> Result<bool, StorageError> {
-        // Distinguish a genuinely-missing UTXO (fail-closed reject) from a
-        // *transient* DB read error (IO/lock/corrupt page). Swallowing the latter
-        // into `None` collapses to `Ok(false)`, which the caller turns into a
-        // PERMANENT `mark_invalid` (see `check_block`) — a consensus-divergence
-        // hazard where a node wedges on an otherwise-valid block. Capture the
-        // first real error and propagate it as `Err` (retryable) instead.
+        let empty = UtxoOverlay::default();
+        self.check_block_value_with_overlay(block, &empty)
+    }
+
+    /// Verify that a block does not create monetary value beyond `block_subsidy(height) + fees`,
+    /// reading inputs from `intra_block_utxos -> base_overlay -> self.db`.
+    fn check_block_value_with_overlay(
+        &self,
+        block: &Block,
+        base_overlay: &UtxoOverlay,
+    ) -> Result<bool, StorageError> {
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
         let mut intra_block_utxos: HashMap<([u8; 32], u32), TransactionOutput> = HashMap::new();
 
@@ -1017,22 +1190,20 @@ impl ChainState {
             if tx.is_coinbase() {
                 let out = match tx.total_output() {
                     Some(v) => v,
-                    None => return Ok(false), // coinbase output sum overflow
+                    None => return Ok(false),
                 };
                 coinbase_output = match coinbase_output.checked_add(out) {
                     Some(v) => v,
                     None => return Ok(false),
                 };
             } else {
-                // calculate_fee = checked_sub(total_input, total_output); None on
-                // overflow or a value-creating tx (already rejected per-tx, but
-                // re-checked here so it can never poison the fee total).
                 let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
                     if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
                         return Some(out.clone());
                     }
-                    match self.db.get_utxo(txid, vout) {
-                        Ok(v) => v,
+                    match base_overlay.get_utxo(&self.db, txid, vout) {
+                        Ok(Some((out, _))) => Some(out),
+                        Ok(None) => None,
                         Err(e) => {
                             if db_err.borrow().is_none() {
                                 *db_err.borrow_mut() = Some(e);
@@ -1044,9 +1215,6 @@ impl ChainState {
                 let fee = match tx.calculate_fee(&get_prevout) {
                     Some(v) => v,
                     None => {
-                        // A transient DB read error must propagate (retryable),
-                        // never be conflated with a value-creating tx that would
-                        // permanently mark this block invalid.
                         if let Some(e) = db_err.borrow_mut().take() {
                             return Err(e);
                         }
@@ -1127,22 +1295,25 @@ impl ChainState {
     #[cfg(test)]
     async fn validate_transaction(&self, tx: &Transaction) -> Result<bool, StorageError> {
         let mut spent_outputs = HashSet::new();
-        let empty_overlay = HashMap::new();
-        self.validate_transaction_in_block(
+        let empty_base = UtxoOverlay::default();
+        let empty_intra = HashMap::new();
+        self.validate_transaction_in_block_with_overlay(
             tx,
             self.current_height.saturating_add(1),
             &mut spent_outputs,
-            &empty_overlay,
+            &empty_base,
+            &empty_intra,
         )
         .await
     }
 
-    async fn validate_transaction_in_block(
+    async fn validate_transaction_in_block_with_overlay(
         &self,
         tx: &Transaction,
         spending_height: u64,
         block_spent_outputs: &mut HashSet<([u8; 32], u32)>,
-        intra_block_utxos: &HashMap<([u8; 32], u32), TransactionOutput>,
+        base_overlay: &UtxoOverlay,
+        intra_block_utxos: &HashMap<([u8; 32], u32), (TransactionOutput, Option<u64>)>,
     ) -> Result<bool, StorageError> {
         // Skip UTXO validation for coinbase transactions
         if tx.is_coinbase() {
@@ -1161,9 +1332,8 @@ impl ChainState {
             }
 
             if !intra_block_utxos.contains_key(&outpoint)
-                && self
-                    .db
-                    .get_utxo(&input.prev_tx_hash(), input.prev_output_index())?
+                && base_overlay
+                    .get_utxo(&self.db, &input.prev_tx_hash(), input.prev_output_index())?
                     .is_none()
             {
                 tracing::warn!(
@@ -1176,7 +1346,9 @@ impl ChainState {
             }
 
             // Enforce coinbase maturity (100 blocks on mainnet/testnet)
-            if let Some(cb_height) = self.db.get_coinbase_height(&input.prev_tx_hash())? {
+            if let Some(cb_height) =
+                base_overlay.get_coinbase_height(&self.db, &input.prev_tx_hash())?
+            {
                 if spending_height < cb_height.saturating_add(coinbase_maturity) {
                     tracing::warn!(
                         "Immature coinbase spend rejected for input {}: created at {}, spent at {}, requires {} confirmations",
@@ -1190,19 +1362,14 @@ impl ChainState {
             }
         }
 
-        // Value conservation (audit Critical #3): a non-coinbase transaction may
-        // not create value — the sum of the amounts it spends must be at least
-        // the sum of the amounts it creates. All sums use checked arithmetic
-        // (`total_input`/`total_output` return `None` on overflow or a missing
-        // prevout); a `None` rejects the transaction (fail-closed), since release
-        // builds disable overflow-checks and a silent wrap could mint coins.
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
         let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
-            if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+            if let Some((out, _)) = intra_block_utxos.get(&(*txid, vout)) {
                 return Some(out.clone());
             }
-            match self.db.get_utxo(txid, vout) {
-                Ok(v) => v,
+            match base_overlay.get_utxo(&self.db, txid, vout) {
+                Ok(Some((out, _))) => Some(out),
+                Ok(None) => None,
                 Err(e) => {
                     if db_err.borrow().is_none() {
                         *db_err.borrow_mut() = Some(e);
@@ -1214,9 +1381,6 @@ impl ChainState {
         let total_in = match tx.total_input(&get_prevout) {
             Some(v) => v,
             None => {
-                // A transient DB read error must propagate (retryable), not be
-                // conflated with a value-creating tx and permanently reject the
-                // block (consensus-divergence hazard).
                 if let Some(e) = db_err.borrow_mut().take() {
                     return Err(e);
                 }
@@ -1247,15 +1411,16 @@ impl ChainState {
             return Ok(false);
         }
 
-        // Cryptographically verify every input is authorized to spend its UTXO
-        // (audit Critical #1). Fail-closed: a missing, invalid, or unbound
-        // signature rejects the transaction and therefore the block.
-        match self.verify_transaction_authorization_with_overlay(tx, intra_block_utxos) {
+        // Cryptographically verify every input at `spending_height` with authoritative
+        // UTXO confirmation heights (prevents v3 Recovery Vault timelock bypass & unlocks
+        // legitimate v3 hot spends once `spending_height >= confirm_height + delay_blocks`).
+        match self.verify_transaction_authorization_with_overlay(
+            tx,
+            spending_height,
+            base_overlay,
+            intra_block_utxos,
+        ) {
             Ok(()) => {}
-            // A genuine authorization failure (missing/invalid/unbound signature)
-            // is a validity verdict -> reject. A transient DB read error is NOT a
-            // validity verdict and must propagate so the block is retried rather
-            // than permanently marked invalid (consensus-divergence hazard).
             Err(StorageError::InvalidTransaction(msg)) => {
                 tracing::warn!(
                     "Signature authorization failed for tx {}: {}",
@@ -1271,18 +1436,26 @@ impl ChainState {
     }
 
     /// Verify that every input of `tx` is cryptographically authorized to spend
-    /// its referenced UTXO, checked against the current UTXO set.
-    ///
-    /// **Fail-closed**: returns `Err` if any signature is missing, invalid, or
-    /// not bound to the spent output's key (audit Critical #1). Coinbase
-    /// transactions carry no spendable inputs and pass. See
-    /// [`supernova_core::types::transaction::Transaction::verify_authorization`].
+    /// its referenced UTXO at the next block height (`current_height + 1`),
+    /// checked against the current UTXO set and authoritative confirmation heights.
     pub fn verify_transaction_authorization(&self, tx: &Transaction) -> Result<(), StorageError> {
-        let empty_overlay = HashMap::new();
-        self.verify_transaction_authorization_with_overlay(tx, &empty_overlay)
+        let empty_base = UtxoOverlay::default();
+        let empty_intra = HashMap::new();
+        self.verify_transaction_authorization_with_overlay(
+            tx,
+            self.current_height.saturating_add(1),
+            &empty_base,
+            &empty_intra,
+        )
     }
 
-    /// Compute a transaction's true fee rate (base units per serialized byte)
+    /// Mempool / relay standardness policy (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`):
+    /// returns `true` if `tx` spends any reserved soft-fork witness program (`v4..=v15`).
+    pub fn spends_reserved_soft_fork(&self, tx: &Transaction) -> bool {
+        tx.spends_reserved_soft_fork(|txid, vout| self.db.get_utxo(txid, vout).ok().flatten())
+    }
+
+    /// Compute a transaction's true fee rate (base units per SegWit virtual byte)
     /// against the current UTXO set. Returns `None` if any input prevout is
     /// missing, inputs < outputs, or arithmetic overflows.
     pub fn calculate_transaction_fee_rate(&self, tx: &Transaction) -> Option<u64> {
@@ -1293,36 +1466,34 @@ impl ChainState {
             self.db.get_utxo(txid, vout).ok().flatten()
         };
         let fee = tx.calculate_fee(&get_prevout)?;
-        let size = bincode::serialize(tx).ok()?.len() as u64;
-        Some(fee / size.max(1))
+        let vbytes = tx.vbytes().max(1);
+        Some(fee / vbytes)
     }
 
     fn verify_transaction_authorization_with_overlay(
         &self,
         tx: &Transaction,
-        intra_block_utxos: &HashMap<([u8; 32], u32), TransactionOutput>,
+        spending_height: u64,
+        base_overlay: &UtxoOverlay,
+        intra_block_utxos: &HashMap<([u8; 32], u32), (TransactionOutput, Option<u64>)>,
     ) -> Result<(), StorageError> {
-        // Capture the first transient DB read error separately so it propagates
-        // as `Err` (retryable) instead of surfacing as a spurious
-        // `InvalidTransaction`, which callers treat as a permanent validity
-        // verdict (see `validate_transaction`/`check_block`). `get_utxo` never
-        // yields `InvalidTransaction`, so the two cases are cleanly separable.
         let db_err: RefCell<Option<StorageError>> = RefCell::new(None);
-        let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<TransactionOutput> {
-            if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
-                return Some(out.clone());
-            }
-            match self.db.get_utxo(txid, vout) {
-                Ok(v) => v,
-                Err(e) => {
-                    if db_err.borrow().is_none() {
-                        *db_err.borrow_mut() = Some(e);
-                    }
-                    None
+        let get_prevout_with_height =
+            |txid: &[u8; 32], vout: u32| -> Option<(TransactionOutput, Option<u64>)> {
+                if let Some(entry) = intra_block_utxos.get(&(*txid, vout)) {
+                    return Some(entry.clone());
                 }
-            }
-        };
-        let result = tx.verify_authorization(&get_prevout);
+                match base_overlay.get_utxo(&self.db, txid, vout) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if db_err.borrow().is_none() {
+                            *db_err.borrow_mut() = Some(e);
+                        }
+                        None
+                    }
+                }
+            };
+        let result = tx.verify_authorization_with_heights(spending_height, &get_prevout_with_height);
         if let Some(e) = db_err.borrow_mut().take() {
             return Err(e);
         }
@@ -1429,7 +1600,7 @@ impl ChainState {
         let old_tip = self.best_block_hash;
         let time_since_last_reorg = SystemTime::now()
             .duration_since(self.last_reorg_time)
-            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            .unwrap_or(Duration::ZERO);
 
         let _reorg_event = ReorganizationEvent {
             old_tip,
@@ -1457,65 +1628,72 @@ impl ChainState {
                 fork_point.height());
         }
 
-        // ---- PHASE A: PLAN. Build the full change-set against the pre-reorg
-        // database; NO writes and NO in-memory mutation happen here, so the
-        // whole reorg can be committed atomically (or not at all). ----
+        // ---- PHASE A: PLAN & CONTEXTUALLY VALIDATE AGAINST EVOLVING OVERLAY.
+        // Build the full change-set against an in-memory UtxoOverlay layered over
+        // the pre-reorg DB; NO writes and NO in-memory tip mutation happen here.
+        let mut overlay = UtxoOverlay::default();
         let mut changes = ReorgChangeSet::new();
 
-        // Disconnect tip-first: `blocks_to_disconnect` is ordered [old_tip ..
-        // fork_point+1], so iterating forward unwinds the tip before its parents.
+        // Disconnect tip-first: unwinds old_tip .. fork_point+1 into both overlay & changes.
         for block in blocks_to_disconnect.iter() {
-            self.plan_disconnect_block(block, &mut changes)?;
+            self.plan_disconnect_block(block, &mut overlay, &mut changes)?;
         }
 
-        // Connect oldest-first: `blocks_to_apply` is ordered [new_tip ..
-        // fork_point+1], so `.rev()` applies the oldest fork block first — an
-        // output must be created before a later block can spend it.
+        // Connect oldest-first: validate EVERY fork block contextually against the exact
+        // post-disconnect / evolving overlay BEFORE staging its connect ops. Prevents
+        // 2-block reorg double-spends, orphaned-output inflation, and invalid fork activation.
         for block in blocks_to_apply.iter().rev() {
-            self.plan_connect_block(block, &mut changes)?;
+            if let Err(reason) = self
+                .validate_block_context_with_overlay(block, &overlay)
+                .await?
+            {
+                let bad_hash = block.hash();
+                warn!(
+                    "Aborting reorg: fork block {} at height {} failed contextual validation: {:?}",
+                    hex::encode(&bad_hash[..8]),
+                    block.height(),
+                    reason
+                );
+                let _ = self.invalid_block_tracker.mark_invalid(
+                    bad_hash,
+                    reason,
+                    Some(*block.prev_block_hash()),
+                    Some(block.height()),
+                );
+                self.rejected_reorgs += 1;
+                return Err(StorageError::InvalidBlock);
+            }
+            self.plan_connect_block(block, &mut overlay, &mut changes)?;
         }
 
-        // total_difficulty tracks the cumulative PoW of the BEST chain. Recompute
-        // it ABSOLUTELY from the new tip rather than as a delta off the previous
-        // value: the stored metric can include work from fork blocks that were
-        // stored but never on the best chain, so a delta would carry that
-        // pollution forward (and could underflow). A fresh cumulative sum over
-        // the new tip's ancestry is self-consistent and cannot double-count the
-        // applied blocks.
         let new_total_difficulty =
             chainwork::work_to_u64_saturating(self.calculate_chain_work(new_tip)?);
         changes.put_meta(
             b"total_difficulty".to_vec(),
             bincode::serialize(&new_total_difficulty)?,
         );
-        // Tip metadata: height big-endian to match every other writer/reader.
         changes.put_meta(b"height".to_vec(), new_tip.height().to_be_bytes().to_vec());
         changes.put_meta(b"best_hash".to_vec(), new_tip.hash().to_vec());
 
-        // Persist the new tip's block bytes — the only applied block not already
-        // stored (fork ancestors were stored when first received). store_block
-        // also refreshes the bloom filter / cache so the tip is readable. Block
-        // bytes are content-addressed, so a lingering orphan if the commit below
-        // fails is harmless — the authoritative chain state IS the atomic commit.
         let tip_bytes = bincode::serialize(new_tip).map_err(|e| {
             StorageError::DatabaseError(format!("tip block serialize failed: {}", e))
         })?;
-        self.db.store_block(&new_tip.hash(), &tip_bytes)?;
+        changes.put_block(new_tip.hash(), tip_bytes.clone());
 
         // ---- PHASE B: COMMIT atomically. If this fails, NO in-memory state has
         // been touched, so ChainState and the DB both still reflect old_tip. ----
         self.db.apply_reorg_atomically(&changes)?;
+        // Refresh bloom filter / cache for new tip (idempotent content-addressed write).
+        self.db.store_block(&new_tip.hash(), &tip_bytes)?;
 
-        // ---- PHASE C: post-commit side effects (reached only on success).
-        // These are non-transactional and must run after the durable commit. ----
+        // ---- PHASE C: post-commit in-memory updates (reached only on success).
+        // Coinbase maturity (`cb_height:*`), UTXO confirm heights (`utxo_h:*`), and
+        // per-block undo records (`undo:*`) were already committed atomically above. ----
         self.best_block_hash = new_tip.hash();
         self.current_height = new_tip.height();
         self.last_reorg_time = SystemTime::now();
         self.reorg_count += 1;
 
-        // Record cumulative work for the applied tips and DROP the orphaned
-        // disconnected hashes, so the chain_work map cannot leak (or feed a
-        // stale comparison) across repeated reorgs.
         for block in blocks_to_apply.iter() {
             if let Ok(work) = self.calculate_chain_work(block) {
                 self.chain_work.insert(block.hash(), work);
@@ -1523,19 +1701,6 @@ impl ChainState {
         }
         for block in blocks_to_disconnect.iter() {
             self.chain_work.remove(&block.hash());
-            for tx in block.transactions() {
-                if tx.is_coinbase() {
-                    let _ = self.db.remove_coinbase_height(&tx.hash());
-                }
-            }
-        }
-        for block in blocks_to_apply.iter() {
-            let height = block.height();
-            for tx in block.transactions() {
-                if tx.is_coinbase() {
-                    let _ = self.db.record_coinbase_height(&tx.hash(), height);
-                }
-            }
         }
 
         // Update fork points
@@ -1583,47 +1748,93 @@ impl ChainState {
         Ok(())
     }
 
-    /// Plan the UTXO/index effects of DISCONNECTING `block` into `changes` (#5).
+    /// Plan the UTXO/metadata/index effects of DISCONNECTING `block` into `overlay` and `changes`.
     ///
-    /// Emits ops only — performs NO database writes and mutates no in-memory
-    /// state — so the whole reorg can be staged and then committed atomically.
-    /// Reverses the block's transactions: restores every spent prevout (resolved
-    /// against the pre-reorg chain, which still holds the disconnected blocks)
-    /// and removes every output the block created, then drops the block's
-    /// height->hash index entry. Transactions are reversed newest-first so an
-    /// output created and then spent within the same block nets out correctly.
+    /// Uses the O(1) per-block `BlockUndoRecord` persisted at connect time (so disconnecting
+    /// any block works regardless of how old its spent UTXOs are — no 1,000-block ceiling),
+    /// with a fallback to `get_output_from_disconnected_block` for pre-undo legacy blocks.
     fn plan_disconnect_block(
         &self,
         block: &Block,
+        overlay: &mut UtxoOverlay,
         changes: &mut ReorgChangeSet,
     ) -> Result<(), StorageError> {
-        for tx in block.transactions().iter().rev() {
-            let tx_hash = tx.hash();
+        let block_hash = block.hash();
+        let undo_record = self.db.get_block_undo(&block_hash)?;
 
-            // Restore the prevouts this tx spent (coinbase spends nothing).
-            if !tx.is_coinbase() {
-                for input in tx.inputs() {
-                    let prev_tx = input.prev_tx_hash();
-                    let prev_vout = input.prev_output_index();
-                    // Resolve the spent output's value/script against the
-                    // PRE-reorg state (no writes have happened yet), so the
-                    // restoration is exact even for prevouts created below the
-                    // fork point.
-                    let prev_output =
-                        self.get_output_from_disconnected_block(&prev_tx, prev_vout)?;
-                    let output_data = bincode::serialize(&prev_output).map_err(|e| {
-                        StorageError::DatabaseError(format!(
-                            "undo output serialize failed: {}",
-                            e
-                        ))
-                    })?;
-                    changes.put_utxo(create_utxo_key(&prev_tx, prev_vout), output_data);
+        if let Some(undo) = undo_record {
+            // 1. Remove every output created by this block (newest tx first).
+            for tx in block.transactions().iter().rev() {
+                let tx_hash = tx.hash();
+                for vout in 0..tx.outputs().len() as u32 {
+                    changes.del_utxo(create_utxo_key(&tx_hash, vout));
+                    changes.del_meta(utxo_height_meta_key(&tx_hash, vout));
+                    overlay.remove_utxo(tx_hash, vout);
+                }
+                if tx.is_coinbase() {
+                    changes.del_meta(coinbase_height_meta_key(&tx_hash));
+                    overlay.remove_coinbase_height(tx_hash);
                 }
             }
 
-            // Remove the outputs this tx created.
-            for vout in 0..tx.outputs().len() as u32 {
-                changes.del_utxo(create_utxo_key(&tx_hash, vout));
+            // 2. Restore every UTXO spent by this block in O(1) from the undo record
+            //    (reversing connect order so intra-block created-then-spent nets out).
+            for entry in undo.spent.iter().rev() {
+                let output_data = bincode::serialize(&entry.output).map_err(|e| {
+                    StorageError::DatabaseError(format!("undo output serialize failed: {}", e))
+                })?;
+                changes.put_utxo(create_utxo_key(&entry.tx_hash, entry.vout), output_data);
+                if let Some(h) = entry.confirm_height {
+                    changes.put_meta(
+                        utxo_height_meta_key(&entry.tx_hash, entry.vout),
+                        h.to_be_bytes().to_vec(),
+                    );
+                }
+                if let Some(cb_h) = entry.coinbase_height {
+                    changes.put_meta(
+                        coinbase_height_meta_key(&entry.tx_hash),
+                        cb_h.to_be_bytes().to_vec(),
+                    );
+                    overlay.set_coinbase_height(entry.tx_hash, cb_h);
+                }
+                overlay.insert_utxo(
+                    entry.tx_hash,
+                    entry.vout,
+                    entry.output.clone(),
+                    entry.confirm_height,
+                );
+            }
+
+            changes.del_meta(block_undo_meta_key(&block_hash));
+        } else {
+            // Legacy fallback when a pre-undo block is disconnected
+            for tx in block.transactions().iter().rev() {
+                let tx_hash = tx.hash();
+                if !tx.is_coinbase() {
+                    for input in tx.inputs() {
+                        let prev_tx = input.prev_tx_hash();
+                        let prev_vout = input.prev_output_index();
+                        let prev_output =
+                            self.get_output_from_disconnected_block(&prev_tx, prev_vout)?;
+                        let output_data = bincode::serialize(&prev_output).map_err(|e| {
+                            StorageError::DatabaseError(format!(
+                                "undo output serialize failed: {}",
+                                e
+                            ))
+                        })?;
+                        changes.put_utxo(create_utxo_key(&prev_tx, prev_vout), output_data);
+                        overlay.insert_utxo(prev_tx, prev_vout, prev_output, None);
+                    }
+                } else {
+                    changes.del_meta(coinbase_height_meta_key(&tx_hash));
+                    overlay.remove_coinbase_height(tx_hash);
+                }
+
+                for vout in 0..tx.outputs().len() as u32 {
+                    changes.del_utxo(create_utxo_key(&tx_hash, vout));
+                    changes.del_meta(utxo_height_meta_key(&tx_hash, vout));
+                    overlay.remove_utxo(tx_hash, vout);
+                }
             }
         }
 
@@ -1631,29 +1842,51 @@ impl ChainState {
         Ok(())
     }
 
-    /// Plan the UTXO/index effects of CONNECTING `block` into `changes` (#5).
+    /// Plan the UTXO/metadata/undo/index effects of CONNECTING `block` into `overlay` and `changes`.
     ///
-    /// Emits ops only — no database writes, no in-memory mutation. Applies the
-    /// block's transactions to the UTXO set (spend each non-coinbase input,
-    /// create each output) and records its height->hash index entry, keyed on
-    /// the now-trustworthy stamped `block.height()`. The new tip's block bytes
-    /// are persisted separately by the caller (content-addressed and idempotent,
-    /// so they need not be inside the atomic UTXO/metadata commit).
+    /// Emits ops only — no database writes, no tip mutation. Captures every spent UTXO
+    /// (resolved from `overlay -> self.db`) into a per-block `BlockUndoRecord` so future
+    /// disconnects restore spent outputs in O(1) regardless of UTXO age, and atomically
+    /// records `utxo_h:*` confirmation heights and `cb_height:*` coinbase maturity metadata.
     fn plan_connect_block(
         &self,
         block: &Block,
+        overlay: &mut UtxoOverlay,
         changes: &mut ReorgChangeSet,
     ) -> Result<(), StorageError> {
+        let block_height = block.height();
+        let block_hash = block.hash();
+        let mut undo = BlockUndoRecord::default();
+
         for tx in block.transactions() {
             let tx_hash = tx.hash();
 
             if !tx.is_coinbase() {
                 for input in tx.inputs() {
-                    changes.del_utxo(create_utxo_key(
-                        &input.prev_tx_hash(),
-                        input.prev_output_index(),
-                    ));
+                    let prev_tx = input.prev_tx_hash();
+                    let prev_vout = input.prev_output_index();
+                    if let Some((spent_output, confirm_height)) =
+                        overlay.get_utxo(&self.db, &prev_tx, prev_vout)?
+                    {
+                        let cb_height = overlay.get_coinbase_height(&self.db, &prev_tx)?;
+                        undo.spent.push(SpentUtxoUndo {
+                            tx_hash: prev_tx,
+                            vout: prev_vout,
+                            output: spent_output,
+                            confirm_height,
+                            coinbase_height: cb_height,
+                        });
+                    }
+                    changes.del_utxo(create_utxo_key(&prev_tx, prev_vout));
+                    changes.del_meta(utxo_height_meta_key(&prev_tx, prev_vout));
+                    overlay.remove_utxo(prev_tx, prev_vout);
                 }
+            } else {
+                changes.put_meta(
+                    coinbase_height_meta_key(&tx_hash),
+                    block_height.to_be_bytes().to_vec(),
+                );
+                overlay.set_coinbase_height(tx_hash, block_height);
             }
 
             for (vout, output) in tx.outputs().iter().enumerate() {
@@ -1661,42 +1894,33 @@ impl ChainState {
                     StorageError::DatabaseError(format!("output serialize failed: {}", e))
                 })?;
                 changes.put_utxo(create_utxo_key(&tx_hash, vout as u32), output_data);
+                changes.put_meta(
+                    utxo_height_meta_key(&tx_hash, vout as u32),
+                    block_height.to_be_bytes().to_vec(),
+                );
+                overlay.insert_utxo(tx_hash, vout as u32, output.clone(), Some(block_height));
             }
         }
 
-        changes.put_height_index(block.height(), block.hash());
+        let undo_bytes = bincode::serialize(&undo).map_err(|e| {
+            StorageError::DatabaseError(format!("block undo serialize failed: {}", e))
+        })?;
+        changes.put_meta(block_undo_meta_key(&block_hash), undo_bytes);
+        changes.put_height_index(block_height, block_hash);
         Ok(())
     }
 
+    /// Persist a non-best side-branch block in the database without touching the active
+    /// chain tip, height metadata, or canonical `total_difficulty` (W1-02).
     fn store_block(&mut self, block: Block) -> Result<(), StorageError> {
-        // Store the block in the database
         let block_hash = block.hash();
-        
-        // Serialize and store with bloom filter/cache updates
         let block_data = bincode::serialize(&block)
             .map_err(|e| StorageError::DatabaseError(format!("Block serialization failed: {}", e)))?;
         self.db.store_block(&block_hash, &block_data)?;
         self.db.flush()?;
 
-        // Calculate block difficulty
-        let block_difficulty = block_work_u64(&block);
-
-        // Update chain work (cumulative; see connect_block).
         let cumulative_work = self.calculate_chain_work(&block)?;
         self.chain_work.insert(block_hash, cumulative_work);
-
-        // Update total difficulty
-        self.update_total_difficulty(block_difficulty)?;
-
-        // Update best block hash and height if higher than current
-        if self.current_height < block.height() {
-            self.best_block_hash = block_hash;
-            self.current_height = block.height();
-            // Store height as big-endian bytes (to match get_height() which reads as big-endian)
-            self.db.set_metadata(b"height", &self.current_height.to_be_bytes())?;
-            self.db.set_metadata(b"best_hash", &block_hash)?;
-            self.db.flush()?; // Flush metadata too
-        }
 
         Ok(())
     }
@@ -2190,7 +2414,8 @@ mod tests {
         d.set_height(2);
 
         let mut changes = ReorgChangeSet::new();
-        cs.plan_disconnect_block(&d, &mut changes).unwrap();
+        let mut overlay = UtxoOverlay::default();
+        cs.plan_disconnect_block(&d, &mut overlay, &mut changes).unwrap();
 
         // S:0 restored to its EXACT original output; T:0 removed; index dropped.
         assert!(

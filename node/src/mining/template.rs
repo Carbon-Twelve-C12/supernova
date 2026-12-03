@@ -87,6 +87,12 @@ impl BlockTemplate {
 
         drop(chain); // Release lock
         
+        // Get current timestamp up front so locktime finality filtering and header match
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| TemplateError::ChainStateError(e.to_string()))?
+            .as_secs();
+
         // Gather mempool transactions, rank by fee-per-weight descending, and
         // pack up to MAX_BLOCK_WEIGHT (16,000,000 WU) minus coinbase/header reserve.
         const COINBASE_WEIGHT_RESERVE: u64 = 4_000;
@@ -95,6 +101,7 @@ impl BlockTemplate {
         let mut candidates: Vec<(Transaction, u64, u64)> = mempool
             .get_all_transactions()
             .into_iter()
+            .filter(|tx| !tx.is_coinbase() && tx.is_final_at(height, timestamp))
             .map(|tx| {
                 let fee = mempool.get_transaction_fee(&tx.hash()).unwrap_or(0);
                 let weight = tx.weight().value().max(1);
@@ -111,10 +118,20 @@ impl BlockTemplate {
         });
 
         let mut selected_txs = Vec::new();
+        let mut spent_in_block: std::collections::HashSet<([u8; 32], u32)> =
+            std::collections::HashSet::new();
         let mut cumulative_weight: u64 = 0;
         let mut total_fees: u64 = 0;
 
         for (tx, fee, weight) in candidates {
+            // Skip any transaction conflicting with an input already selected in this block
+            if tx
+                .inputs()
+                .iter()
+                .any(|inp| spent_in_block.contains(&(inp.prev_tx_hash(), inp.prev_output_index())))
+            {
+                continue;
+            }
             let next_weight = match cumulative_weight.checked_add(weight) {
                 Some(w) if w <= max_tx_weight => w,
                 _ => continue,
@@ -123,48 +140,65 @@ impl BlockTemplate {
                 Some(f) => f,
                 None => continue,
             };
+            for inp in tx.inputs() {
+                spent_in_block.insert((inp.prev_tx_hash(), inp.prev_output_index()));
+            }
             cumulative_weight = next_weight;
             total_fees = next_fees;
             selected_txs.push(tx);
         }
 
         // Build coinbase transaction (100% of block subsidy + real mempool fees to miner)
-        let coinbase = build_coinbase_transaction(
+        let mut coinbase = build_coinbase_transaction(
             height,
             reward_address,
             total_fees,
             treasury_address,
         ).map_err(|e| TemplateError::CoinbaseError(e.to_string()))?;
         
-        // Assemble all transactions (coinbase first)
+        // Assemble all transactions (coinbase first) and attach BIP-141 SegWit witness
+        // commitment output whenever any selected transaction carries PQ signatures/witnesses.
         let mut all_transactions = vec![coinbase.clone()];
         all_transactions.extend(selected_txs);
+
+        let has_witness_txs = all_transactions
+            .iter()
+            .skip(1)
+            .any(|tx| tx.signature_data().is_some() || tx.has_witness());
+        if has_witness_txs {
+            let temp_block = Block::new_with_params(2, prev_hash, all_transactions.clone(), difficulty_bits);
+            let commitment_script = temp_block.witness_commitment_script(&[0u8; 32]);
+            let mut outputs = coinbase.outputs().to_vec();
+            outputs.push(supernova_core::types::transaction::TransactionOutput::new(
+                0,
+                commitment_script,
+            ));
+            coinbase = Transaction::new(
+                coinbase.version(),
+                coinbase.inputs().to_vec(),
+                outputs,
+                coinbase.lock_time(),
+            );
+            all_transactions[0] = coinbase.clone();
+        }
         
         // Calculate merkle root using the EXACT algorithm consensus validation
-        // uses (supernova_core MerkleTree: SHA-256, re-hashed leaves, promote-odd),
-        // which is also what `to_block` -> `Block::new_with_params` recomputes into
-        // the block header. The mining-local SHA3-512 merkle (super::merkle) produced
-        // a different root for every block, so any block an external miner built from
-        // this template's advertised `merkle_root` was rejected by
-        // `Block::verify_merkle_root` in submit_block. Matching the consensus tree
-        // here keeps getblocktemplate honest and unblocks external mining.
+        // uses (supernova_core MerkleTree: SHA-256, re-hashed leaves, promote-odd).
         let tx_hashes: Vec<[u8; 32]> = all_transactions.iter()
             .map(|tx| tx.hash())
             .collect();
 
         let merkle_root = MerkleTree::new(&tx_hashes).root_hash();
         
-        // Get current timestamp
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| TemplateError::ChainStateError(e.to_string()))?
-            .as_secs();
-        
-        // Calculate coinbase value
-        let coinbase_value = coinbase.outputs().iter().map(|o| o.value()).sum();
+        // Calculate coinbase value (checked sum)
+        let coinbase_value = coinbase
+            .outputs()
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value()))
+            .ok_or_else(|| TemplateError::CoinbaseError("coinbase value overflow".to_string()))?;
         
         Ok(Self {
-            version: 1,
+            version: 2,
             previous_block_hash: prev_hash,
             merkle_root,
             timestamp,
@@ -176,19 +210,19 @@ impl BlockTemplate {
         })
     }
     
-    /// Build actual Block from template (after nonce is found)
+    /// Build actual Block from template (after nonce is found), preserving `self.timestamp`
+    /// deterministically so PoW hashed against `template.timestamp` never invalidates.
     pub fn to_block(&self, nonce: u32) -> Block {
-        let mut block = Block::new_with_params(
-            1, // version
+        let header = supernova_core::types::block::BlockHeader::new_with_height(
+            self.version,
             self.previous_block_hash,
-            self.transactions.clone(),
+            self.merkle_root,
+            self.timestamp,
             self.bits,
+            nonce,
+            self.height,
         );
-        
-        // Set height and nonce via header
-        block.header.set_height(self.height);
-        block.header.set_nonce(nonce);
-        block
+        Block::new(header, self.transactions.clone())
     }
 }
 

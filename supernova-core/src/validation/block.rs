@@ -576,12 +576,10 @@ impl BlockValidator {
         // Calculate expected subsidy
         let expected_subsidy = self.calculate_block_subsidy(block.height());
 
-        // Calculate actual subsidy (outputs - inputs, but coinbase has no real inputs)
-        let actual_subsidy = coinbase
-            .outputs()
-            .iter()
-            .map(|out| out.value())
-            .sum::<u64>();
+        // Calculate actual subsidy with checked arithmetic (prevents u64 wraparound)
+        let actual_subsidy = coinbase.total_output().ok_or(
+            BlockValidationError::InvalidSubsidy(expected_subsidy, u64::MAX),
+        )?;
 
         // For now, just check it doesn't exceed maximum
         // In full implementation, would need to account for fees
@@ -600,10 +598,6 @@ impl BlockValidator {
     /// Enforce the consensus rule that every coinbase with a non-trivial
     /// reward pays [`TREASURY_ALLOCATION_PERCENT`] of its total outputs
     /// to the network-canonical treasury P2WSH script.
-    ///
-    /// The total-output denominator is taken from the coinbase itself so
-    /// the rule is self-consistent regardless of how the miner computes
-    /// fees or environmental bonuses.
     fn validate_coinbase_treasury(
         &self,
         coinbase: &Transaction,
@@ -616,7 +610,9 @@ impl BlockValidator {
             ));
         }
 
-        let total: u64 = outputs.iter().map(|o| o.value()).sum();
+        let total: u64 = coinbase.total_output().ok_or_else(|| {
+            BlockValidationError::InvalidTreasuryOutput("coinbase output sum overflow".to_string())
+        })?;
 
         // Rounding note: construction uses floor(total * pct / 100); the
         // validator must use the same rounding mode so `miner == validator`.
@@ -676,26 +672,15 @@ impl BlockValidator {
         Ok(())
     }
 
-    /// Calculate block weight
+    /// Calculate block weight using canonical SegWit 4:1 witness discount
     fn calculate_block_weight(&self, block: &Block) -> u64 {
-        // Weight = base size * 3 + total size
-        // For now, simplified calculation
-        block.size() as u64 * 4
+        block.block_weight()
     }
 
-    /// Calculate block subsidy for a given height
+    /// Calculate block subsidy for a given height using canonical 42M NOVA supply schedule
+    /// (`50 NOVA = 5_000_000_000` base units initial subsidy, halving every 420,000 blocks).
     fn calculate_block_subsidy(&self, height: u64) -> u64 {
-        // Supernova halving schedule: every 420,000 blocks (50 NOVA start -> 42M total)
-        let halvings = height / 420_000;
-
-        if halvings >= 64 {
-            return 0;
-        }
-
-        // Initial subsidy: 50 NOVA (in smallest units)
-        let initial_subsidy = 50_000_000_000u64; // 50 * 10^9
-
-        initial_subsidy >> halvings
+        crate::types::block_subsidy(height)
     }
 
     /// Check if transaction spends immature coinbase

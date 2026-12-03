@@ -151,44 +151,109 @@ impl TransactionBuilder {
         self.change_address = Some(address);
     }
     
-    /// Select coins to cover outputs plus fees
+    /// Select coins to cover outputs plus fees.
+    ///
+    /// Consensus currently uses a single transaction-level PQ signature per transaction,
+    /// so all selected inputs MUST belong to the same owning address/keypair. UTXOs are
+    /// grouped by address and selected from a single owner group so multi-address wallets
+    /// never build consensus-rejected transactions that lock local UTXOs.
     pub fn select_coins(&mut self, available_utxos: &[Utxo]) -> Result<(), TransactionError> {
         if available_utxos.is_empty() {
             return Err(TransactionError::NoUtxos);
         }
-        
-        let output_total: u64 = self.outputs.iter().map(|o| o.value).sum();
-        let estimated_fee = self.estimate_fee(available_utxos.len().min(10), self.outputs.len() + 1)?;
-        let target = output_total.checked_add(estimated_fee)
+        if self.outputs.is_empty() {
+            return Err(TransactionError::InvalidAmount(
+                "No outputs specified before coin selection".to_string(),
+            ));
+        }
+
+        let output_total: u64 = self
+            .outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
             .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
-        
-        let selected = match self.config.coin_selection {
-            CoinSelectionStrategy::BranchAndBound => {
-                self.branch_and_bound_selection(available_utxos, target)?
+
+        // Group solvable UTXOs by owning address so every selected input shares one signing key
+        let mut by_address: std::collections::BTreeMap<&str, Vec<Utxo>> =
+            std::collections::BTreeMap::new();
+        for utxo in available_utxos {
+            if utxo.solvable {
+                by_address
+                    .entry(utxo.address.as_str())
+                    .or_default()
+                    .push(utxo.clone());
             }
-            CoinSelectionStrategy::LargestFirst => {
-                self.largest_first_selection(available_utxos, target)?
+        }
+        if by_address.is_empty() {
+            return Err(TransactionError::KeystoreError(
+                "No solvable UTXOs available".to_string(),
+            ));
+        }
+
+        // Order candidate owner groups by descending total balance
+        let mut groups: Vec<(u64, Vec<Utxo>)> = by_address
+            .into_values()
+            .map(|group| {
+                let total = group.iter().fold(0u64, |acc, u| acc.saturating_add(u.value));
+                (total, group)
+            })
+            .collect();
+        groups.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut last_err: Option<TransactionError> = None;
+        let mut chosen: Option<Vec<Utxo>> = None;
+        for (group_total, group_utxos) in groups {
+            let estimated_fee = self.estimate_fee(group_utxos.len().min(10), self.outputs.len() + 1)?;
+            let target = output_total
+                .checked_add(estimated_fee)
+                .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
+            if group_total < target {
+                last_err = Some(TransactionError::InsufficientFunds {
+                    needed: target,
+                    available: group_total,
+                });
+                continue;
             }
-            CoinSelectionStrategy::SmallestFirst => {
-                self.smallest_first_selection(available_utxos, target)?
+            let selection = match self.config.coin_selection {
+                CoinSelectionStrategy::BranchAndBound => {
+                    self.branch_and_bound_selection(&group_utxos, target)
+                }
+                CoinSelectionStrategy::LargestFirst => {
+                    self.largest_first_selection(&group_utxos, target)
+                }
+                CoinSelectionStrategy::SmallestFirst => {
+                    self.smallest_first_selection(&group_utxos, target)
+                }
+                CoinSelectionStrategy::RandomImprove => {
+                    self.random_improve_selection(&group_utxos, target)
+                }
+            };
+            match selection {
+                Ok(sel) => {
+                    chosen = Some(sel);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
             }
-            CoinSelectionStrategy::RandomImprove => {
-                self.random_improve_selection(available_utxos, target)?
+        }
+
+        let selected = match chosen {
+            Some(sel) => sel,
+            None => {
+                return Err(last_err.unwrap_or(TransactionError::NoUtxos));
             }
         };
-        
+
         self.inputs.clear();
         for utxo in selected {
-            if !utxo.solvable {
-                return Err(TransactionError::KeystoreError("UTXO not solvable".to_string()));
-            }
-            
-            let keypair = self.keystore.get_keypair(&utxo.address)
+            let keypair = self
+                .keystore
+                .get_keypair(&utxo.address)
                 .map_err(|e| TransactionError::KeystoreError(e.to_string()))?;
-            
+
             self.inputs.push(SelectedInput { utxo, keypair });
         }
-        
+
         Ok(())
     }
     
@@ -202,10 +267,19 @@ impl TransactionBuilder {
             return Err(TransactionError::InvalidAmount("No outputs specified".to_string()));
         }
         
-        // Calculate totals
-        let input_total: u64 = self.inputs.iter().map(|i| i.utxo.value).sum();
-        let output_total: u64 = self.outputs.iter().map(|o| o.value).sum();
-        let fee = self.estimate_fee(self.inputs.len(), self.outputs.len())?;
+        // Calculate totals with checked arithmetic (overflow-safe)
+        let input_total: u64 = self
+            .inputs
+            .iter()
+            .try_fold(0u64, |acc, i| acc.checked_add(i.utxo.value))
+            .ok_or_else(|| TransactionError::InvalidAmount("Input amount overflow".to_string()))?;
+        let output_total: u64 = self
+            .outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+            .ok_or_else(|| TransactionError::InvalidAmount("Output amount overflow".to_string()))?;
+        let scheme = self.inputs[0].keypair.scheme;
+        let fee = self.estimate_fee_for_scheme(self.inputs.len(), self.outputs.len() + 1, scheme)?;
         
         // Calculate change
         let total_spent = output_total.checked_add(fee)
@@ -230,8 +304,8 @@ impl TransactionBuilder {
             ));
         }
         
-        // Add change output if above dust threshold
-        if change > self.config.dust_threshold {
+        // Add change output if at or above dust threshold
+        if change >= self.config.dust_threshold {
             let change_addr = self.change_address.clone()
                 .ok_or(TransactionError::NoChangeAddress)?;
             
@@ -247,7 +321,7 @@ impl TransactionBuilder {
                 TransactionInput::new(
                     input.utxo.txid,
                     input.utxo.vout,
-                    vec![], // Will be filled during signing
+                    vec![], // Empty script_sig for SegWit v2 non-malleability
                     0xffffffff,
                 )
             })
@@ -272,37 +346,43 @@ impl TransactionBuilder {
         Ok(transaction)
     }
     
-    /// Sign transaction with ML-DSA
+    /// Sign transaction with post-quantum keypair (fail-closed if inputs span multiple keys/schemes).
     fn sign_transaction(&self, transaction: &mut Transaction) -> Result<(), TransactionError> {
-        // Sign over the canonical signature hash — exactly the bytes the
-        // verifier checks (see `Transaction::signature_hash` /
-        // `verify_authorization`). This excludes `signature_data` and all input
-        // scripts so signing and verification agree.
         let tx_hash = transaction.signature_hash();
 
-        // NOTE: a single transaction-level signature is produced with the first
-        // input's key, so every input must be owned by that key. Per-input
-        // signing (multi-owner) is tracked as follow-up work.
-        if let Some(first_input) = self.inputs.first() {
-            let signature = first_input.keypair.sign(&tx_hash)
-                .map_err(|e| TransactionError::SigningError(e.to_string()))?;
-
-            let (scheme, security_level) = match first_input.keypair.scheme {
-                KeyScheme::MlDsa87 => (SignatureSchemeType::Dilithium, 5),
-                KeyScheme::MlDsa65 => (SignatureSchemeType::Dilithium, 3),
-                KeyScheme::SlhDsa256sColdVault => (SignatureSchemeType::SlhDsaVault, 5),
-            };
-            
-            let sig_data = TransactionSignatureData {
-                scheme,
-                security_level,
-                data: signature,
-                public_key: first_input.keypair.public_key.clone(),
-            };
-            
-            transaction.set_signature_data(sig_data);
+        let first_input = self.inputs.first().ok_or(TransactionError::NoUtxos)?;
+        // Fail closed if caller manually added inputs belonging to different keys or schemes:
+        // consensus enforces that the single transaction-level signature key owns every input.
+        for (idx, input) in self.inputs.iter().enumerate().skip(1) {
+            if input.keypair.public_key != first_input.keypair.public_key
+                || input.keypair.scheme != first_input.keypair.scheme
+            {
+                return Err(TransactionError::SigningError(format!(
+                    "input {} belongs to a different key/scheme than input 0 (single-key signing required)",
+                    idx
+                )));
+            }
         }
-        
+
+        let signature = first_input
+            .keypair
+            .sign(&tx_hash)
+            .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+
+        let (scheme, security_level) = match first_input.keypair.scheme {
+            KeyScheme::MlDsa87 => (SignatureSchemeType::Dilithium, 5),
+            KeyScheme::MlDsa65 => (SignatureSchemeType::Dilithium, 3),
+            KeyScheme::SlhDsa256sColdVault => (SignatureSchemeType::SlhDsaVault, 5),
+        };
+
+        let sig_data = TransactionSignatureData {
+            scheme,
+            security_level,
+            data: signature,
+            public_key: first_input.keypair.public_key.clone(),
+        };
+
+        transaction.set_signature_data(sig_data);
         Ok(())
     }
     
@@ -337,21 +417,62 @@ impl TransactionBuilder {
         Ok(())
     }
     
-    /// Estimate transaction fee
+    /// Estimate transaction fee (defaults to `v1` ML-DSA-87 witness virtual size)
     pub fn estimate_fee(&self, num_inputs: usize, num_outputs: usize) -> Result<u64, TransactionError> {
-        let size = Self::estimate_transaction_size(num_inputs, num_outputs);
-        let fee = (size as u64).saturating_mul(self.config.fee_rate);
+        self.estimate_fee_for_scheme(num_inputs, num_outputs, KeyScheme::default())
+    }
+
+    /// Estimate transaction fee using SegWit virtual bytes (4:1 witness discount) for
+    /// the actual signing scheme (`ML-DSA-87`, `ML-DSA-65`, or `SLH-DSA-256s`).
+    pub fn estimate_fee_for_scheme(
+        &self,
+        num_inputs: usize,
+        num_outputs: usize,
+        scheme: KeyScheme,
+    ) -> Result<u64, TransactionError> {
+        let vbytes = Self::estimate_transaction_vbytes_for_scheme(num_inputs, num_outputs, scheme);
+        let fee = (vbytes as u64).saturating_mul(self.config.fee_rate);
         Ok(fee.max(self.config.min_fee))
     }
     
-    /// Estimate transaction size accounting for quantum signatures
+    /// Estimate transaction serialized byte size accounting for both ML-DSA-87 signature & pubkey
     pub fn estimate_transaction_size(num_inputs: usize, num_outputs: usize) -> usize {
-        const BASE_SIZE: usize = 10;
-        const INPUT_SIZE: usize = 32 + 4 + 100 + 4; // txid + vout + script_sig + sequence
-        const OUTPUT_SIZE: usize = 8 + 34; // value + script_pubkey (standard)
-        const QUANTUM_SIG_SIZE: usize = 4627; // NIST FIPS 204 ML-DSA-87 signature size
-        
-        BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE) + QUANTUM_SIG_SIZE
+        Self::estimate_transaction_size_for_scheme(num_inputs, num_outputs, KeyScheme::default())
+    }
+
+    /// Estimate full serialized byte size for a given PQ signing scheme (including pubkey + sig).
+    pub fn estimate_transaction_size_for_scheme(
+        num_inputs: usize,
+        num_outputs: usize,
+        scheme: KeyScheme,
+    ) -> usize {
+        const BASE_SIZE: usize = 32;
+        const INPUT_SIZE: usize = 32 + 4 + 16 + 4; // txid + vout + empty script_sig/overhead + sequence
+        const OUTPUT_SIZE: usize = 8 + 42; // value + 34B versioned script_pubkey + bincode len
+        let witness_bytes = match scheme {
+            KeyScheme::MlDsa87 => 4627 + 2592 + 32,
+            KeyScheme::MlDsa65 => 3309 + 1952 + 32,
+            KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 32,
+        };
+        BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE) + witness_bytes
+    }
+
+    /// Estimate SegWit virtual bytes (`base_bytes + ceil(witness_bytes / 4)`).
+    pub fn estimate_transaction_vbytes_for_scheme(
+        num_inputs: usize,
+        num_outputs: usize,
+        scheme: KeyScheme,
+    ) -> usize {
+        const BASE_SIZE: usize = 32;
+        const INPUT_SIZE: usize = 32 + 4 + 16 + 4;
+        const OUTPUT_SIZE: usize = 8 + 42;
+        let base = BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE);
+        let witness_bytes: usize = match scheme {
+            KeyScheme::MlDsa87 => 4627 + 2592 + 32,
+            KeyScheme::MlDsa65 => 3309 + 1952 + 32,
+            KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 32,
+        };
+        base + witness_bytes.div_ceil(4)
     }
     
     // Coin selection algorithms

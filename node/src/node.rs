@@ -555,6 +555,12 @@ impl Node {
     pub fn broadcast_transaction(&self, tx: &Transaction) {
         let fee_rate = match self.chain_state.read() {
             Ok(chain) => {
+                if chain.spends_reserved_soft_fork(tx) {
+                    tracing::warn!(
+                        "Refusing to relay transaction spending reserved soft-fork witness version (v4..v15)"
+                    );
+                    return;
+                }
                 if let Err(e) = chain.verify_transaction_authorization(tx) {
                     tracing::warn!("Refusing to broadcast unauthorized transaction: {}", e);
                     return;
@@ -611,6 +617,14 @@ impl Node {
                     // relaying it into the mempool (fail-closed on lock poison or missing UTXOs).
                     let computed_fee_rate = match chain_state.read() {
                         Ok(chain) => {
+                            if chain.spends_reserved_soft_fork(&transaction) {
+                                tracing::warn!(
+                                    "Rejecting non-standard transaction {} from peer {:?}: spends reserved soft-fork witness version (v4..v15)",
+                                    hex::encode(&tx_hash[..8]),
+                                    from_peer
+                                );
+                                continue;
+                            }
                             if let Err(e) = chain.verify_transaction_authorization(&transaction) {
                                 tracing::warn!(
                                     "Rejecting unauthorized transaction {} from peer {:?}: {}",

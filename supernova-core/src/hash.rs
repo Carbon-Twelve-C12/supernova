@@ -95,6 +95,19 @@ pub fn hash256(data: &[u8]) -> Hash256 {
     result
 }
 
+/// Compute NIST FIPS 202 SHA3-512 PoW digest truncated to 256 bits (`SHA3-512(data)[..32]`).
+///
+/// Uses the full 512-bit Keccak-f[1600] sponge (capacity = 1024 bits, rate = 576 bits)
+/// for post-quantum Proof-of-Work and complete ASIC isolation from Bitcoin SHA-256 hardware.
+pub fn hash_sha3_512_256(data: &[u8]) -> Hash256 {
+    use sha3::{Digest as Sha3Digest, Sha3_512};
+
+    let digest = Sha3_512::digest(data);
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&digest[..32]);
+    result
+}
+
 /// Compute RIPEMD160(SHA256(data))
 pub fn hash160(data: &[u8]) -> [u8; 20] {
     use ripemd::{Digest as RipemdDigest, Ripemd160};

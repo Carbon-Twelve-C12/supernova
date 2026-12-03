@@ -158,16 +158,8 @@ pub const TESTNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1e0fffff;
 pub const TESTNET_GENESIS_VERSION: u32 = 1;
 pub const TESTNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 NOVA in attaNova
 
-/// Pre-mined nonce.
-///
-/// Becomes IMMUTABLE for the deployed testnet at launch. Re-mined on
-/// 2026-05-31 when the genesis difficulty was raised from the easy
-/// `0x207fffff` to the real testnet floor `0x1e0fffff` (#2.2) — the
-/// validator now enforces a `pow_limit` floor, so genesis must meet it.
-/// Regenerate via the `diagnose_genesis_values` `#[ignore]`'d test in this
-/// module's `mod tests` block whenever the coinbase shape, the difficulty
-/// bits, or the `Transaction::hash` / `BlockHeader::hash` codec changes.
-pub const TESTNET_GENESIS_NONCE: u32 = 1138822;
+/// Pre-mined nonce (NIST FIPS 202 SHA3-512 PoW, re-mined 2026-12-02).
+pub const TESTNET_GENESIS_NONCE: u32 = 597435;
 
 /// Pre-calculated merkle root.
 ///
@@ -184,17 +176,17 @@ pub const TESTNET_GENESIS_MERKLE_ROOT: [u8; 32] = [
     0xb3, 0xed, 0x5c, 0x3b, 0xaf, 0xe1, 0x30, 0x6d
 ];
 
-/// Expected genesis block hash.
+/// Expected genesis block hash (NIST FIPS 202 SHA3-512 PoW).
 ///
 /// `BlockHeader::hash()` of the genesis header constructed with the
 /// constants above. Meets the testnet difficulty floor
-/// (`TESTNET_GENESIS_DIFFICULTY_BITS = 0x1e0fffff`) at nonce 1138822.
-/// Hex: 1bbb2e022f0a89e9f4ff65824cfac39fe5c9037b0dcc644f09808306e30a0000
+/// (`TESTNET_GENESIS_DIFFICULTY_BITS = 0x1e0fffff`) at nonce 597435.
+/// Hex: 966e68851cbdbf68422e7326685c000cd6f180815b9308ecf0d83d7a81030000
 pub const TESTNET_GENESIS_HASH: [u8; 32] = [
-    0x1b, 0xbb, 0x2e, 0x02, 0x2f, 0x0a, 0x89, 0xe9,
-    0xf4, 0xff, 0x65, 0x82, 0x4c, 0xfa, 0xc3, 0x9f,
-    0xe5, 0xc9, 0x03, 0x7b, 0x0d, 0xcc, 0x64, 0x4f,
-    0x09, 0x80, 0x83, 0x06, 0xe3, 0x0a, 0x00, 0x00
+    0x96, 0x6e, 0x68, 0x85, 0x1c, 0xbd, 0xbf, 0x68,
+    0x42, 0x2e, 0x73, 0x26, 0x68, 0x5c, 0x00, 0x0c,
+    0xd6, 0xf1, 0x80, 0x81, 0x5b, 0x93, 0x08, 0xec,
+    0xf0, 0xd8, 0x3d, 0x7a, 0x81, 0x03, 0x00, 0x00
 ];
 
 /// Create the hardcoded testnet genesis block

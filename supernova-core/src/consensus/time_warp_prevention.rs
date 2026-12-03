@@ -221,16 +221,18 @@ impl TimeWarpPrevention {
             / inter_block_times.len() as f64;
         let std_dev = variance.sqrt();
 
-        // Check if new inter-block time is anomalous
+        // Check if new inter-block time is anomalous (guard against zero-variance divide-by-zero)
         if let Some(&prev) = previous_timestamps.first() {
-            let new_inter_time = new_timestamp.saturating_sub(prev) as f64;
-            let z_score = (new_inter_time - mean).abs() / std_dev;
+            if std_dev > f64::EPSILON {
+                let new_inter_time = new_timestamp.saturating_sub(prev) as f64;
+                let z_score = (new_inter_time - mean).abs() / std_dev;
 
-            if z_score > self.config.anomaly_threshold {
-                return Err(TimeValidationError::ManipulationDetected(format!(
-                    "Statistical anomaly detected: z-score {:.2} exceeds threshold",
-                    z_score
-                )));
+                if z_score > self.config.anomaly_threshold {
+                    return Err(TimeValidationError::ManipulationDetected(format!(
+                        "Statistical anomaly detected: z-score {:.2} exceeds threshold",
+                        z_score
+                    )));
+                }
             }
         }
 

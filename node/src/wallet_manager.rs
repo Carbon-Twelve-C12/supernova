@@ -305,12 +305,13 @@ impl WalletManager {
             // For now, simplified matching by script_pubkey
             let script_pubkey = output.script_pubkey();
             
-            // Check if this output belongs to any of our addresses
+            // Check if this output belongs to any of our addresses (matches both
+            // canonical 34-byte versioned OutputDescriptors `v0`/`v1`/`v2` AND legacy 32-byte hashes)
             for wallet_addr in wallet_addresses {
-                // Parse wallet address to get pubkey hash
                 if let Ok(addr) = wallet::quantum_wallet::Address::from_str(wallet_addr) {
-                    // Check if output script matches address
-                    if script_pubkey == addr.pubkey_hash() {
+                    if script_pubkey == addr.to_script_pubkey().as_slice()
+                        || script_pubkey == addr.pubkey_hash()
+                    {
                         // This output is ours!
                         let utxo = Utxo {
                             txid: tx_hash,
@@ -340,6 +341,7 @@ impl WalletManager {
                             hex::encode(&tx_hash[..8]),
                             vout
                         );
+                        break;
                     }
                 }
             }

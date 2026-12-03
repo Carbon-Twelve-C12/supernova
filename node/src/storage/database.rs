@@ -963,6 +963,9 @@ impl BlockchainDB {
                         ReorgOp::PutMeta(key, value) => {
                             metadata.insert(key.as_slice(), value.as_slice())?;
                         }
+                        ReorgOp::DelMeta(key) => {
+                            metadata.remove(key.as_slice())?;
+                        }
                         ReorgOp::PutHeightIndex(be_height, hash) => {
                             height_idx.insert(&be_height[..], &hash[..])?;
                         }
@@ -1403,6 +1406,40 @@ impl BlockchainDB {
         key.extend_from_slice(tx_hash);
         self.metadata.remove(key)?;
         Ok(())
+    }
+
+    /// Look up the authoritative block confirmation height of a UTXO (`utxo_h:<txid><vout>`).
+    pub fn get_utxo_height(
+        &self,
+        tx_hash: &[u8; 32],
+        index: u32,
+    ) -> Result<Option<u64>, StorageError> {
+        let key = crate::storage::reorg::utxo_height_meta_key(tx_hash, index);
+        match self.metadata.get(key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&bytes);
+                Ok(Some(u64::from_be_bytes(arr)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Look up the per-block undo record persisted when `block_hash` was connected.
+    pub fn get_block_undo(
+        &self,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<crate::storage::reorg::BlockUndoRecord>, StorageError> {
+        let key = crate::storage::reorg::block_undo_meta_key(block_hash);
+        match self.metadata.get(key)? {
+            Some(bytes) => {
+                let undo = bincode::deserialize(&bytes).map_err(|e| {
+                    StorageError::DatabaseError(format!("Failed to deserialize block undo: {}", e))
+                })?;
+                Ok(Some(undo))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Get UTXO from the database

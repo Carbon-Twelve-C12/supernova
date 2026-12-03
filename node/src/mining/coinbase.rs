@@ -56,30 +56,36 @@ pub fn build_coinbase_transaction(
     let treasury_amount = (total_reward as f64 * TREASURY_PERCENTAGE) as u64;
     let miner_amount = total_reward.saturating_sub(treasury_amount);
     
-    // Create coinbase input with block height
+    // Create coinbase input with BIP-34 block height and BIP-141 32-byte witness nonce
     let coinbase_script = create_coinbase_script(block_height);
-    let coinbase_input = TransactionInput::new_coinbase(coinbase_script);
+    let coinbase_input = TransactionInput::new_with_witness(
+        [0u8; 32],
+        0xFFFFFFFF,
+        coinbase_script,
+        0xFFFFFFFF,
+        vec![vec![0u8; 32]],
+    );
     
-    // Create outputs
+    // Create outputs using canonical versioned witness scripts (v1 ML-DSA-87 by default)
     let mut outputs = Vec::new();
     
     // Output 1: Miner reward
     outputs.push(TransactionOutput::new(
         miner_amount,
-        reward_address.pubkey_hash().to_vec(),
+        reward_address.to_script_pubkey(),
     ));
     
-    // Output 2: Environmental treasury
+    // Output 2: Environmental treasury (0% mandatory protocol tax -> never emitted)
     if treasury_amount > 0 {
         outputs.push(TransactionOutput::new(
             treasury_amount,
-            treasury_address.pubkey_hash().to_vec(),
+            treasury_address.to_script_pubkey(),
         ));
     }
     
-    // Build transaction
+    // Build SegWit v2 coinbase transaction so archival witness pruning preserves txids
     let transaction = Transaction::new(
-        1, // version
+        2, // version 2 (SegWit)
         vec![coinbase_input],
         outputs,
         0, // locktime
@@ -138,9 +144,9 @@ pub fn validate_coinbase(
         return Err(CoinbaseError::InvalidReward(transaction.inputs().len() as u64));
     }
     
-    // First input must be coinbase
+    // First input must be canonical coinbase (zero prev_tx_hash and 0xFFFFFFFF index)
     let input = &transaction.inputs()[0];
-    if input.prev_output_index() != 0xFFFFFFFF {
+    if input.prev_tx_hash() != [0u8; 32] || input.prev_output_index() != 0xFFFFFFFF {
         return Err(CoinbaseError::InvalidBlockHeight(block_height));
     }
     
@@ -148,8 +154,12 @@ pub fn validate_coinbase(
     let expected_reward = calculate_block_reward(block_height).checked_add(total_fees)
         .ok_or(CoinbaseError::InvalidReward(block_height))?;
     
-    // Sum outputs
-    let actual_reward: u64 = transaction.outputs().iter().map(|o| o.value()).sum();
+    // Checked sum of outputs (prevents u64 overflow wraparound)
+    let actual_reward: u64 = transaction
+        .outputs()
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.value()))
+        .ok_or(CoinbaseError::InvalidReward(u64::MAX))?;
     
     // Actual should not exceed expected
     if actual_reward > expected_reward {

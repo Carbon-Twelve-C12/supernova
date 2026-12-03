@@ -90,32 +90,18 @@ impl ProofOfWorkForkResolver {
     fn calculate_block_work(&self, bits: u32) -> ForkResolutionResult<U256> {
         let target = self.bits_to_target(bits)?;
 
-        // Work = 2^256 / (target + 1)
-        // For comparison purposes, we can use inverse of target as a proxy for work
-        // Lower target = higher difficulty = more work
-
-        // Special case: if target is zero, return maximum work
+        // Reject zero target (invalid difficulty bits) instead of awarding max_value()
         if target == U256::zero() {
-            return Ok(U256::max_value());
+            return Err(ForkResolutionError::InvalidDifficulty(bits));
         }
 
-        // Use a simplified calculation that preserves ordering:
-        // work ≈ (2^256 - 1) / target
-        // For practical network difficulties, this approximation maintains correct ordering
-
-        // Instead of complex division, we'll use the inverse relationship:
-        // Lower bits (compact form) generally means higher difficulty
-        // We calculate work as inverse of target for comparison purposes
-
-        // Create work value that's inversely proportional to target
-        // This preserves the property that lower target = more work
-        let max_value = U256::max_value();
-
-        // Simple approach: subtract target from max to get work
-        // This maintains the ordering property we need for fork resolution
-        let work = max_value.saturating_sub(target);
-
-        Ok(work)
+        // Use exact Bitcoin-style work `floor(2^256 / (target + 1))` from canonical chainwork
+        let target_le = crate::types::block::bits_to_target(bits);
+        let work = crate::consensus::chainwork::work_from_target(&target_le)
+            .ok_or(ForkResolutionError::InvalidDifficulty(bits))?;
+        let mut be_bytes = [0u8; 32];
+        work.to_big_endian(&mut be_bytes);
+        Ok(U256::from_be_bytes(be_bytes))
     }
 
     /// Convert compact difficulty bits to 256-bit target
@@ -176,9 +162,28 @@ impl ProofOfWorkForkResolver {
     }
 }
 
-/// 256-bit unsigned integer for chainwork calculations
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 256-bit unsigned integer for chainwork calculations (little-endian limb order:
+/// `self.0[0]` is LSB, `self.0[3]` is MSB; custom `Ord` compares MSB-first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct U256([u64; 4]); // Little-endian u64 array
+
+impl PartialOrd for U256 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for U256 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for i in (0..4).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+        Ordering::Equal
+    }
+}
 
 impl U256 {
     pub fn zero() -> Self {
@@ -214,6 +219,9 @@ impl U256 {
             carry = (carry1 as u64) + (carry2 as u64);
         }
 
+        if carry != 0 {
+            return Self::max_value();
+        }
         U256(result)
     }
 
@@ -514,21 +522,17 @@ mod tests {
 
     #[test]
     fn test_calculate_block_work_zero_target() {
-        // SECURITY FIX (P0-004): Test that zero target is handled correctly
+        // SECURITY FIX (W1-11): Zero target is unmineable / invalid difficulty and MUST be
+        // rejected instead of being awarded infinite (`U256::max_value()`) work.
         let resolver = ProofOfWorkForkResolver::new(1000);
-        
-        // Test with bits that result in zero target (should return max work)
-        // Note: bits_to_target validates and returns zero for mantissa == 0
         let bits = 0x00000000; // Zero mantissa
-        
-        let result = resolver.bits_to_target(bits);
-        
-        assert!(result.is_ok());
-        let target = result.unwrap();
-        assert_eq!(target, U256::zero());
-        
-        // Calculate work for zero target
-        let work = resolver.calculate_block_work(bits).unwrap();
-        assert_eq!(work, U256::max_value());
+        assert_eq!(resolver.bits_to_target(bits).unwrap(), U256::zero());
+        assert!(resolver.calculate_block_work(bits).is_err());
+
+        // Verify U256 MSB-first Ord and true saturating_add (no wrap-around)
+        let small = U256([u64::MAX, 0, 0, 0]);
+        let larger = U256([0, 1, 0, 0]);
+        assert!(larger > small, "U256 Ord must compare MSB-first");
+        assert_eq!(U256::max_value().saturating_add(U256::one()), U256::max_value());
     }
 }

@@ -422,23 +422,10 @@ impl UnifiedBlockValidator {
         Ok(())
     }
 
-    /// Calculate block subsidy for a given height
+    /// Calculate block subsidy for a given height using canonical 42M NOVA supply schedule
+    /// (`50 NOVA = 5_000_000_000` base units initial subsidy, halving every 420,000 blocks).
     pub fn calculate_block_subsidy(&self, height: u64) -> u64 {
-        // Supernova emission schedule - Nakamoto-inspired
-        const INITIAL_SUBSIDY: u64 = 50_000_000_000; // 50 NOVA in nanoNOVAs (smallest unit)
-        const HALVING_INTERVAL: u64 = 420_000; // Halve every 420,000 blocks (-> 42M total)
-        const MAX_HALVINGS: u64 = 64; // After 64 halvings, subsidy becomes 0
-
-        let halvings = height / HALVING_INTERVAL;
-
-        // After 64 halvings (13.44 million blocks), no more subsidy
-        if halvings >= MAX_HALVINGS {
-            return 0;
-        }
-
-        // Calculate subsidy: initial_subsidy / 2^halvings
-        // Using bit shift for efficiency: subsidy = initial >> halvings
-        INITIAL_SUBSIDY >> halvings
+        crate::types::block_subsidy(height)
     }
 
     /// Get the halving epoch for a given height
@@ -717,11 +704,12 @@ mod tests {
 
     fn create_test_block() -> Block {
         let coinbase_input = TransactionInput::new_coinbase(vec![1, 2, 3]);
-        let coinbase_output = TransactionOutput::new(50_000_000_000, vec![1, 2, 3, 4]);
-        let coinbase_tx = Transaction::new(1, vec![coinbase_input], vec![coinbase_output], 0);
+        let coinbase_output =
+            TransactionOutput::new(crate::types::block_subsidy(0), vec![1, 2, 3, 4]);
+        let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![coinbase_output], 0);
 
         Block::new_with_params(
-            1,
+            2,
             [0; 32],
             vec![coinbase_tx],
             TEST_DIFFICULTY, // Valid difficulty within bounds

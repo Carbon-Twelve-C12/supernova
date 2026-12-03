@@ -212,10 +212,17 @@ impl OutputDescriptor {
                 "Recovery vault delay_blocks must be > 0".to_string(),
             ));
         }
-        if hot_pubkey.is_empty() || recovery_pubkey.is_empty() {
-            return Err(WitnessProgramError::MalformedScript(
-                "Vault public keys must not be empty".to_string(),
-            ));
+        if !matches!(hot_pubkey.len(), ML_DSA_65_PK_LEN | ML_DSA_87_PK_LEN) {
+            return Err(WitnessProgramError::InvalidPublicKeyLength {
+                expected: ML_DSA_87_PK_LEN,
+                actual: hot_pubkey.len(),
+            });
+        }
+        if !matches!(recovery_pubkey.len(), SLH_DSA_256S_PK_LEN | ML_DSA_87_PK_LEN) {
+            return Err(WitnessProgramError::InvalidPublicKeyLength {
+                expected: SLH_DSA_256S_PK_LEN,
+                actual: recovery_pubkey.len(),
+            });
         }
         let commitment = recovery_vault_commitment(hot_pubkey, recovery_pubkey);
         let mut program = Vec::with_capacity(36);
@@ -461,18 +468,31 @@ impl OutputDescriptor {
 
     /// Verify a full `v3` Timelocked Recovery Vault spend against `sighash` at `current_height`.
     ///
-    /// Enforces both spend paths fail-closed:
-    /// - **`VaultSpendPath::RecoverySweep`**: Immediate **0-delay** emergency sweep signed by
-    ///   the committed offline recovery key (`SLH-DSA-SHAKE-256s` or `ML-DSA-87`). Overrides any
-    ///   coerced or stolen hot-key unvault attempt.
-    /// - **`VaultSpendPath::HotTimelockedSpend { utxo_confirm_height }`**: Signed by the
-    ///   committed hot key (`ML-DSA-65` or `ML-DSA-87`), strictly requiring
-    ///   `current_height >= utxo_confirm_height + delay_blocks`.
+    /// Prefer [`OutputDescriptor::verify_v3_vault_spend_authoritative`] in consensus
+    /// code so the UTXO confirmation height is enforced from the UTXO database rather
+    /// than trusted from the spender's witness.
     pub fn verify_v3_vault_spend(
         &self,
         sighash: &[u8; 32],
         witness: &VaultSpendWitness,
         current_height: u64,
+    ) -> Result<(), WitnessProgramError> {
+        self.verify_v3_vault_spend_authoritative(sighash, witness, current_height, None)
+    }
+
+    /// Authoritative consensus verification of a `v3` Timelocked Recovery Vault spend.
+    ///
+    /// When `authoritative_utxo_confirm_height` is `Some(db_confirm_height)` (required
+    /// by node consensus), a `HotTimelockedSpend` MUST match `db_confirm_height` and
+    /// satisfy `current_height >= db_confirm_height + delay_blocks`. This prevents a
+    /// stolen hot key from supplying a forged `utxo_confirm_height = 0` in the witness
+    /// to bypass the anti-coercion delay window.
+    pub fn verify_v3_vault_spend_authoritative(
+        &self,
+        sighash: &[u8; 32],
+        witness: &VaultSpendWitness,
+        current_height: u64,
+        authoritative_utxo_confirm_height: Option<u64>,
     ) -> Result<(), WitnessProgramError> {
         if self.version != WitnessVersion::V3RecoveryVault {
             return Err(WitnessProgramError::InvalidVaultWitness(format!(
@@ -499,43 +519,24 @@ impl OutputDescriptor {
         match witness.path {
             VaultSpendPath::RecoverySweep => {
                 // Recovery sweep works at ANY height (0 delay), overriding hot unvaults.
-                let digest = vault_recovery_sighash(sighash);
-                let ok = match witness.signer_scheme {
-                    SignatureSchemeType::SlhDsaVault => SlhDsaVaultKeyPair::verify(
-                        &witness.recovery_pubkey,
-                        &digest,
-                        &witness.signature,
-                    )
-                    .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?,
-                    SignatureSchemeType::Dilithium if witness.signer_security_level == 5 => {
-                        verify_quantum_signature(
-                            &witness.recovery_pubkey,
-                            &digest,
-                            &witness.signature,
-                            QuantumParameters {
-                                scheme: QuantumScheme::Dilithium,
-                                security_level: 5,
-                            },
-                        )
-                        .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
-                    }
-                    other => {
-                        return Err(WitnessProgramError::SchemeMismatch {
-                            version: 3,
-                            scheme: other,
-                            security_level: witness.signer_security_level,
-                        });
-                    }
-                };
-                if !ok {
-                    return Err(WitnessProgramError::VaultSignatureInvalid);
-                }
-                Ok(())
+                verify_vault_witness_signature_only(sighash, witness)
             }
             VaultSpendPath::HotTimelockedSpend {
                 utxo_confirm_height,
             } => {
-                let unlock_height = utxo_confirm_height
+                let effective_confirm_height = match authoritative_utxo_confirm_height {
+                    Some(db_height) => {
+                        if utxo_confirm_height != db_height {
+                            return Err(WitnessProgramError::InvalidVaultWitness(format!(
+                                "witness utxo_confirm_height ({}) does not match authoritative UTXO height ({})",
+                                utxo_confirm_height, db_height
+                            )));
+                        }
+                        db_height
+                    }
+                    None => utxo_confirm_height,
+                };
+                let unlock_height = effective_confirm_height
                     .checked_add(delay_blocks as u64)
                     .ok_or_else(|| {
                         WitnessProgramError::InvalidVaultWitness(
@@ -549,35 +550,84 @@ impl OutputDescriptor {
                     });
                 }
 
-                let digest = vault_hot_sighash(sighash);
-                let ok = match witness.signer_scheme {
-                    SignatureSchemeType::Dilithium
-                        if matches!(witness.signer_security_level, 3 | 5) =>
-                    {
-                        verify_quantum_signature(
-                            &witness.hot_pubkey,
-                            &digest,
-                            &witness.signature,
-                            QuantumParameters {
-                                scheme: QuantumScheme::Dilithium,
-                                security_level: witness.signer_security_level,
-                            },
-                        )
-                        .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
-                    }
-                    other => {
-                        return Err(WitnessProgramError::SchemeMismatch {
-                            version: 3,
-                            scheme: other,
-                            security_level: witness.signer_security_level,
-                        });
-                    }
-                };
-                if !ok {
-                    return Err(WitnessProgramError::VaultSignatureInvalid);
-                }
-                Ok(())
+                verify_vault_witness_signature_only(sighash, witness)
             }
+        }
+    }
+}
+
+/// Standalone cryptographic verification of a `VaultSpendWitness` signature (without
+/// UTXO lookup), used for mempool / P2P relay so pure `v3` Recovery Vault spends —
+/// including emergency 0-delay SLH-DSA `RecoverySweep` transactions — pass
+/// `Transaction::verify_signature_only()` without being rejected.
+pub fn verify_vault_witness_signature_only(
+    sighash: &[u8; 32],
+    witness: &VaultSpendWitness,
+) -> Result<(), WitnessProgramError> {
+    match witness.path {
+        VaultSpendPath::RecoverySweep => {
+            let digest = vault_recovery_sighash(sighash);
+            let ok = match witness.signer_scheme {
+                SignatureSchemeType::SlhDsaVault => SlhDsaVaultKeyPair::verify(
+                    &witness.recovery_pubkey,
+                    &digest,
+                    &witness.signature,
+                )
+                .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?,
+                SignatureSchemeType::Dilithium if witness.signer_security_level == 5 => {
+                    verify_quantum_signature(
+                        &witness.recovery_pubkey,
+                        &digest,
+                        &witness.signature,
+                        QuantumParameters {
+                            scheme: QuantumScheme::Dilithium,
+                            security_level: 5,
+                        },
+                    )
+                    .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
+                }
+                other => {
+                    return Err(WitnessProgramError::SchemeMismatch {
+                        version: 3,
+                        scheme: other,
+                        security_level: witness.signer_security_level,
+                    });
+                }
+            };
+            if !ok {
+                return Err(WitnessProgramError::VaultSignatureInvalid);
+            }
+            Ok(())
+        }
+        VaultSpendPath::HotTimelockedSpend { .. } => {
+            let digest = vault_hot_sighash(sighash);
+            let ok = match witness.signer_scheme {
+                SignatureSchemeType::Dilithium
+                    if matches!(witness.signer_security_level, 3 | 5) =>
+                {
+                    verify_quantum_signature(
+                        &witness.hot_pubkey,
+                        &digest,
+                        &witness.signature,
+                        QuantumParameters {
+                            scheme: QuantumScheme::Dilithium,
+                            security_level: witness.signer_security_level,
+                        },
+                    )
+                    .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
+                }
+                other => {
+                    return Err(WitnessProgramError::SchemeMismatch {
+                        version: 3,
+                        scheme: other,
+                        security_level: witness.signer_security_level,
+                    });
+                }
+            };
+            if !ok {
+                return Err(WitnessProgramError::VaultSignatureInvalid);
+            }
+            Ok(())
         }
     }
 }
@@ -624,6 +674,10 @@ pub struct VaultSpendWitness {
     pub signature: Vec<u8>,
 }
 
+/// Maximum serialized byte size of a `VaultSpendWitness` (covers ML-DSA-87 hot pk +
+/// SLH-DSA-256s/ML-DSA-87 recovery pk + 29,792-byte SLH-DSA-256s signature + overhead).
+pub const MAX_VAULT_WITNESS_BYTES: u64 = 64 * 1024;
+
 impl VaultSpendWitness {
     /// Serialize this vault witness for inclusion in `TransactionInput::witness`.
     pub fn encode(&self) -> Result<Vec<u8>, WitnessProgramError> {
@@ -631,9 +685,22 @@ impl VaultSpendWitness {
             .map_err(|e| WitnessProgramError::InvalidVaultWitness(e.to_string()))
     }
 
-    /// Decode a serialized vault witness from `TransactionInput::witness[0]`.
+    /// Decode a serialized vault witness from `TransactionInput::witness[0]` with strict
+    /// allocation bounds (`MAX_VAULT_WITNESS_BYTES`) and trailing-byte rejection.
     pub fn decode(bytes: &[u8]) -> Result<Self, WitnessProgramError> {
-        bincode::deserialize(bytes)
+        use bincode::Options;
+        if bytes.len() as u64 > MAX_VAULT_WITNESS_BYTES {
+            return Err(WitnessProgramError::InvalidVaultWitness(format!(
+                "VaultSpendWitness exceeds max size ({} > {})",
+                bytes.len(),
+                MAX_VAULT_WITNESS_BYTES
+            )));
+        }
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_VAULT_WITNESS_BYTES)
+            .reject_trailing_bytes()
+            .deserialize(bytes)
             .map_err(|e| WitnessProgramError::InvalidVaultWitness(e.to_string()))
     }
 }
@@ -882,7 +949,34 @@ mod tests {
         // Hot spend once timelock elapses at height 1144 MUST succeed!
         assert!(hot_tx.verify_authorization_at_height(1144, lookup).is_ok());
 
-        // 2. Emergency 0-delay SLH-DSA-256s Recovery Sweep succeeds IMMEDIATELY at height 1000!
+        // W1-05 regression: forged `utxo_confirm_height = 0` in witness MUST be rejected
+        // when consensus supplies authoritative DB confirmation height (1000)!
+        let mut forged_hot_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0x11u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
+            0,
+        );
+        let forged_sig = hot_kp.sign(&vault_hot_sighash(&forged_hot_tx.signature_hash())).unwrap();
+        let forged_witness = VaultSpendWitness {
+            path: VaultSpendPath::HotTimelockedSpend {
+                utxo_confirm_height: 0, // Forged! Real DB confirm height is 1000
+            },
+            hot_pubkey: hot_kp.public_key().bytes.clone(),
+            recovery_pubkey: recovery_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 3,
+            signature: forged_sig.bytes,
+        };
+        forged_hot_tx.inputs_mut()[0].set_witness(vec![forged_witness.encode().unwrap()]);
+        assert!(forged_hot_tx
+            .verify_authorization_with_heights(1050, |txid, vout| {
+                lookup(txid, vout).map(|o| (o, Some(confirm_height)))
+            })
+            .is_err());
+
+        // 2. Emergency 0-delay SLH-DSA-256s Recovery Sweep succeeds IMMEDIATELY at height 1000
+        //    AND passes mempool/relay `verify_signature_only()` without `tx.signature_data`!
         let mut rec_tx = Transaction::new(
             2,
             vec![TransactionInput::new([0x11u8; 32], 0, vec![], 0xffffffff)],
@@ -900,6 +994,7 @@ mod tests {
             signature: rec_sig,
         };
         rec_tx.inputs_mut()[0].set_witness(vec![rec_witness.encode().unwrap()]);
+        assert!(rec_tx.verify_signature_only().is_ok());
         assert!(rec_tx.verify_authorization_at_height(confirm_height, lookup).is_ok());
 
         // 3. Key-substitution attack (attacker swaps recovery_pubkey) MUST fail CommitmentMismatch

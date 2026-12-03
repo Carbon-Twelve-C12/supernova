@@ -20,6 +20,52 @@
 //! * UTXO key  = `tx_hash || index.to_be_bytes()` (see `create_utxo_key`)
 //! * height-index key = `height.to_be_bytes()` (big-endian, 8 bytes)
 
+use serde::{Deserialize, Serialize};
+use supernova_core::types::transaction::TransactionOutput;
+
+/// One spent UTXO captured when connecting a block so disconnecting that block
+/// during any future reorg can restore it in O(1) regardless of UTXO age.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpentUtxoUndo {
+    pub tx_hash: [u8; 32],
+    pub vout: u32,
+    pub output: TransactionOutput,
+    pub confirm_height: Option<u64>,
+    pub coinbase_height: Option<u64>,
+}
+
+/// Complete per-block undo record persisted atomically under `undo:<block_hash>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlockUndoRecord {
+    pub spent: Vec<SpentUtxoUndo>,
+}
+
+/// Metadata key for authoritative UTXO confirmation height (`utxo_h:<tx_hash><vout_be>`).
+pub fn utxo_height_meta_key(tx_hash: &[u8; 32], vout: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(7 + 32 + 4);
+    key.extend_from_slice(b"utxo_h:");
+    key.extend_from_slice(tx_hash);
+    key.extend_from_slice(&vout.to_be_bytes());
+    key
+}
+
+/// Metadata key for coinbase creation height (`cb_height:<tx_hash>`), matching
+/// `BlockchainDB::record_coinbase_height`.
+pub fn coinbase_height_meta_key(tx_hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(10 + 32);
+    key.extend_from_slice(b"cb_height:");
+    key.extend_from_slice(tx_hash);
+    key
+}
+
+/// Metadata key for a block's per-block undo record (`undo:<block_hash>`).
+pub fn block_undo_meta_key(block_hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(5 + 32);
+    key.extend_from_slice(b"undo:");
+    key.extend_from_slice(block_hash);
+    key
+}
+
 /// One tree mutation in a reorg change-set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReorgOp {
@@ -31,6 +77,8 @@ pub enum ReorgOp {
     DelUtxo(Vec<u8>),
     /// Insert or overwrite a metadata entry (`metadata` tree).
     PutMeta(Vec<u8>, Vec<u8>),
+    /// Remove a metadata entry (`metadata` tree).
+    DelMeta(Vec<u8>),
     /// Map a height (big-endian key) to a block hash (`block_height_index`).
     PutHeightIndex([u8; 8], [u8; 32]),
     /// Remove a height->hash mapping (`block_height_index`).
@@ -74,6 +122,11 @@ impl ReorgChangeSet {
     /// Stage a metadata write.
     pub fn put_meta(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.ops.push(ReorgOp::PutMeta(key, value));
+    }
+
+    /// Stage a metadata removal.
+    pub fn del_meta(&mut self, key: Vec<u8>) {
+        self.ops.push(ReorgOp::DelMeta(key));
     }
 
     /// Stage a height->hash index write (encodes the height big-endian).

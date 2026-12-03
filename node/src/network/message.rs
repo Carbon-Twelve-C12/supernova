@@ -29,10 +29,12 @@ impl MessageSizeLimits {
     /// - Supernova blocks: ~4MB (2.5 minute block time)
     /// - Messages should fit block size + overhead
     /// - 32MB was 8x too large, enabled bandwidth DoS
-    pub const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024; // 4 MB
+    /// Maximum size of a network message in bytes (16 MiB, aligned with
+    /// `MAX_BLOCK_WEIGHT = 16,000,000 WU` under 4:1 PQ witness discount and `config/mainnet.toml`).
+    pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MB
     
     /// Maximum block message size (same as MAX_MESSAGE_SIZE)
-    pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
+    pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024; // 16 MB
     
     /// Maximum transaction message size
     /// 

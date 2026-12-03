@@ -1,4 +1,4 @@
-use crate::hash::{hash256, Hash256};
+use crate::hash::{hash_sha3_512_256, Hash256};
 use crate::types::transaction::Transaction;
 use crate::util::merkle::MerkleTree;
 use serde::{Deserialize, Serialize};
@@ -6,11 +6,16 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::error;
 
-/// Maximum consensus block size in bytes (4 MiB, accommodating post-quantum signatures).
-pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum consensus block size in bytes (16 MiB, aligned with `MAX_BLOCK_WEIGHT = 16,000,000 WU`
+/// under the 4:1 post-quantum witness discount and `config/mainnet.toml` 16 MiB Gossipsub ceiling).
+pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Maximum consensus block weight in weight units (16,000,000 WU under 4:1 PQ witness discount).
 pub const MAX_BLOCK_WEIGHT: u64 = crate::types::weight::MAX_BLOCK_WEIGHT;
+
+/// Canonical serialized block header size in bytes:
+/// version(4) + prev_block_hash(32) + merkle_root(32) + timestamp(8) + bits(4) + nonce(4) = 84.
+pub const BLOCK_HEADER_SERIALIZED_SIZE: usize = 84;
 
 /// Canonical BIP-141 witness commitment header (`OP_RETURN 0x24 0xaa21a9ed`).
 pub const WITNESS_COMMITMENT_HEADER: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
@@ -101,9 +106,9 @@ impl BlockHeader {
         }
     }
 
-    /// Calculate the hash of this block header
+    /// Calculate the NIST FIPS 202 SHA3-512 Proof-of-Work hash of this block header
     pub fn hash(&self) -> Hash256 {
-        hash256(&self.serialize_for_hash())
+        hash_sha3_512_256(&self.serialize_for_hash())
     }
 
     /// Serialize this header for hashing
@@ -241,7 +246,7 @@ impl fmt::Display for BlockHeader {
 
 /// Convert difficulty bits to a target hash
 /// Compact representation: target = coefficient * 256^(exponent - 3)
-fn bits_to_target(bits: u32) -> [u8; 32] {
+pub(crate) fn bits_to_target(bits: u32) -> [u8; 32] {
     let mut target = [0u8; 32];
 
     // Extract the exponent (size in bytes) and coefficient
@@ -291,6 +296,28 @@ pub struct Block {
 
     /// Transactions in this block
     pub transactions: Vec<Transaction>,
+}
+
+/// Explicitly typed archival witness-pruned block.
+///
+/// Retains `header` and witness-stripped `transactions` (preserving every `txid`
+/// and `header.merkle_root` bit-for-bit) while preventing pruned blocks from
+/// accidentally entering full-block validation or P2P relay paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrunedBlock {
+    pub header: BlockHeader,
+    pub transactions: Vec<Transaction>,
+}
+
+impl PrunedBlock {
+    /// Verify that the pruned block's transactions still match `header.merkle_root`.
+    pub fn verify_merkle_root(&self) -> bool {
+        if self.transactions.is_empty() {
+            return self.header.merkle_root == [0u8; 32];
+        }
+        let tx_hashes: Vec<Hash256> = self.transactions.iter().map(|tx| tx.hash()).collect();
+        MerkleTree::new(&tx_hashes).root_hash() == self.header.merkle_root
+    }
 }
 
 impl Block {
@@ -410,49 +437,67 @@ impl Block {
         script
     }
 
-    /// Verify the coinbase witness commitment if a commitment output is present.
+    /// Returns `true` if any non-coinbase transaction in this block carries
+    /// segregated post-quantum signature or per-input witness data.
+    pub fn has_witness_transactions(&self) -> bool {
+        self.transactions
+            .iter()
+            .skip(1)
+            .any(|tx| tx.signature_data().is_some() || tx.has_witness())
+    }
+
+    /// Verify the coinbase witness commitment per BIP-141 rules.
     ///
-    /// When the coinbase contains a `WITNESS_COMMITMENT_HEADER` output (last matching
-    /// output per BIP-141), the committed 32-byte digest MUST equal
-    /// `SHA3-256(witness_merkle_root || witness_nonce)` where `witness_nonce` is the
-    /// 32-byte coinbase witness item (or `[0u8; 32]` if absent).
+    /// - Whenever ANY non-coinbase transaction carries `signature_data` or per-input
+    ///   witness data, a valid `WITNESS_COMMITMENT_HEADER` output in the coinbase is
+    ///   **mandatory** (omitting it fails consensus).
+    /// - When a `WITNESS_COMMITMENT_HEADER` output is present (last matching output
+    ///   with `len >= 38`), the coinbase input MUST carry exactly one 32-byte witness
+    ///   nonce item, and `out.script_pubkey()[..38]` MUST equal
+    ///   `WITNESS_COMMITMENT_HEADER || SHA3-256(witness_merkle_root || witness_nonce)`.
     pub fn verify_witness_commitment(&self) -> bool {
         let Some(coinbase) = self.transactions.first() else {
             return false;
         };
         let commitment_output = coinbase.outputs().iter().rev().find(|out| {
-            out.script_pubkey().len() == 38
+            out.script_pubkey().len() >= 38
                 && out.script_pubkey().starts_with(&WITNESS_COMMITMENT_HEADER)
         });
         let Some(out) = commitment_output else {
-            // Legacy / pre-SegWit blocks without a commitment output remain valid.
-            return true;
+            // Only witness-free blocks (e.g., genesis or coinbase-only blocks) may omit
+            // the witness commitment output. Any block carrying PQ signatures or witnesses
+            // MUST commit to them in the coinbase.
+            return !self.has_witness_transactions();
         };
-        let mut nonce = [0u8; 32];
-        if let Some(first_input) = coinbase.inputs().first() {
-            if let Some(w0) = first_input.witness().first() {
-                if w0.len() == 32 {
-                    nonce.copy_from_slice(w0);
-                } else {
-                    return false;
-                }
-            }
+        let Some(first_input) = coinbase.inputs().first() else {
+            return false;
+        };
+        let witness = first_input.witness();
+        if witness.len() != 1 || witness[0].len() != 32 {
+            return false;
         }
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&witness[0]);
         let expected = self.witness_commitment_script(&nonce);
-        out.script_pubkey() == expected.as_slice()
+        out.script_pubkey()[..38] == expected[..38]
     }
 
-    /// Total block weight in weight units (sum of `tx.weight()`).
+    /// Total block weight in weight units (`header_size * 4 + sum(tx.weight())`).
+    ///
+    /// Uses checked addition and saturates to `u64::MAX` on overflow so consensus
+    /// checks (`block_weight() > MAX_BLOCK_WEIGHT`) fail closed.
     pub fn block_weight(&self) -> u64 {
-        self.transactions
-            .iter()
-            .fold(0u64, |acc, tx| acc.saturating_add(tx.weight().value()))
+        let header_weight = (BLOCK_HEADER_SERIALIZED_SIZE as u64).saturating_mul(4);
+        self.transactions.iter().fold(header_weight, |acc, tx| {
+            acc.checked_add(tx.weight().value()).unwrap_or(u64::MAX)
+        })
     }
 
     /// Produce a witness-pruned archival copy of this block.
     ///
-    /// Strips all post-quantum `signature_data` and per-input `witness` stacks
-    /// while preserving `header.merkle_root` and every transaction's `txid()` bit-for-bit.
+    /// Strips all post-quantum `signature_data` and per-input `witness` stacks from
+    /// SegWit (`version >= 2`) transactions while preserving `header.merkle_root` and
+    /// every transaction's `txid()` bit-for-bit.
     pub fn prune_witnesses(&self) -> Block {
         let pruned_txs: Vec<Transaction> = self
             .transactions
@@ -465,9 +510,22 @@ impl Block {
         }
     }
 
+    /// Produce an explicitly typed archival witness-pruned block that cannot be
+    /// confused with a full witness-bearing consensus block during relay/re-validation.
+    pub fn prune_witnesses_archival(&self) -> PrunedBlock {
+        PrunedBlock {
+            header: self.header.clone(),
+            transactions: self
+                .transactions
+                .iter()
+                .map(|tx| tx.strip_witness())
+                .collect(),
+        }
+    }
+
     /// Validate the block structure and proof of work
     pub fn validate(&self) -> bool {
-        // Enforce consensus block size ceiling (4 MiB) and weight ceiling (16M WU)
+        // Enforce consensus block size ceiling (16 MiB) and weight ceiling (16M WU)
         if self.size() > MAX_BLOCK_SIZE || self.block_weight() > MAX_BLOCK_WEIGHT {
             return false;
         }
@@ -530,18 +588,27 @@ impl Block {
         self.transactions.iter().any(|t| t.hash() == tx.hash())
     }
 
-    /// Get the total size of the block in bytes
+    /// Get the total structural size of the block in bytes
     pub fn size(&self) -> usize {
-        // Size of header
-        let header_size = 80; // Fixed size: 4 + 32 + 32 + 4 + 4 + 4
+        let header_size = BLOCK_HEADER_SERIALIZED_SIZE; // 84 bytes: 4 + 32 + 32 + 8 + 4 + 4
+        let tx_count = self.transactions.len();
+        let tx_count_size = if tx_count < 0xfd {
+            1
+        } else if tx_count <= 0xffff {
+            3
+        } else if tx_count <= 0xffff_ffff {
+            5
+        } else {
+            9
+        };
+        let tx_sizes: usize = self
+            .transactions
+            .iter()
+            .fold(0usize, |acc, tx| acc.saturating_add(tx.calculate_size()));
 
-        // Size of transaction count varint
-        let tx_count_size = 1; // Simplified for this example
-
-        // Sum of transaction sizes
-        let tx_sizes: usize = self.transactions.iter().map(|tx| tx.calculate_size()).sum();
-
-        header_size + tx_count_size + tx_sizes
+        header_size
+            .saturating_add(tx_count_size)
+            .saturating_add(tx_sizes)
     }
 
     /// Create a new genesis block
@@ -919,6 +986,19 @@ mod tests {
 
         assert!(block.verify_merkle_root());
         assert!(block.verify_witness_commitment());
+        // 0-value OP_RETURN witness commitment MUST pass validate_transactions() (W1-06)
+        assert!(block.validate_transactions());
+
+        // Omitting witness commitment when block contains witness txs MUST fail (W1-06)
+        let mut stripped_cb_block = block.clone();
+        let cb_no_commit = Transaction::new(
+            2,
+            block.transactions[0].inputs().to_vec(),
+            vec![TransactionOutput::new(50_000_000, vec![])],
+            0,
+        );
+        stripped_cb_block.transactions[0] = cb_no_commit;
+        assert!(!stripped_cb_block.verify_witness_commitment());
 
         // 3. Archival witness pruning preserves header.merkle_root bit-for-bit & slashes size >80%
         let pruned = block.prune_witnesses();
