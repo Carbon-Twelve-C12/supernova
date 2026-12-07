@@ -7,12 +7,12 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='10' fill='%230B0C0E'/%3E%3Crect x='7' y='7' width='50' height='50' stroke='%23F2F0EA' stroke-opacity='0.34' stroke-width='2.5'/%3E%3Cpath d='M32 13V51M13 32H51' stroke='%23E2A84B' stroke-width='3.75'/%3E%3Crect x='26' y='26' width='12' height='12' fill='%23F2F0EA'/%3E%3C/svg%3E">
     <style>
         /* =====================================================================
-           Supernova Unified Design System — Editorial Drafting × Tactile Instrument
-           Synthesizing Zcash, Paradigm, beautifului.dev, aicss.dev, mdxcn.dev
+           Supernova Node Operations Console — Paper & Obsidian Design System
            Zero external CDN dependencies · Offline & air-gapped node safe
            ===================================================================== */
         :root,
         [data-theme="light"] {
+            color-scheme: light;
             --sn-bg: #F6F4EF;
             --sn-bg-elevated: #FFFFFF;
             --sn-surface: #FFFFFF;
@@ -21,26 +21,30 @@
             --sn-border: rgba(11, 12, 14, 0.10);
             --sn-border-strong: rgba(11, 12, 14, 0.20);
             --sn-text: #0B0C0E;
-            --sn-text-secondary: #4E5056;
-            --sn-text-muted: #787A82;
-            --sn-accent: #C6862A;       /* Sovereign Bullion Gold (Zcash) */
+            --sn-text-secondary: #4B4D54;
+            --sn-text-muted: #6C6E76;
+            --sn-accent: #C6862A;
             --sn-accent-soft: rgba(198, 134, 42, 0.11);
-            --sn-cyan: #15803D;         /* Signal Emerald (Paradigm) */
+            --sn-emerald: #15803D;
+            --sn-emerald-soft: rgba(21, 128, 61, 0.10);
+            --sn-cyan: #15803D;
             --sn-cyan-soft: rgba(21, 128, 61, 0.10);
             --sn-amber: #C6862A;
             --sn-amber-soft: rgba(198, 134, 42, 0.11);
             --sn-crimson: #B91C1C;
             --sn-crimson-soft: rgba(185, 28, 28, 0.10);
-            --sn-pinstripe: rgba(11, 12, 14, 0.036);
-            --sn-shadow: 0 0 0 0.5px rgba(11, 12, 14, 0.11), 0 1px 2px rgba(11, 12, 14, 0.04), 0 4px 12px rgba(11, 12, 14, 0.03);
-            --sn-radius: 2px;
-            --sn-radius-sm: 2px;
+            --sn-pinstripe: rgba(11, 12, 14, 0.032);
+            --sn-shadow: 0 0 0 1px rgba(11, 12, 14, 0.09), 0 1px 2px rgba(11, 12, 14, 0.04);
+            --sn-radius: 12px;
+            --sn-radius-sm: 8px;
+            --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
             --sn-font-display: "Newsreader", Georgia, "Times New Roman", serif;
             --sn-font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
             --sn-font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
         }
 
         [data-theme="dark"] {
+            color-scheme: dark;
             --sn-bg: #0B0C0E;
             --sn-bg-elevated: #121418;
             --sn-surface: #121418;
@@ -49,23 +53,27 @@
             --sn-border: rgba(242, 240, 234, 0.10);
             --sn-border-strong: rgba(242, 240, 234, 0.20);
             --sn-text: #F2F0EA;
-            --sn-text-secondary: #A1A3AA;
-            --sn-text-muted: #6C6F78;
+            --sn-text-secondary: #A6A8B0;
+            --sn-text-muted: #7C808A;
             --sn-accent: #E2A84B;
             --sn-accent-soft: rgba(226, 168, 75, 0.14);
+            --sn-emerald: #22C55E;
+            --sn-emerald-soft: rgba(34, 197, 94, 0.12);
             --sn-cyan: #22C55E;
             --sn-cyan-soft: rgba(34, 197, 94, 0.12);
             --sn-amber: #E2A84B;
             --sn-amber-soft: rgba(226, 168, 75, 0.14);
             --sn-crimson: #E07A7A;
             --sn-crimson-soft: rgba(224, 122, 122, 0.14);
-            --sn-pinstripe: rgba(242, 240, 234, 0.032);
-            --sn-shadow: 0 0 0 0.5px rgba(242, 240, 234, 0.13), 0 1px 2px rgba(0, 0, 0, 0.45), 0 6px 18px rgba(0, 0, 0, 0.35);
+            --sn-pinstripe: rgba(242, 240, 234, 0.028);
+            --sn-shadow: 0 0 0 1px rgba(242, 240, 234, 0.10), 0 1px 3px rgba(0, 0, 0, 0.40);
         }
 
         *, *::before, *::after {
             box-sizing: border-box;
         }
+
+        html { caret-color: var(--sn-accent); }
 
         body {
             margin: 0;
@@ -82,7 +90,10 @@
             color: var(--sn-text);
             -webkit-font-smoothing: antialiased;
             font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+            transition: background-color 180ms var(--ease-out), color 180ms var(--ease-out);
         }
+
+        button, a, [role="tab"] { touch-action: manipulation; }
 
         .mono {
             font-family: var(--sn-font-mono);
@@ -95,7 +106,7 @@
             top: 0;
             z-index: 30;
             backdrop-filter: blur(14px);
-            background: color-mix(in srgb, var(--sn-bg) 82%, transparent);
+            background: color-mix(in srgb, var(--sn-bg) 86%, transparent);
             border-bottom: 1px solid var(--sn-border);
         }
 
@@ -120,14 +131,14 @@
             width: 30px;
             height: 30px;
             border-radius: 8px;
-            border: 1px solid rgba(16, 185, 129, 0.4);
-            background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(34, 211, 238, 0.14));
+            border: 1px solid var(--sn-border-strong);
+            background: var(--sn-accent-soft);
             display: grid;
             place-items: center;
             color: var(--sn-accent);
             font-family: var(--sn-font-mono);
-            font-weight: 700;
-            font-size: 0.85rem;
+            font-weight: 600;
+            font-size: 0.78rem;
         }
 
         .brand-title {
@@ -137,25 +148,23 @@
             letter-spacing: -0.015em;
             display: flex;
             align-items: center;
-            gap: 0.5rem;
+            gap: 0.55rem;
         }
 
         .brand-sub {
-            font-family: var(--sn-font-mono);
-            font-size: 0.72rem;
+            font-size: 0.76rem;
             color: var(--sn-text-muted);
-            letter-spacing: 0.02em;
+            margin-top: 0.1rem;
         }
 
-        /* Status pill (aicss / beautifului primitive) */
+        /* Status pill */
         .pill {
             display: inline-flex;
             align-items: center;
-            gap: 0.4rem;
-            padding: 0.24rem 0.6rem;
-            border-radius: 999px;
-            font-family: var(--sn-font-mono);
-            font-size: 0.72rem;
+            gap: 0.38rem;
+            padding: 0.2rem 0.55rem;
+            border-radius: 6px;
+            font-size: 0.74rem;
             font-weight: 500;
             border: 1px solid var(--sn-border);
             background: var(--sn-surface);
@@ -163,41 +172,34 @@
         }
 
         .pill--live {
-            border-color: rgba(16, 185, 129, 0.35);
-            background: var(--sn-accent-soft);
-            color: var(--sn-accent);
+            border-color: color-mix(in srgb, var(--sn-emerald) 35%, transparent);
+            background: var(--sn-emerald-soft);
+            color: var(--sn-emerald);
         }
 
         .pill--warn {
-            border-color: rgba(245, 158, 11, 0.35);
+            border-color: color-mix(in srgb, var(--sn-amber) 35%, transparent);
             background: var(--sn-amber-soft);
             color: var(--sn-amber);
         }
 
         .pill--error {
-            border-color: rgba(244, 63, 94, 0.35);
+            border-color: color-mix(in srgb, var(--sn-crimson) 35%, transparent);
             background: var(--sn-crimson-soft);
             color: var(--sn-crimson);
         }
 
         .dot {
-            width: 7px;
-            height: 7px;
+            width: 6px;
+            height: 6px;
             border-radius: 50%;
             background: currentColor;
-            box-shadow: 0 0 8px currentColor;
-            animation: sn-pulse 2s ease-in-out infinite;
-        }
-
-        @keyframes sn-pulse {
-            0%, 100% { opacity: 1; transform: scale(1); }
-            50% { opacity: 0.45; transform: scale(0.85); }
         }
 
         .controls {
             display: flex;
             align-items: center;
-            gap: 0.55rem;
+            gap: 0.5rem;
             flex-wrap: wrap;
         }
 
@@ -205,53 +207,53 @@
             display: inline-flex;
             align-items: center;
             gap: 0.4rem;
-            padding: 0.42rem 0.78rem;
+            padding: 0.44rem 0.8rem;
             border-radius: var(--sn-radius-sm);
             border: 1px solid var(--sn-border-strong);
             background: var(--sn-surface);
             color: var(--sn-text);
-            font-family: var(--sn-font-mono);
-            font-size: 0.76rem;
+            font-family: inherit;
+            font-size: 0.78rem;
             font-weight: 500;
             cursor: pointer;
             text-decoration: none;
-            transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+            transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), opacity 150ms var(--ease-out), transform 140ms var(--ease-out);
         }
 
         .btn:hover {
             background: var(--sn-surface-hover);
-            border-color: rgba(16, 185, 129, 0.45);
+            border-color: var(--sn-text);
         }
 
-        .btn:active { transform: translateY(1px); }
+        .btn:active { transform: scale(0.97); }
 
-        .btn:focus-visible, input:focus-visible {
+        .btn:focus-visible, input:focus-visible, .tab:focus-visible {
             outline: 2px solid var(--sn-accent);
             outline-offset: 2px;
         }
 
         .btn--primary {
-            background: var(--sn-accent);
-            border-color: var(--sn-accent);
-            color: #04130d;
-            font-weight: 600;
+            background: var(--sn-text);
+            border-color: var(--sn-text);
+            color: var(--sn-bg);
         }
 
         .btn--primary:hover {
-            background: #34d399;
-            border-color: #34d399;
+            opacity: 0.9;
+            background: var(--sn-text);
+            border-color: var(--sn-text);
         }
 
         .toggle-label {
             display: inline-flex;
             align-items: center;
             gap: 0.4rem;
-            padding: 0.36rem 0.65rem;
+            padding: 0.38rem 0.65rem;
             border-radius: var(--sn-radius-sm);
             border: 1px solid var(--sn-border);
             background: var(--sn-surface);
-            font-family: var(--sn-font-mono);
-            font-size: 0.74rem;
+            font-size: 0.76rem;
+            font-weight: 500;
             color: var(--sn-text-secondary);
             cursor: pointer;
         }
@@ -268,7 +270,7 @@
             padding: 1.25rem 1.5rem 3rem;
         }
 
-        /* Neo-Terminal Command Bar (marcjohnson.xyz + mdxcn.dev inspired) */
+        /* Command Bar */
         .terminal-shell {
             background: var(--sn-terminal-bg);
             border: 1px solid var(--sn-border-strong);
@@ -276,19 +278,19 @@
             margin-bottom: 1.25rem;
             overflow: hidden;
             box-shadow: var(--sn-shadow);
-            color: #e2e8f0;
+            color: #E4E2DC;
         }
 
         .terminal-chrome {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            padding: 0.45rem 0.85rem;
+            padding: 0.5rem 0.9rem;
             background: rgba(255, 255, 255, 0.03);
-            border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
             font-family: var(--sn-font-mono);
             font-size: 0.72rem;
-            color: #94a3b8;
+            color: #A6A8B0;
         }
 
         .terminal-dots {
@@ -301,12 +303,8 @@
             width: 8px;
             height: 8px;
             border-radius: 50%;
-            background: rgba(255, 255, 255, 0.16);
+            background: rgba(242, 240, 234, 0.22);
         }
-
-        .terminal-dots span:first-child { background: #ef4444; }
-        .terminal-dots span:nth-child(2) { background: #f59e0b; }
-        .terminal-dots span:nth-child(3) { background: #10b981; }
 
         .terminal-prompt-row {
             display: flex;
@@ -318,34 +316,34 @@
         }
 
         .prompt-prefix {
-            color: #10b981;
+            color: #E2A84B;
             white-space: nowrap;
             user-select: none;
         }
 
-        .prompt-prefix span { color: #22d3ee; }
+        .prompt-prefix span { color: #22C55E; }
 
         .terminal-input {
             flex: 1;
             min-width: 140px;
             background: transparent;
             border: none;
-            color: #f8fafc;
+            color: #F2F0EA;
             font-family: var(--sn-font-mono);
             font-size: 0.82rem;
             outline: none;
         }
 
-        .terminal-input::placeholder { color: #475569; }
+        .terminal-input::placeholder { color: #7C808A; }
 
         .kbd {
             font-family: var(--sn-font-mono);
             font-size: 0.68rem;
             padding: 0.12rem 0.4rem;
             border-radius: 4px;
-            border: 1px solid rgba(255, 255, 255, 0.14);
-            color: #94a3b8;
-            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            color: #C8C7C1;
+            background: rgba(255, 255, 255, 0.05);
         }
 
         .terminal-chips {
@@ -357,46 +355,48 @@
         }
 
         .chip {
-            border: 1px solid rgba(255, 255, 255, 0.1);
-            background: rgba(255, 255, 255, 0.03);
-            color: #cbd5e1;
+            border: 1px solid rgba(242, 240, 234, 0.14);
+            background: rgba(242, 240, 234, 0.04);
+            color: #C8C7C1;
             font-family: var(--sn-font-mono);
-            font-size: 0.7rem;
-            padding: 0.18rem 0.5rem;
-            border-radius: 999px;
+            font-size: 0.72rem;
+            padding: 0.2rem 0.55rem;
+            border-radius: 6px;
             cursor: pointer;
-            transition: border-color 0.15s, color 0.15s, background 0.15s;
+            transition: border-color 150ms var(--ease-out), color 150ms var(--ease-out), background-color 150ms var(--ease-out), transform 140ms var(--ease-out);
         }
 
         .chip:hover {
-            border-color: rgba(16, 185, 129, 0.5);
-            color: #34d399;
-            background: rgba(16, 185, 129, 0.08);
+            border-color: rgba(226, 168, 75, 0.55);
+            color: #F0BE6B;
+            background: rgba(226, 168, 75, 0.10);
         }
+
+        .chip:active { transform: scale(0.97); }
 
         .terminal-output {
             display: none;
             padding: 0.6rem 0.9rem 0.75rem;
-            border-top: 1px dashed rgba(255, 255, 255, 0.08);
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
             font-family: var(--sn-font-mono);
             font-size: 0.75rem;
-            color: #94a3b8;
+            color: #A6A8B0;
             line-height: 1.55;
             white-space: pre-wrap;
         }
 
         .terminal-output.visible { display: block; }
 
-        /* Callout banner (mdxcn.dev primitive) */
+        /* Callout banner */
         .callout {
             display: none;
             align-items: center;
             justify-content: space-between;
             gap: 1rem;
             flex-wrap: wrap;
-            padding: 0.85rem 1rem;
+            padding: 0.9rem 1.05rem;
             border-radius: var(--sn-radius);
-            border: 1px solid rgba(245, 158, 11, 0.35);
+            border: 1px solid color-mix(in srgb, var(--sn-amber) 35%, transparent);
             background: var(--sn-amber-soft);
             margin-bottom: 1.25rem;
             font-size: 0.84rem;
@@ -406,10 +406,8 @@
 
         .callout strong {
             color: var(--sn-amber);
-            font-family: var(--sn-font-mono);
-            font-size: 0.78rem;
-            text-transform: uppercase;
-            letter-spacing: 0.04em;
+            font-size: 0.82rem;
+            font-weight: 600;
         }
 
         /* Tabs bar */
@@ -426,42 +424,40 @@
             display: inline-flex;
             gap: 0.25rem;
             padding: 0.25rem;
-            border-radius: var(--sn-radius);
+            border-radius: var(--sn-radius-sm);
             border: 1px solid var(--sn-border);
             background: var(--sn-bg-elevated);
         }
 
         .tab {
-            padding: 0.45rem 0.9rem;
-            border-radius: 7px;
-            font-family: var(--sn-font-mono);
-            font-size: 0.78rem;
+            padding: 0.42rem 0.9rem;
+            border-radius: 6px;
+            font-size: 0.8rem;
             font-weight: 500;
             color: var(--sn-text-secondary);
             cursor: pointer;
             user-select: none;
-            transition: background 0.15s ease, color 0.15s ease;
+            transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
         }
 
         .tab:hover { color: var(--sn-text); }
+        .tab:active { transform: scale(0.97); }
 
         .tab.active {
-            background: var(--sn-surface-hover);
-            color: var(--sn-text);
-            box-shadow: 0 0 0 1px var(--sn-border-strong) inset;
+            background: var(--sn-text);
+            color: var(--sn-bg);
         }
 
         .meta-strip {
             display: flex;
             align-items: center;
             gap: 0.85rem;
-            font-family: var(--sn-font-mono);
-            font-size: 0.74rem;
+            font-size: 0.78rem;
             color: var(--sn-text-muted);
         }
 
         .tab-content { display: none; }
-        .tab-content.active { display: block; animation: sn-fade 0.18s ease; }
+        .tab-content.active { display: block; animation: sn-fade 160ms var(--ease-out); }
 
         @keyframes sn-fade {
             from { opacity: 0; transform: translateY(3px); }
@@ -487,7 +483,7 @@
             background: var(--sn-surface);
             border: 1px solid var(--sn-border);
             border-radius: var(--sn-radius);
-            padding: 1.1rem 1.2rem;
+            padding: 1.15rem 1.25rem;
             margin-bottom: 1rem;
             box-shadow: var(--sn-shadow);
         }
@@ -506,11 +502,8 @@
 
         .card-title {
             margin: 0;
-            font-size: 0.82rem;
-            font-family: var(--sn-font-mono);
-            text-transform: uppercase;
-            letter-spacing: 0.06em;
-            color: var(--sn-text-secondary);
+            font-size: 0.9rem;
+            color: var(--sn-text);
             font-weight: 600;
         }
 
@@ -519,7 +512,7 @@
             font-variant-numeric: tabular-nums;
             font-size: 1.65rem;
             font-weight: 600;
-            letter-spacing: -0.03em;
+            letter-spacing: -0.025em;
             color: var(--sn-text);
             margin: 0.15rem 0 0.55rem;
         }
@@ -529,9 +522,9 @@
             justify-content: space-between;
             align-items: baseline;
             gap: 0.75rem;
-            padding: 0.34rem 0;
+            padding: 0.36rem 0;
             font-size: 0.83rem;
-            border-bottom: 1px dashed var(--sn-border);
+            border-bottom: 1px solid var(--sn-border);
         }
 
         .metric:last-child { border-bottom: none; }
@@ -548,7 +541,7 @@
         /* Progress Meter */
         .progress-bar {
             height: 6px;
-            background: rgba(148, 163, 184, 0.14);
+            background: var(--sn-surface-hover);
             border-radius: 999px;
             overflow: hidden;
             margin: 0.35rem 0 0.8rem;
@@ -557,23 +550,22 @@
         .progress-value {
             height: 100%;
             border-radius: 999px;
-            background: linear-gradient(90deg, var(--sn-accent), var(--sn-cyan));
-            transition: width 0.35s ease;
+            background: var(--sn-accent);
+            transition: width 320ms var(--ease-out);
         }
 
-        /* Verification Trace Steps (beautifului.dev / aicss.dev inspired) */
+        /* Health Summary Strip */
         .trace-row {
             display: flex;
             align-items: center;
-            gap: 0.65rem;
+            gap: 0.75rem;
             flex-wrap: wrap;
-            padding: 0.55rem 0.85rem;
+            padding: 0.6rem 0.95rem;
             border-radius: var(--sn-radius-sm);
             border: 1px solid var(--sn-border);
             background: var(--sn-bg-elevated);
             margin-bottom: 1rem;
-            font-family: var(--sn-font-mono);
-            font-size: 0.73rem;
+            font-size: 0.78rem;
             color: var(--sn-text-secondary);
         }
 
@@ -583,19 +575,20 @@
             gap: 0.35rem;
         }
 
+        .trace-step strong { font-family: var(--sn-font-mono); font-variant-numeric: tabular-nums; }
         .trace-sep { color: var(--sn-text-muted); }
 
         /* Filter bar */
         .filter-input {
             width: 240px;
             max-width: 100%;
-            padding: 0.36rem 0.65rem;
+            padding: 0.4rem 0.7rem;
             border-radius: var(--sn-radius-sm);
             border: 1px solid var(--sn-border-strong);
             background: var(--sn-bg-elevated);
             color: var(--sn-text);
-            font-family: var(--sn-font-mono);
-            font-size: 0.76rem;
+            font-family: inherit;
+            font-size: 0.78rem;
         }
 
         /* Data Tables */
@@ -615,10 +608,7 @@
         }
 
         .table th {
-            font-family: var(--sn-font-mono);
-            font-size: 0.71rem;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
+            font-size: 0.75rem;
             color: var(--sn-text-muted);
             font-weight: 600;
         }
@@ -633,8 +623,7 @@
         .empty-state {
             text-align: center;
             color: var(--sn-text-muted);
-            font-family: var(--sn-font-mono);
-            font-size: 0.78rem;
+            font-size: 0.8rem;
             padding: 1.5rem 0.75rem !important;
         }
 
@@ -645,7 +634,7 @@
             border-radius: var(--sn-radius-sm);
             background: var(--sn-terminal-bg);
             border: 1px solid var(--sn-border);
-            color: #cbd5e1;
+            color: #E4E2DC;
             font-family: var(--sn-font-mono);
             font-size: 0.76rem;
             line-height: 1.6;
@@ -657,6 +646,14 @@
         @media (max-width: 960px) {
             .grid-3, .grid-4 { grid-template-columns: 1fr; }
         }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
     </style>
 </head>
 <body>
@@ -667,9 +664,9 @@
                 <div>
                     <h1 class="brand-title">
                         Supernova Node Console
-                        <span id="connectionPill" class="pill pill--live"><span class="dot"></span><span id="connectionText">Connecting</span></span>
+                        <span id="connectionPill" class="pill pill--live"><span class="dot" aria-hidden="true"></span><span id="connectionText">Connecting…</span></span>
                     </h1>
-                    <div class="brand-sub">QUANTUM-RESISTANT · CARBON-NEGATIVE POW · TELEMETRY</div>
+                    <div class="brand-sub">SHA3-512 Proof-of-Work · Post-Quantum P2P · Node Telemetry</div>
                 </div>
             </div>
             <div class="controls">
@@ -678,18 +675,18 @@
                     Auto <span id="countdown" class="mono">10</span>s
                 </label>
                 <button id="themeToggle" class="btn" type="button" title="Toggle dark/light theme">Theme</button>
-                <button id="refreshButton" class="btn btn--primary" type="button">↻ Refresh</button>
+                <button id="refreshButton" class="btn btn--primary" type="button">Refresh</button>
             </div>
         </div>
     </header>
 
     <main class="container">
-        <!-- Neo-Terminal Command Prompt (marcjohnson.xyz inspired) -->
-        <section class="terminal-shell" aria-label="Interactive Node Command Bar">
+        <!-- Interactive Command Prompt -->
+        <section class="terminal-shell" aria-label="Interactive node command bar">
             <div class="terminal-chrome">
                 <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-                <span>supernova-node // interactive operator shell</span>
-                <span>press <span class="kbd">/</span> to focus · <span class="kbd">1-3</span> tabs</span>
+                <span>supernova-node · operator shell</span>
+                <span>Press <span class="kbd">/</span> to focus · <span class="kbd">1-3</span> tabs</span>
             </div>
             <form id="terminalForm" class="terminal-prompt-row" autocomplete="off">
                 <label for="terminalInput" class="prompt-prefix">operator@<span>supernova</span>:~$</label>
@@ -697,8 +694,9 @@
                     id="terminalInput"
                     class="terminal-input"
                     type="text"
-                    placeholder="type a command: help, system, app, prometheus, filter <text>, refresh, demo, theme"
+                    placeholder="Type a command: help, system, app, prometheus, filter <text>, refresh, demo, theme…"
                     spellcheck="false"
+                    autocomplete="off"
                 >
             </form>
             <div class="terminal-chips">
@@ -712,104 +710,103 @@
             <div id="terminalOutput" class="terminal-output" aria-live="polite"></div>
         </section>
 
-        <!-- Offline / Preview Callout (mdxcn.dev inspired) -->
+        <!-- Offline / Preview Callout -->
         <div id="offlineCallout" class="callout" role="status">
             <div>
-                <strong>Node Telemetry Offline</strong>
+                <strong>Node telemetry offline</strong>
                 <div style="margin-top: 0.2rem; color: var(--sn-text-secondary);">
                     Could not reach <code class="mono">/metrics</code> on this host. Start <code class="mono">supernova-node</code> or load sample telemetry to inspect the console layout.
                 </div>
             </div>
-            <button id="loadDemoButton" class="btn" type="button">Load Preview Telemetry</button>
+            <button id="loadDemoButton" class="btn" type="button">Load preview telemetry</button>
         </div>
 
         <!-- Navigation Tabs & Timestamp -->
         <div class="toolbar">
             <div class="tabs" role="tablist">
-                <div class="tab active" role="tab" tabindex="0" data-tab="system">01 System</div>
-                <div class="tab" role="tab" tabindex="0" data-tab="custom">02 Application</div>
-                <div class="tab" role="tab" tabindex="0" data-tab="prometheus">03 Prometheus</div>
+                <div class="tab active" role="tab" tabindex="0" data-tab="system">System</div>
+                <div class="tab" role="tab" tabindex="0" data-tab="custom">Application</div>
+                <div class="tab" role="tab" tabindex="0" data-tab="prometheus">Prometheus</div>
             </div>
             <div class="meta-strip">
-                <span>Last sync: <strong id="lastUpdated" style="color: var(--sn-text);">-</strong></span>
+                <span>Last sync: <strong id="lastUpdated" class="mono" style="color: var(--sn-text);">—</strong></span>
             </div>
         </div>
 
         <!-- System Tab -->
         <section id="systemTab" class="tab-content active">
-            <!-- Reasoning / Health Trace Bar (beautifului.dev inspired) -->
             <div class="trace-row" aria-label="Node telemetry summary">
-                <span class="trace-step"><span style="color: var(--sn-accent);">●</span> Version <strong id="version" style="color: var(--sn-text);">-</strong></span>
-                <span class="trace-sep">/</span>
-                <span class="trace-step">Uptime <strong id="uptime" style="color: var(--sn-text);">-</strong></span>
-                <span class="trace-sep">/</span>
-                <span class="trace-step">Started <strong id="startTime" style="color: var(--sn-text);">-</strong></span>
+                <span class="trace-step"><span style="color: var(--sn-accent);" aria-hidden="true">●</span> Version <strong id="version" style="color: var(--sn-text);">—</strong></span>
+                <span class="trace-sep" aria-hidden="true">/</span>
+                <span class="trace-step">Uptime <strong id="uptime" style="color: var(--sn-text);">—</strong></span>
+                <span class="trace-sep" aria-hidden="true">/</span>
+                <span class="trace-step">Started <strong id="startTime" style="color: var(--sn-text);">—</strong></span>
             </div>
 
             <div class="grid-3">
                 <article class="card">
                     <div class="card-header">
                         <h2 class="card-title">Memory</h2>
-                        <span class="pill">RAM</span>
+                        <span class="pill mono">RAM</span>
                     </div>
-                    <div class="kpi-value" id="memoryUsage">-</div>
+                    <div class="kpi-value" id="memoryUsage">—</div>
                     <div class="progress-bar">
                         <div class="progress-value" id="memoryBar" style="width: 0%"></div>
                     </div>
                     <div class="metric">
-                        <span class="metric-name">Total Memory</span>
-                        <span class="metric-value" id="memoryTotal">-</span>
+                        <span class="metric-name">Total memory</span>
+                        <span class="metric-value" id="memoryTotal">—</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-name">Used Memory</span>
-                        <span class="metric-value" id="memoryUsed">-</span>
+                        <span class="metric-name">Used memory</span>
+                        <span class="metric-value" id="memoryUsed">—</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-name">Free Memory</span>
-                        <span class="metric-value" id="memoryFree">-</span>
+                        <span class="metric-name">Free memory</span>
+                        <span class="metric-value" id="memoryFree">—</span>
                     </div>
                 </article>
 
                 <article class="card">
                     <div class="card-header">
-                        <h2 class="card-title">CPU Compute</h2>
-                        <span class="pill">CORES</span>
+                        <h2 class="card-title">CPU compute</h2>
+                        <span class="pill mono">Cores</span>
                     </div>
-                    <div class="kpi-value" id="cpuUsage">-</div>
+                    <div class="kpi-value" id="cpuUsage">—</div>
                     <div class="progress-bar">
                         <div class="progress-value" id="cpuBar" style="width: 0%"></div>
                     </div>
                     <div class="metric">
                         <span class="metric-name">Logical CPUs</span>
-                        <span class="metric-value" id="cpuCount">-</span>
+                        <span class="metric-value" id="cpuCount">—</span>
                     </div>
                     <div class="metric">
                         <span class="metric-name">Process CPU</span>
-                        <span class="metric-value" id="processCpu">-</span>
+                        <span class="metric-value" id="processCpu">—</span>
                     </div>
                 </article>
 
                 <article class="card">
                     <div class="card-header">
-                        <h2 class="card-title">Node Process</h2>
-                        <span class="pill">IO</span>
+                        <h2 class="card-title">Node process</h2>
+                        <span class="pill mono">I/O</span>
                     </div>
-                    <div class="kpi-value" id="processMemory">-</div>
+                    <div class="kpi-value" id="processMemory">—</div>
                     <div class="metric">
-                        <span class="metric-name">Disk Read</span>
-                        <span class="metric-value" id="processDiskRead">-</span>
+                        <span class="metric-name">Disk read</span>
+                        <span class="metric-value" id="processDiskRead">—</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-name">Disk Written</span>
-                        <span class="metric-value" id="processDiskWritten">-</span>
+                        <span class="metric-name">Disk written</span>
+                        <span class="metric-value" id="processDiskWritten">—</span>
                     </div>
                 </article>
             </div>
 
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Storage Volumes</h2>
-                    <span class="pill mono">DISK</span>
+                    <h2 class="card-title">Storage volumes</h2>
+                    <span class="pill mono">Disk</span>
                 </div>
                 <div class="table-wrap">
                     <table class="table" id="disksTable">
@@ -824,7 +821,7 @@
                             </tr>
                         </thead>
                         <tbody>
-                            <tr><td colspan="6" class="empty-state">Awaiting disk telemetry...</td></tr>
+                            <tr><td colspan="6" class="empty-state">Awaiting disk telemetry…</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -832,7 +829,7 @@
 
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Network Interfaces</h2>
+                    <h2 class="card-title">Network interfaces</h2>
                     <span class="pill mono">P2P / NIC</span>
                 </div>
                 <div class="table-wrap">
@@ -847,7 +844,7 @@
                             </tr>
                         </thead>
                         <tbody>
-                            <tr><td colspan="5" class="empty-state">Awaiting network interface telemetry...</td></tr>
+                            <tr><td colspan="5" class="empty-state">Awaiting network interface telemetry…</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -859,13 +856,13 @@
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Counters</h2>
-                    <input id="metricFilter" class="filter-input" type="search" placeholder="Filter metrics by name or label...">
+                    <input id="metricFilter" class="filter-input" type="search" spellcheck="false" autocomplete="off" placeholder="Filter metrics by name or label…">
                 </div>
                 <div class="table-wrap">
                     <table class="table" id="countersTable">
                         <thead>
                             <tr>
-                                <th>Metric Name</th>
+                                <th>Metric name</th>
                                 <th>Value</th>
                                 <th>Labels</th>
                             </tr>
@@ -880,13 +877,13 @@
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Gauges</h2>
-                    <span class="pill mono">LIVE</span>
+                    <span class="pill pill--live">Live</span>
                 </div>
                 <div class="table-wrap">
                     <table class="table" id="gaugesTable">
                         <thead>
                             <tr>
-                                <th>Metric Name</th>
+                                <th>Metric name</th>
                                 <th>Value</th>
                                 <th>Labels</th>
                             </tr>
@@ -901,13 +898,13 @@
             <div class="card">
                 <div class="card-header">
                     <h2 class="card-title">Histograms</h2>
-                    <span class="pill mono">LATENCY / DIST</span>
+                    <span class="pill">Latency distribution</span>
                 </div>
                 <div class="table-wrap">
                     <table class="table" id="histogramsTable">
                         <thead>
                             <tr>
-                                <th>Metric Name</th>
+                                <th>Metric name</th>
                                 <th>Count</th>
                                 <th>Min</th>
                                 <th>Max</th>
@@ -929,13 +926,13 @@
         <section id="prometheusTab" class="tab-content">
             <div class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Prometheus Exposition Format</h2>
+                    <h2 class="card-title">Prometheus exposition format</h2>
                     <div class="controls">
                         <button id="copyPrometheusBtn" class="btn" type="button">Copy</button>
-                        <a href="/prometheus" target="_blank" rel="noopener noreferrer" class="btn btn--primary">Open Raw /prometheus</a>
+                        <a href="/prometheus" target="_blank" rel="noopener noreferrer" class="btn btn--primary">Open raw /prometheus</a>
                     </div>
                 </div>
-                <pre id="prometheusContent" class="code-block"># Waiting for /prometheus endpoint...</pre>
+                <pre id="prometheusContent" class="code-block"># Waiting for /prometheus endpoint…</pre>
             </div>
         </section>
     </main>

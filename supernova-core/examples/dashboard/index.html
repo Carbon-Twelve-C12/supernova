@@ -3,48 +3,48 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Supernova // Environmental Telemetry Console</title>
+    <title>Supernova Environmental Telemetry Console</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='10' fill='%230B0C0E'/%3E%3Crect x='7' y='7' width='50' height='50' stroke='%23F2F0EA' stroke-opacity='0.34' stroke-width='2.5'/%3E%3Cpath d='M32 13V51M13 32H51' stroke='%23E2A84B' stroke-width='3.75'/%3E%3Crect x='26' y='26' width='12' height='12' fill='%23F2F0EA'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
     <div id="loading-overlay" role="status" aria-live="polite">
         <div class="spinner" aria-hidden="true"></div>
-        <span>Syncing environmental telemetry...</span>
+        <span>Syncing environmental telemetry…</span>
     </div>
 
     <header class="topbar">
         <div class="topbar-inner">
             <a class="brand" href="#">
-                <div class="brand-mark" aria-hidden="true">C-</div>
+                <div class="brand-mark" aria-hidden="true">SN</div>
                 <div>
                     <h1 class="brand-title">
                         Supernova Environmental Console
-                        <span class="pill pill--emerald"><span class="dot"></span>Simulated Preview</span>
+                        <span class="pill pill--accent"><span class="dot" aria-hidden="true"></span>Simulated preview</span>
                     </h1>
-                    <div class="brand-sub">VERIFIABLE GREEN MINING · ML-DSA ORACLE QUORUM · TREASURY</div>
+                    <div class="brand-sub">Verifiable green mining · ML-DSA oracle quorum · Voluntary offsets</div>
                 </div>
             </a>
 
             <div class="controls">
-                <span class="pill mono">Updated: <strong id="lastUpdatedTime" style="color: var(--sn-text);">-</strong></span>
+                <span class="pill mono">Updated: <strong id="lastUpdatedTime" style="color: var(--sn-text);">—</strong></span>
                 <label class="toggle-label">
                     <input type="checkbox" id="debugToggle">
                     Debug JSON
                 </label>
-                <button id="themeToggle" class="btn" type="button">☀ Light</button>
-                <button id="refreshButton" class="btn btn--primary" type="button">↻ Refresh</button>
+                <button id="themeToggle" class="btn" type="button">Theme</button>
+                <button id="refreshButton" class="btn btn--primary" type="button">Refresh</button>
             </div>
         </div>
     </header>
 
     <main class="container">
-        <!-- Neo-Terminal Command Prompt (marcjohnson.xyz inspired) -->
-        <section class="terminal-shell" aria-label="Environmental Command Prompt">
+        <!-- Interactive Command Bar -->
+        <section class="terminal-shell" aria-label="Environmental command prompt">
             <div class="terminal-chrome">
                 <div class="terminal-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-                <span>green-verification // carbon telemetry shell</span>
-                <span>press / to focus</span>
+                <span>green-verification · telemetry shell</span>
+                <span>Press / to focus</span>
             </div>
             <form id="terminalForm" class="terminal-prompt-row" autocomplete="off">
                 <label for="terminalInput" class="prompt-prefix">green@<span>supernova</span>:~$</label>
@@ -52,8 +52,9 @@
                     id="terminalInput"
                     class="terminal-input"
                     type="text"
-                    placeholder="type: help, daily, weekly, monthly, verified, all, search <id>, refresh, debug, theme"
+                    placeholder="Type a command: help, daily, weekly, monthly, verified, all, search <id>…"
                     spellcheck="false"
+                    autocomplete="off"
                 >
             </form>
             <div class="terminal-chips">
@@ -68,58 +69,58 @@
             <div id="terminalOutput" class="terminal-output" aria-live="polite"></div>
         </section>
 
-        <!-- Verification Pipeline Trace (beautifului.dev / mdxcn.dev inspired) -->
+        <!-- Verification Pipeline Trace -->
         <div class="trace-bar" role="region" aria-label="Green attestation verification pipeline">
             <div class="trace-steps">
-                <span>● <strong>1. EAC / REC Issuance</strong></span>
-                <span class="trace-sep">→</span>
-                <span>● <strong>2. M-of-N ML-DSA Oracle Quorum</strong></span>
-                <span class="trace-sep">→</span>
-                <span>● <strong>3. Nullifier Replay Guard</strong></span>
-                <span class="trace-sep">→</span>
-                <span>● <strong>4. Voluntary Offset Retirement (0% Tax)</strong></span>
+                <span><strong>1.</strong> EAC / REC issuance</span>
+                <span class="trace-sep" aria-hidden="true">→</span>
+                <span><strong>2.</strong> M-of-N ML-DSA oracle quorum</span>
+                <span class="trace-sep" aria-hidden="true">→</span>
+                <span><strong>3.</strong> Nullifier replay guard</span>
+                <span class="trace-sep" aria-hidden="true">→</span>
+                <span><strong>4.</strong> Voluntary offset retirement</span>
             </div>
-            <span class="pill pill--cyan">Specs: GreenOracleRegistry.tla ✓</span>
+            <span class="pill pill--emerald">0% protocol tax</span>
         </div>
 
         <pre id="debugPanel" aria-live="polite"></pre>
 
         <!-- KPI Summary Grid -->
-        <section class="grid-4" aria-label="Key Environmental Metrics">
+        <section class="grid-4" aria-label="Key environmental metrics">
             <article class="card">
                 <div class="kpi-label">
-                    <span>Energy Consumed</span>
-                    <span class="pill pill--cyan">GRID</span>
+                    <span>Energy consumed</span>
+                    <span class="pill">Grid</span>
                 </div>
-                <div class="kpi-value" id="total-energy">0 MWh</div>
-                <div class="kpi-delta"><span id="energy-change">0%</span> vs last week</div>
+                <div class="kpi-value" id="total-energy">—</div>
+                <div class="kpi-delta"><span id="energy-change">—</span> vs last week</div>
             </article>
 
             <article class="card">
                 <div class="kpi-label">
-                    <span>Renewable Hashrate</span>
-                    <span class="pill pill--emerald">GREEN</span>
+                    <span>Renewable hashrate</span>
+                    <span class="pill pill--emerald">Verified</span>
                 </div>
-                <div class="kpi-value" id="renewable-percentage">0%</div>
-                <div class="kpi-delta"><span id="renewable-change">0%</span> vs last week</div>
+                <div class="kpi-value" id="renewable-percentage">—</div>
+                <div class="kpi-delta"><span id="renewable-change">—</span> vs last week</div>
             </article>
 
             <article class="card">
                 <div class="kpi-label">
-                    <span>Carbon Emissions</span>
-                    <span class="pill pill--amber">CO2E</span>
+                    <span>Carbon emissions</span>
+                    <span class="pill pill--accent">CO₂e</span>
                 </div>
-                <div class="kpi-value" id="total-emissions">0 tCO2e</div>
-                <div class="kpi-delta"><span id="emissions-change">0%</span> vs last week</div>
+                <div class="kpi-value" id="total-emissions">—</div>
+                <div class="kpi-delta"><span id="emissions-change">—</span> vs last week</div>
             </article>
 
             <article class="card">
                 <div class="kpi-label">
-                    <span>Voluntary Offsets</span>
+                    <span>Voluntary offsets</span>
                     <span class="pill">NOVA</span>
                 </div>
-                <div class="kpi-value" id="treasury-balance">0 NOVA</div>
-                <div class="kpi-delta"><span id="treasury-change">0%</span> vs last week</div>
+                <div class="kpi-value" id="treasury-balance">—</div>
+                <div class="kpi-delta"><span id="treasury-change">—</span> vs last week</div>
             </article>
         </section>
 
@@ -127,7 +128,7 @@
         <section class="grid-2">
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Emissions Over Time</h2>
+                    <h2 class="card-title">Emissions over time</h2>
                     <div class="seg-tabs" role="tablist">
                         <button type="button" id="dailyTab" class="seg-tab active">Daily</button>
                         <button type="button" id="weeklyTab" class="seg-tab">Weekly</button>
@@ -141,8 +142,8 @@
 
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Treasury Asset Allocation</h2>
-                    <span class="pill mono">POLICY SPLIT</span>
+                    <h2 class="card-title">Voluntary pool allocation</h2>
+                    <span class="pill">Policy split</span>
                 </div>
                 <div class="chart-box">
                     <canvas id="treasury-chart"></canvas>
@@ -153,9 +154,9 @@
         <!-- Miners Table -->
         <section class="card">
             <div class="card-header">
-                <h2 class="card-title">Registered Green Miners</h2>
+                <h2 class="card-title">Registered green miners</h2>
                 <div class="controls">
-                    <input id="minerSearch" class="filter-input" type="search" placeholder="Search miner, hardware, source...">
+                    <input id="minerSearch" class="filter-input" type="search" spellcheck="false" autocomplete="off" placeholder="Search miner, hardware, source…">
                     <label class="toggle-label">
                         <input type="checkbox" id="show-verified-only">
                         Verified only
@@ -168,11 +169,11 @@
                         <tr>
                             <th>Miner ID</th>
                             <th>Hardware</th>
-                            <th>Energy Source</th>
+                            <th>Energy source</th>
                             <th>Renewable %</th>
                             <th>Footprint</th>
                             <th>Verification</th>
-                            <th>Fee Discount</th>
+                            <th>Fee discount</th>
                         </tr>
                     </thead>
                     <tbody id="miners-table-body"></tbody>
@@ -184,8 +185,8 @@
         <section class="grid-2">
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Hardware Distribution</h2>
-                    <span class="pill mono">J/TH EFFICIENCY</span>
+                    <h2 class="card-title">Hardware distribution</h2>
+                    <span class="pill mono">J/TH efficiency</span>
                 </div>
                 <div class="chart-box">
                     <canvas id="hardware-chart"></canvas>
@@ -194,8 +195,8 @@
 
             <article class="card">
                 <div class="card-header">
-                    <h2 class="card-title">Energy Sources Mix</h2>
-                    <span class="pill mono">GENERATION</span>
+                    <h2 class="card-title">Energy sources mix</h2>
+                    <span class="pill">Generation</span>
                 </div>
                 <div class="chart-box">
                     <canvas id="energy-chart"></canvas>
@@ -203,11 +204,11 @@
             </article>
         </section>
 
-        <!-- Treasury Allocations -->
+        <!-- Pool Allocations -->
         <section class="card">
             <div class="card-header">
-                <h2 class="card-title">Treasury Allocations</h2>
-                <span class="pill pill--emerald mono">100% ON-CHAIN ACCOUNTED</span>
+                <h2 class="card-title">Voluntary pool allocations</h2>
+                <span class="pill pill--emerald">On-chain accounted</span>
             </div>
 
             <div class="alloc-row">
@@ -222,7 +223,7 @@
 
             <div class="alloc-row">
                 <div class="alloc-head">
-                    <span>Carbon Offsets (Verified Retirement)</span>
+                    <span>Carbon offsets (verified retirement)</span>
                     <span class="mono" id="offset-label">15%</span>
                 </div>
                 <div class="progress-track">
@@ -232,7 +233,7 @@
 
             <div class="alloc-row">
                 <div class="alloc-head">
-                    <span>Research &amp; Clean Energy R&amp;D</span>
+                    <span>Clean-energy research &amp; telemetry</span>
                     <span class="mono" id="research-label">5%</span>
                 </div>
                 <div class="progress-track">
@@ -242,7 +243,7 @@
 
             <div class="alloc-row">
                 <div class="alloc-head">
-                    <span>Community Sustainability Grants</span>
+                    <span>Community sustainability grants</span>
                     <span class="mono" id="community-label">5%</span>
                 </div>
                 <div class="progress-track">
@@ -253,7 +254,7 @@
     </main>
 
     <footer class="footer">
-        Supernova Blockchain · Carbon-Negative Proof-of-Work Environmental Telemetry Console
+        Supernova Blockchain · Environmental Telemetry Console
     </footer>
 
     <div id="error-message" role="alert" aria-live="assertive">
