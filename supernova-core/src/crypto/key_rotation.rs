@@ -658,12 +658,13 @@ impl KeyRotationManager {
                 }
             }
 
-            // Try previous keys during grace period (never verify Revoked keys)
+            // Try previous keys during grace period (never verify Revoked keys).
+            // Check `prev_metadata.grace_period_end_height` (active keys have `None` per KeyRotation.tla).
             let current_height = self.get_current_height()?;
             for (prev_keypair, prev_metadata) in &key.previous_keys {
                 if prev_metadata.state == KeyState::GracePeriod {
                     // Check if still in grace period
-                    if let Some(grace_end) = key.metadata.grace_period_end_height {
+                    if let Some(grace_end) = prev_metadata.grace_period_end_height {
                         if current_height <= grace_end {
                             if prev_keypair.verify(message, signature).unwrap_or(false) {
                                 debug!(
@@ -692,7 +693,7 @@ impl KeyRotationManager {
                         return Err(KeyRotationError::GracePeriodExpired(hex::encode(key_id)));
                     }
                     let current_height = self.get_current_height()?;
-                    if let Some(grace_end) = managed_key.metadata.grace_period_end_height {
+                    if let Some(grace_end) = prev_metadata.grace_period_end_height {
                         if current_height <= grace_end {
                             if prev_keypair.verify(message, signature).unwrap_or(false) {
                                 debug!(
@@ -704,6 +705,8 @@ impl KeyRotationManager {
                         } else {
                             return Err(KeyRotationError::GracePeriodExpired(hex::encode(key_id)));
                         }
+                    } else {
+                        return Err(KeyRotationError::GracePeriodExpired(hex::encode(key_id)));
                     }
                 }
             }

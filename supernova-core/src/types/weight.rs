@@ -18,17 +18,17 @@ impl Weight {
 
     /// Create weight from virtual bytes (vbytes)
     pub const fn from_vb(vbytes: u64) -> Self {
-        Self(vbytes * 4)
+        Self(vbytes.saturating_mul(4))
     }
 
     /// Convert to virtual bytes (vbytes)
     pub const fn to_vb(&self) -> u64 {
-        (self.0 + 3) / 4 // Round up
+        self.0.saturating_add(3) / 4 // Round up without overflow
     }
 
-    /// Add two weights
+    /// Add two weights (saturating)
     pub const fn add(&self, other: Weight) -> Self {
-        Self(self.0 + other.0)
+        Self(self.0.saturating_add(other.0))
     }
 
     /// Subtract weight (saturating)
@@ -47,7 +47,7 @@ impl std::ops::Add for Weight {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
-        Self(self.0 + rhs.0)
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 
@@ -55,7 +55,7 @@ impl std::ops::Sub for Weight {
     type Output = Self;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        Self(self.0 - rhs.0)
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 
@@ -83,7 +83,11 @@ impl WeightCalculator {
     /// Calculate BIP-141 / SegWit-style transaction weight from base (non-witness)
     /// byte length and witness byte length: `base_bytes * 4 + witness_bytes`.
     pub const fn from_base_and_witness(base_bytes: usize, witness_bytes: usize) -> Weight {
-        Weight::new((base_bytes as u64) * WITNESS_SCALE_FACTOR + (witness_bytes as u64))
+        Weight::new(
+            (base_bytes as u64)
+                .saturating_mul(WITNESS_SCALE_FACTOR)
+                .saturating_add(witness_bytes as u64),
+        )
     }
 
     /// Calculate weight for a NIST FIPS 204 ML-DSA-65 (`v0`) witness input.

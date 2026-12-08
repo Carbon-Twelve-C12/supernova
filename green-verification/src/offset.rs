@@ -32,6 +32,9 @@ pub struct OffsetRetirement {
     pub quorum_sig: Vec<OracleSig>,
     /// Height at which the retirement was recorded.
     pub height: u64,
+    /// Epoch whose committee produced `quorum_sig` (epoch-bound attestation).
+    #[serde(default)]
+    pub committee_epoch: u64,
 }
 
 impl OffsetRetirement {
@@ -43,6 +46,7 @@ impl OffsetRetirement {
         h.update(self.serial);
         h.update(self.tonnes_co2_milli.to_le_bytes());
         h.update(self.height.to_le_bytes());
+        h.update(self.committee_epoch.to_le_bytes());
         h.finalize().into()
     }
 
@@ -59,21 +63,40 @@ impl OffsetRetirement {
         committee: &Committee,
         nullifier: &mut NullifierSet,
     ) -> Result<(), GreenError> {
+        // Epoch binding: reject retirements signed for a different committee epoch.
+        if self.committee_epoch != committee.epoch {
+            return Err(GreenError::CommitteeEpochMismatch {
+                attestation: self.committee_epoch,
+                committee: committee.epoch,
+            });
+        }
+
+        // Reject degenerate zero-threshold committees.
+        if committee.threshold_m == 0 {
+            return Err(GreenError::QuorumNotMet { have: 0, need: 1 });
+        }
+
         // Reject an already-retired serial before doing crypto work.
         if nullifier.contains_offset(&self.serial) {
             return Err(GreenError::OffsetSerialAlreadyUsed);
         }
 
+        // Bound signature count to committee size before ML-DSA verification (anti-DoS).
+        if self.quorum_sig.len() > committee.size() {
+            return Err(GreenError::DuplicateSigner);
+        }
+
         let digest = self.digest();
         let mut valid_signers: HashSet<OracleId> = HashSet::new();
         for osig in &self.quorum_sig {
+            if !valid_signers.insert(osig.oracle_id) {
+                return Err(GreenError::DuplicateSigner);
+            }
             let pubkey = committee
                 .public_key_for(&osig.oracle_id)
                 .ok_or(GreenError::UnknownOracleKey)?;
             match pubkey.verify(&digest, &osig.sig) {
-                Ok(true) => {
-                    valid_signers.insert(osig.oracle_id);
-                }
+                Ok(true) => {}
                 Ok(false) => return Err(GreenError::InvalidSignature),
                 Err(e) => return Err(GreenError::Quantum(e)),
             }
@@ -202,6 +225,7 @@ mod tests {
             tonnes_co2_milli: 100,
             quorum_sig: Vec::new(),
             height: 10,
+            committee_epoch: 0,
         };
         assert_eq!(
             retirement.verify(&committee, &mut nullifier),

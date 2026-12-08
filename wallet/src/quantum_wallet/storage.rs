@@ -2,7 +2,7 @@
 // Persists wallet data securely with AES-256-GCM encryption
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, OsRng},
+    aead::{Aead, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
@@ -68,10 +68,34 @@ pub struct WalletMetadata {
 }
 
 impl WalletStorage {
-    /// Open wallet storage
+    /// Open wallet storage with restricted directory permissions (`0o700` on Unix).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
-        let db = sled::open(path)
+        let path_ref = path.as_ref();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !path_ref.exists() {
+                std::fs::create_dir_all(path_ref)?;
+            }
+            std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let db = sled::open(path_ref)
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = std::fs::read_dir(path_ref) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
         
         // Load or generate salt
         let salt = match db.get(b"__salt__")
@@ -83,6 +107,8 @@ impl WalletStorage {
                 let salt = SaltString::generate(&mut OsRng);
                 let salt_str = salt.as_str();
                 db.insert(b"__salt__", salt_str.as_bytes())
+                    .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+                db.flush()
                     .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
                 salt_str.as_bytes().to_vec()
             }
@@ -153,8 +179,16 @@ impl WalletStorage {
                 ));
             }
             let nonce = Nonce::from_slice(&encrypted.nonce);
+            // Verify with AAD bound to CANARY_KEY; fall back to legacy empty-AAD canary for migration.
             let plaintext = candidate_cipher
-                .decrypt(nonce, encrypted.ciphertext.as_ref())
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: encrypted.ciphertext.as_ref(),
+                        aad: CANARY_KEY,
+                    },
+                )
+                .or_else(|_| candidate_cipher.decrypt(nonce, encrypted.ciphertext.as_ref()))
                 .map_err(|_| {
                     StorageError::DecryptionError("Invalid wallet passphrase".to_string())
                 })?;
@@ -165,12 +199,25 @@ impl WalletStorage {
             }
             self.cipher = Some(candidate_cipher);
         } else {
-            // First unlock of a new wallet DB: persist encrypted canary.
+            // SECURITY (W3-01): Refuse to mint a fresh canary on a non-empty wallet DB.
+            // If `__canary__` was deleted or corrupted, allowing a fresh canary would let
+            // any wrong passphrase unlock and overwrite/mix keys under a different AES key.
+            let has_existing_keypairs = self.db.scan_prefix(b"keypair_").next().is_some();
+            if has_existing_keypairs {
+                return Err(StorageError::DecryptionError(
+                    "Wallet canary missing on non-empty database; refusing unlock".to_string(),
+                ));
+            }
+            // First unlock of a new wallet DB: persist AAD-bound encrypted canary durably.
             self.cipher = Some(candidate_cipher);
-            let encrypted_canary = self.encrypt_data(CANARY_PLAINTEXT)?;
+            let encrypted_canary = self.encrypt_data_with_aad(CANARY_PLAINTEXT, CANARY_KEY)?;
             let serialized = bincode::serialize(&encrypted_canary)
                 .map_err(|e| StorageError::SerializationError(e.to_string()))?;
             if let Err(e) = self.db.insert(CANARY_KEY, serialized) {
+                self.cipher = None;
+                return Err(StorageError::DatabaseError(e.to_string()));
+            }
+            if let Err(e) = self.db.flush() {
                 self.cipher = None;
                 return Err(StorageError::DatabaseError(e.to_string()));
             }
@@ -195,17 +242,21 @@ impl WalletStorage {
             return Err(StorageError::EncryptionError("Wallet locked".to_string()));
         }
         
-        // Serialize keypair
-        let data = bincode::serialize(keypair)
+        // Serialize keypair and zeroize the plaintext buffer immediately after encryption
+        let mut data = bincode::serialize(keypair)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
         
-        // Encrypt
-        let encrypted = self.encrypt_data(&data)?;
-        
-        // Store in database
+        // Encrypt with AAD bound to the record key so ciphertexts cannot be swapped across addresses
         let key = format!("keypair_{}", address);
+        let encrypted_res = self.encrypt_data_with_aad(&data, key.as_bytes());
+        data.zeroize();
+        let encrypted = encrypted_res?;
+        
+        // Store in database and flush durably
         self.db.insert(key.as_bytes(), bincode::serialize(&encrypted)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.db.flush()
             .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
         
         Ok(())
@@ -226,12 +277,16 @@ impl WalletStorage {
         let encrypted: EncryptedData = bincode::deserialize(&encrypted_bytes)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
         
-        // Decrypt
-        let data = self.decrypt_data(&encrypted)?;
+        // Decrypt with AAD bound to record key (with legacy empty-AAD fallback)
+        let mut data = self
+            .decrypt_data_with_aad(&encrypted, key.as_bytes())
+            .or_else(|_| self.decrypt_data(&encrypted))?;
         
-        // Deserialize
-        let keypair = bincode::deserialize(&data)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        // Deserialize and immediately zeroize plaintext buffer
+        let keypair_res = bincode::deserialize(&data)
+            .map_err(|e| StorageError::SerializationError(e.to_string()));
+        data.zeroize();
+        let keypair = keypair_res?;
         
         Ok(keypair)
     }
@@ -329,24 +384,19 @@ impl WalletStorage {
     // Helper methods for encryption
     
     fn encrypt_data(&self, data: &[u8]) -> Result<EncryptedData, StorageError> {
+        self.encrypt_data_with_aad(data, b"")
+    }
+
+    fn encrypt_data_with_aad(&self, data: &[u8], aad: &[u8]) -> Result<EncryptedData, StorageError> {
         let cipher = self.cipher.as_ref()
             .ok_or_else(|| StorageError::EncryptionError("Cipher not initialized".to_string()))?;
         
-        // Generate a full 96-bit random nonce.
-        //
-        // SECURITY (audit Critical #4): AES-256-GCM requires a unique nonce per
-        // encryption under a given key. The previous implementation filled only
-        // the low 64 bits of the 96-bit nonce (`next_u64` into `[..8]`, leaving
-        // bytes 8..12 permanently zero), cutting the birthday-collision bound to
-        // ~2^32 encryptions. A repeated GCM nonce is catastrophic — it leaks the
-        // XOR of two plaintexts (here, secret keys) and enables tag forgery. Fill
-        // all 12 bytes directly from the OS CSPRNG instead.
         let mut nonce_array = [0u8; 12];
         aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce_array);
         let nonce = Nonce::from_slice(&nonce_array);
         
-        // Encrypt
-        let ciphertext = cipher.encrypt(nonce, data)
+        let ciphertext = cipher
+            .encrypt(nonce, Payload { msg: data, aad })
             .map_err(|e| StorageError::EncryptionError(e.to_string()))?;
         
         Ok(EncryptedData {
@@ -356,14 +406,13 @@ impl WalletStorage {
     }
     
     fn decrypt_data(&self, encrypted: &EncryptedData) -> Result<Vec<u8>, StorageError> {
+        self.decrypt_data_with_aad(encrypted, b"")
+    }
+
+    fn decrypt_data_with_aad(&self, encrypted: &EncryptedData, aad: &[u8]) -> Result<Vec<u8>, StorageError> {
         let cipher = self.cipher.as_ref()
             .ok_or_else(|| StorageError::DecryptionError("Cipher not initialized".to_string()))?;
         
-        // Reconstruct nonce. The nonce is bincode-deserialized straight from the
-        // on-disk sled database, so a corrupted or hand-edited record can carry a
-        // Vec<u8> of any length. AES-256-GCM requires a 96-bit (12-byte) nonce and
-        // Nonce::from_slice panics on any other length; guard explicitly so
-        // malformed input yields a DecryptionError instead of crashing the process.
         if encrypted.nonce.len() != 12 {
             return Err(StorageError::DecryptionError(
                 "invalid nonce length".to_string(),
@@ -371,8 +420,8 @@ impl WalletStorage {
         }
         let nonce = Nonce::from_slice(&encrypted.nonce);
         
-        // Decrypt
-        let plaintext = cipher.decrypt(nonce, encrypted.ciphertext.as_ref())
+        let plaintext = cipher
+            .decrypt(nonce, Payload { msg: encrypted.ciphertext.as_ref(), aad })
             .map_err(|e| StorageError::DecryptionError(e.to_string()))?;
         
         Ok(plaintext)

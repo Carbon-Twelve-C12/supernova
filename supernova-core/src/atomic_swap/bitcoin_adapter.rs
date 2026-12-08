@@ -43,6 +43,7 @@ impl BitcoinHTLC {
     /// Script structure:
     /// ```
     /// OP_IF
+    ///     OP_SIZE <32> OP_EQUALVERIFY
     ///     OP_SHA256 <hash_of_secret> OP_EQUALVERIFY
     ///     <recipient_pubkey> OP_CHECKSIG
     /// OP_ELSE
@@ -53,7 +54,11 @@ impl BitcoinHTLC {
     pub fn create_redeem_script(&self) -> ScriptBuf {
         ScriptBuilder::new()
             .push_opcode(opcodes::all::OP_IF)
-            // Claim path
+            // Claim path: enforce exact 32-byte preimage length so a Bitcoin claim
+            // cannot reveal an oversized preimage incompatible with Supernova's [u8; 32] HTLC.
+            .push_opcode(opcodes::all::OP_SIZE)
+            .push_int(32)
+            .push_opcode(opcodes::all::OP_EQUALVERIFY)
             .push_opcode(opcodes::all::OP_SHA256)
             .push_slice(&self.hash_lock)
             .push_opcode(opcodes::all::OP_EQUALVERIFY)
@@ -99,7 +104,58 @@ impl BitcoinHTLC {
     }
 }
 
-/// Extract secret from Bitcoin transaction
+/// Extract and cryptographically verify a 32-byte SHA-256 preimage matching
+/// `expected_hash_lock` from a Bitcoin transaction's witness stacks or scriptSigs.
+///
+/// Inspects every 32-byte witness element and every 32-byte scriptSig push across
+/// all inputs and returns the first candidate whose SHA-256 digest equals
+/// `expected_hash_lock`. Never trusts an unverified push position.
+pub fn extract_verified_secret_from_bitcoin_tx(
+    tx: &BitcoinTransaction,
+    expected_hash_lock: &[u8; 32],
+) -> Result<[u8; 32], ExtractionError> {
+    use sha2::{Digest, Sha256};
+
+    for input in &tx.input {
+        for item in input.witness.iter() {
+            if item.len() == 32 {
+                let digest = Sha256::digest(item);
+                if digest.as_slice() == expected_hash_lock {
+                    let mut secret = [0u8; 32];
+                    secret.copy_from_slice(item);
+                    return Ok(secret);
+                }
+            }
+        }
+
+        let instructions: Vec<Instruction> = input
+            .script_sig
+            .instructions()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| ExtractionError::ScriptParseError(e.to_string()))?;
+
+        for instruction in instructions {
+            if let Instruction::PushBytes(data) = instruction {
+                let bytes = data.as_bytes();
+                if bytes.len() == 32 {
+                    let digest = Sha256::digest(bytes);
+                    if digest.as_slice() == expected_hash_lock {
+                        let mut secret = [0u8; 32];
+                        secret.copy_from_slice(bytes);
+                        return Ok(secret);
+                    }
+                }
+            }
+        }
+    }
+
+    Err(ExtractionError::SecretNotFound)
+}
+
+/// Extract secret from Bitcoin transaction.
+///
+/// Prefer [`extract_verified_secret_from_bitcoin_tx`] whenever the expected hashlock
+/// is known so arbitrary 32-byte pushes cannot masquerade as the preimage.
 pub fn extract_secret_from_bitcoin_tx(
     tx: &BitcoinTransaction,
 ) -> Result<[u8; 32], ExtractionError> {

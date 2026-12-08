@@ -138,7 +138,8 @@ impl Default for TreasuryConfig {
 
         Self {
             enabled: true,
-            fee_allocation_percentage: 2.0, // 2% of transaction fees
+            // Neutral monetary policy: zero forced transaction-fee diversion by default.
+            fee_allocation_percentage: 0.0,
             allocation: TreasuryAllocation::default(),
             min_purchase_amounts,
             verification_service_url: None,
@@ -249,10 +250,18 @@ impl EnvironmentalTreasury {
             .map_err(|e| TreasuryError::LockPoisoned(format!("Failed to read config.fee_allocation_percentage: {}", e)))?
             .fee_allocation_percentage;
 
-        if allocation_percentage <= 0.0 || allocation_percentage >= 100.0 {
-            return Err(TreasuryError::InvalidAllocationPercentage(
-                format!("Allocation percentage must be between 0 and 100: {}", allocation_percentage)
-            ));
+        if !allocation_percentage.is_finite()
+            || allocation_percentage < 0.0
+            || allocation_percentage >= 100.0
+        {
+            return Err(TreasuryError::InvalidAllocationPercentage(format!(
+                "Allocation percentage must be in [0, 100): {}",
+                allocation_percentage
+            )));
+        }
+
+        if allocation_percentage == 0.0 {
+            return Ok(0);
         }
 
         // SECURITY FIX (P0-003): Use safe conversion to prevent overflow
@@ -1012,10 +1021,17 @@ mod tests {
 
     #[test]
     fn test_process_transaction_fees() {
-        let treasury = EnvironmentalTreasury::default();
+        // Default config has 0% allocation (neutral monetary policy)
+        let default_treasury = EnvironmentalTreasury::default();
+        assert_eq!(default_treasury.process_transaction_fees(1000).unwrap(), 0);
+        assert_eq!(default_treasury.get_balance(None), 0);
+
+        // Explicit 2% opt-in allocation
+        let mut config = TreasuryConfig::default();
+        config.fee_allocation_percentage = 2.0;
+        let treasury = EnvironmentalTreasury::new(config);
         let total_fees = 1000;
 
-        // Default config has 2% allocation
         let allocated = treasury.process_transaction_fees(total_fees).unwrap();
         assert_eq!(allocated, 20); // 2% of 1000 = 20
         assert_eq!(treasury.get_balance(None), 20);
@@ -1063,6 +1079,8 @@ mod tests {
     fn test_distribution_overflow_protection() {
         let mut config = TreasuryConfig::default();
         config.enabled = true;
+        config.fee_allocation_percentage = 2.0;
+        config.fee_allocation_percentage = 2.0;
         config.allocation = TreasuryAllocation {
             rec_percentage: 25.0,
             offset_percentage: 25.0,
@@ -1082,6 +1100,7 @@ mod tests {
         // Test with percentages that would overflow
         let mut overflow_config = TreasuryConfig::default();
         overflow_config.enabled = true;
+        overflow_config.fee_allocation_percentage = 2.0;
         overflow_config.allocation = TreasuryAllocation {
             rec_percentage: u64::MAX as f64,
             offset_percentage: 0.0,
@@ -1102,6 +1121,7 @@ mod tests {
     fn test_distribution_percentage_validation() {
         let mut config = TreasuryConfig::default();
         config.enabled = true;
+        config.fee_allocation_percentage = 2.0;
         
         // Test with percentages exceeding 100%
         config.allocation = TreasuryAllocation {
@@ -1120,6 +1140,7 @@ mod tests {
         // Test with negative percentages
         let mut neg_config = TreasuryConfig::default();
         neg_config.enabled = true;
+        neg_config.fee_allocation_percentage = 2.0;
         neg_config.allocation = TreasuryAllocation {
             rec_percentage: -10.0, // Negative
             offset_percentage: 50.0,
@@ -1136,6 +1157,7 @@ mod tests {
         // Test with valid percentages (< 100%)
         let mut valid_config = TreasuryConfig::default();
         valid_config.enabled = true;
+        valid_config.fee_allocation_percentage = 2.0;
         valid_config.allocation = TreasuryAllocation {
             rec_percentage: 40.0,
             offset_percentage: 30.0,
@@ -1155,6 +1177,8 @@ mod tests {
     fn test_large_balance_distribution() {
         let mut config = TreasuryConfig::default();
         config.enabled = true;
+        config.fee_allocation_percentage = 2.0;
+        config.fee_allocation_percentage = 2.0;
         config.allocation = TreasuryAllocation {
             rec_percentage: 25.0,
             offset_percentage: 25.0,
@@ -1193,6 +1217,8 @@ mod tests {
     fn test_distribution_rounding_errors() {
         let mut config = TreasuryConfig::default();
         config.enabled = true;
+        config.fee_allocation_percentage = 2.0;
+        config.fee_allocation_percentage = 2.0;
         config.allocation = TreasuryAllocation {
             rec_percentage: 33.333, // Will cause rounding
             offset_percentage: 33.333,
@@ -1222,6 +1248,8 @@ mod tests {
     fn test_partial_distribution_overflow() {
         let mut config = TreasuryConfig::default();
         config.enabled = true;
+        config.fee_allocation_percentage = 2.0;
+        config.fee_allocation_percentage = 2.0;
         config.allocation = TreasuryAllocation {
             rec_percentage: 50.0,
             offset_percentage: 50.0,

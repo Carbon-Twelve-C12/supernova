@@ -71,9 +71,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$FETCH_BTC" -eq 1 ]]; then
-  echo "Fetching live Bitcoin mainnet tip anchor from mempool.space..."
-  BTC_HEIGHT="$(curl -fsSL https://mempool.space/api/blocks/tip/height)"
-  BTC_HASH="$(curl -fsSL https://mempool.space/api/blocks/tip/hash)"
+  echo "Fetching deterministic Bitcoin mainnet tip anchor from 2 independent HTTPS sources..."
+  CURL_OPTS=(--fail --silent --show-error --proto "=https" --tlsv1.2 --connect-timeout 10 --max-time 20)
+  BTC_HEIGHT="$(curl "${CURL_OPTS[@]}" "https://mempool.space/api/blocks/tip/height")"
+  if ! [[ "$BTC_HEIGHT" =~ ^[0-9]+$ ]]; then
+    echo "Error: Invalid tip height from mempool.space: '$BTC_HEIGHT'" >&2
+    exit 2
+  fi
+  HASH_MEMPOOL="$(curl "${CURL_OPTS[@]}" "https://mempool.space/api/block-height/${BTC_HEIGHT}")"
+  HASH_BLOCKSTREAM="$(curl "${CURL_OPTS[@]}" "https://blockstream.info/api/block-height/${BTC_HEIGHT}")"
+  if [[ "$HASH_MEMPOOL" != "$HASH_BLOCKSTREAM" ]]; then
+    echo "Error: Bitcoin anchor mismatch at height ${BTC_HEIGHT}!" >&2
+    echo "  mempool.space    : ${HASH_MEMPOOL}" >&2
+    echo "  blockstream.info : ${HASH_BLOCKSTREAM}" >&2
+    exit 1
+  fi
+  BTC_HASH="$HASH_MEMPOOL"
+  echo "✓ Verified BTC#${BTC_HEIGHT} (${BTC_HASH}) matches across mempool.space and blockstream.info."
 fi
 
 if [[ -z "$BTC_HEIGHT" || -z "$BTC_HASH" ]]; then

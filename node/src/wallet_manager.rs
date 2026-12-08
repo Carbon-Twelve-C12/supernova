@@ -324,6 +324,7 @@ impl WalletManager {
                             spendable: true,
                             solvable: true,
                             label: None,
+                            is_coinbase: tx.is_coinbase(),
                         };
                         
                         // Add UTXO to index
@@ -407,13 +408,28 @@ impl WalletManager {
     ) -> Result<[u8; 32], WalletManagerError> {
         let txid = transaction.hash();
         
-        // Calculate transaction size and fee rate
+        // Compute real fee rate (attonovas per SegWit vbyte) from actual inputs & outputs
         let tx_size = bincode::serialize(&transaction)
             .map_err(|e| WalletManagerError::TransactionError(format!("Serialization error: {}", e)))?
             .len();
-        
-        // Estimate fee rate (simplified - in production would be more sophisticated)
-        let fee_rate = 1000; // 1000 attonovas per byte (matches builder config)
+
+        let input_total: Option<u64> = transaction.inputs().iter().try_fold(0u64, |acc, inp| {
+            let prev = self
+                .utxo_index
+                .get_utxo(&inp.prev_tx_hash(), inp.prev_output_index())
+                .ok()?;
+            acc.checked_add(prev.value)
+        });
+        let output_total: u64 = transaction
+            .outputs()
+            .iter()
+            .fold(0u64, |acc, out| acc.saturating_add(out.value()));
+        let vbytes = transaction.vbytes().max(1);
+        let fee_rate = match input_total {
+            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / vbytes,
+            _ => 1000,
+        }
+        .max(1);
         
         tracing::debug!("Submitting transaction {} ({} bytes) to mempool", 
             hex::encode(&txid[..8]), tx_size);

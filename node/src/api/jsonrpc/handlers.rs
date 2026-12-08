@@ -1984,20 +1984,28 @@ async fn send_to_address(
         data: None,
     })?;
 
-    // Convert amount to attonovas
-    if amount_nova <= 0.0 {
+    // Validate finite positive amount within the 42,000,000 NOVA hard supply cap (W3-07)
+    if !amount_nova.is_finite() || amount_nova <= 0.0 || amount_nova > 42_000_000.0 {
         return Err(JsonRpcError {
             code: -3, // Invalid amount
-            message: "Amount must be positive".to_string(),
+            message: "Amount must be a finite positive value within the 42,000,000 NOVA cap".to_string(),
+            data: None,
+        });
+    }
+
+    let amount_attonovas = (amount_nova * 100_000_000.0).round() as u64;
+    if amount_attonovas == 0 {
+        return Err(JsonRpcError {
+            code: -3,
+            message: "Amount is below minimum 1 attonova precision".to_string(),
             data: None,
         });
     }
     
-    let amount_attonovas = (amount_nova * 100_000_000.0) as u64;
-    
-    // Get wallet manager
+    // Acquire write lock across coin selection -> broadcast to serialize concurrent
+    // `sendtoaddress` RPC calls and prevent double-spending identical UTXOs (W3-01).
     let wallet_manager = node.wallet_manager();
-    let wallet = wallet_manager.read()
+    let wallet = wallet_manager.write()
         .map_err(|_| JsonRpcError {
             code: -13,
             message: "Wallet lock poisoned".to_string(),
@@ -2012,9 +2020,14 @@ async fn send_to_address(
             data: None,
         })?;
     
-    // Estimate fee for 1 input, 2 outputs (payment + change)
-    use wallet::quantum_wallet::TransactionBuilder;
-    let estimated_fee = TransactionBuilder::estimate_transaction_size(1, 2) as u64 * 1000; // 1000 attonovas/byte
+    // Estimate fee using SegWit vbytes for default ML-DSA-87 (1 input, 2 outputs)
+    use wallet::quantum_wallet::{KeyScheme, TransactionBuilder};
+    let estimated_fee = TransactionBuilder::estimate_transaction_vbytes_for_scheme(
+        1,
+        2,
+        KeyScheme::default(),
+    ) as u64
+        * 1000; // 1000 attonovas/vbyte
     
     let total_needed = amount_attonovas.checked_add(estimated_fee)
         .ok_or_else(|| JsonRpcError {

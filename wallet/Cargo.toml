@@ -15,7 +15,7 @@ sha3 = "0.10"
 rand = "0.8"
 bech32 = "0.9"
 zeroize = "1.6"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 
 # Legacy cryptography (will be deprecated)

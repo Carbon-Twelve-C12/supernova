@@ -23,24 +23,28 @@ impl DifficultyTarget {
         let mantissa = bits & 0x00FFFFFF;
 
         let mut target = [0u8; 32];
+        if exponent == 0 || mantissa == 0 {
+            return target;
+        }
+        if exponent > 32 {
+            return [0xFF; 32];
+        }
+
         if exponent <= 3 {
-            let shift = 8 * (3 - exponent);
-            target[29] = (mantissa >> shift) as u8;
-            if exponent >= 1 {
-                target[30] = (mantissa >> (shift - 8)) as u8;
-            }
-            if exponent >= 2 {
-                target[31] = (mantissa >> (shift - 16)) as u8;
+            let shifted = mantissa >> (8 * (3 - exponent));
+            for i in 0..exponent {
+                target[31 - i] = ((shifted >> (8 * i)) & 0xFF) as u8;
             }
         } else {
-            let byte_offset = exponent - 3;
-            if byte_offset < 29 {
-                target[32 - byte_offset - 1] = (mantissa >> 16) as u8;
-                if byte_offset < 30 {
-                    target[32 - byte_offset] = (mantissa >> 8) as u8;
-                }
-                if byte_offset < 31 {
-                    target[32 - byte_offset + 1] = mantissa as u8;
+            let start = 32 - exponent;
+            let bytes = [
+                ((mantissa >> 16) & 0xFF) as u8,
+                ((mantissa >> 8) & 0xFF) as u8,
+                (mantissa & 0xFF) as u8,
+            ];
+            for (offset, byte) in bytes.iter().enumerate() {
+                if let Some(slot) = target.get_mut(start + offset) {
+                    *slot = *byte;
                 }
             }
         }

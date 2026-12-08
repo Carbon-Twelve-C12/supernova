@@ -28,22 +28,46 @@ pub struct WalletManager {
     wallet_dir: PathBuf,
 }
 
+/// Validate wallet name strictly to prevent path traversal (`../../`) attacks.
+fn validate_wallet_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!(
+            "Invalid wallet name '{}': must be 1–64 ASCII alphanumeric, '_' or '-' characters",
+            name
+        );
+    }
+    Ok(())
+}
+
 impl WalletManager {
     pub fn new(wallet_dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&wallet_dir).context("Failed to create wallet directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o700))
+                .context("Failed to set 0700 permissions on wallet directory")?;
+        }
 
         Ok(Self { wallet_dir })
     }
 
-    /// Create a new wallet with a random mnemonic
+    /// Create a new wallet with a 256-bit (24-word) mnemonic
     pub fn create_wallet(&self, name: &str, network_str: &str) -> Result<Wallet> {
-        // Generate random entropy for mnemonic
-        let mut entropy = [0u8; 16]; // 128 bits for 12 words
+        validate_wallet_name(name)?;
+        // Generate 256-bit OS entropy for a 24-word BIP39 mnemonic
+        let mut entropy = [0u8; 32];
         getrandom::getrandom(&mut entropy)
             .map_err(|e| anyhow::anyhow!("Failed to generate random entropy: {}", e))?;
 
         let mnemonic = Mnemonic::from_entropy(&entropy)
             .map_err(|e| anyhow::anyhow!("Failed to generate mnemonic: {}", e))?;
+        entropy.fill(0);
 
         let wallet = Wallet {
             name: name.to_string(),
@@ -63,6 +87,7 @@ impl WalletManager {
         mnemonic_str: &str,
         network_str: &str,
     ) -> Result<Wallet> {
+        validate_wallet_name(name)?;
         // Validate mnemonic
         let mnemonic = Mnemonic::parse(mnemonic_str)
             .map_err(|e| anyhow::anyhow!("Invalid mnemonic: {}", e))?;
@@ -141,7 +166,7 @@ impl WalletManager {
 
     /// Load a wallet by name
     pub fn load_wallet(&self, name: &str) -> Result<Wallet> {
-        let path = self.wallet_path(name);
+        let path = self.wallet_path(name)?;
         let contents = fs::read_to_string(&path).context("Failed to read wallet file")?;
 
         let wallet: Wallet =
@@ -150,20 +175,39 @@ impl WalletManager {
         Ok(wallet)
     }
 
-    /// Save a wallet
+    /// Save a wallet with restricted file permissions (`0o600` on Unix)
     fn save_wallet(&self, wallet: &Wallet) -> Result<()> {
-        let path = self.wallet_path(&wallet.name);
+        let path = self.wallet_path(&wallet.name)?;
         let contents =
             serde_json::to_string_pretty(wallet).context("Failed to serialize wallet")?;
 
-        fs::write(&path, contents).context("Failed to write wallet file")?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .context("Failed to open wallet file")?;
+            file.write_all(contents.as_bytes())
+                .context("Failed to write wallet file")?;
+            file.sync_all().context("Failed to flush wallet file")?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, contents).context("Failed to write wallet file")?;
+        }
 
         Ok(())
     }
 
-    /// Get the path for a wallet file
-    fn wallet_path(&self, name: &str) -> PathBuf {
-        self.wallet_dir.join(format!("{}.json", name))
+    /// Get the validated path for a wallet file (rejects traversal)
+    fn wallet_path(&self, name: &str) -> Result<PathBuf> {
+        validate_wallet_name(name)?;
+        Ok(self.wallet_dir.join(format!("{}.json", name)))
     }
 
     /// Export wallet private keys (dangerous!)

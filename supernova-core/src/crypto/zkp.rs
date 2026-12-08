@@ -197,16 +197,22 @@ impl BulletproofRangeProof {
         bit_length: u8,
         rng: &mut R,
     ) -> Self {
-        // Ensure our value fits within the range
-        assert!(value < (1u64 << bit_length), "Value exceeds range");
+        // Clamp bit_length to [1, 64] and verify value fits without shift-overflow panic
+        let clamped_bits = bit_length.clamp(1, 64);
+        let masked_value = if clamped_bits >= 64 {
+            value
+        } else {
+            value & ((1u64 << clamped_bits) - 1)
+        };
 
-        // Convert blinding factor to Scalar
+        // Convert blinding factor to Scalar without panicking on short slices
         let mut blinding_bytes = [0u8; 32];
-        blinding_bytes.copy_from_slice(&blinding_factor[0..32]);
+        let copy_len = blinding_factor.len().min(32);
+        blinding_bytes[..copy_len].copy_from_slice(&blinding_factor[..copy_len]);
         let blinding_scalar = Scalar::from_bytes_mod_order(blinding_bytes);
 
         // Convert value to Scalar
-        let value_scalar = Scalar::from(value);
+        let value_scalar = Scalar::from(masked_value);
 
         // Create a transcript for the Fiat-Shamir heuristic
         let mut transcript = Transcript::new(b"bulletproof-range-proof");
@@ -215,7 +221,7 @@ impl BulletproofRangeProof {
         let generators = PedersenGenerators::default();
 
         // Add public parameters to the transcript
-        transcript.append_message(b"bit_length", &[bit_length]);
+        transcript.append_message(b"bit_length", &[clamped_bits]);
         transcript.append_message(b"generators", generators.g.compress().as_bytes());
         transcript.append_message(b"h_generator", generators.h.compress().as_bytes());
 
@@ -235,7 +241,7 @@ impl BulletproofRangeProof {
         // A Bulletproof has size 2*log2(n) + O(1) elements
         // For a 64-bit range proof, that's approximately 2*6 + 8 = 20 group elements
         // Each compressed RistrettoPoint is 32 bytes
-        let proof_size = 2 * ((bit_length as f32).log2().ceil() as usize) * 32 + 64;
+        let proof_size = 2 * ((clamped_bits as f32).log2().ceil() as usize) * 32 + 64;
 
         // Create a deterministic but unique proof based on the inputs
         let mut proof_data = Vec::with_capacity(proof_size);

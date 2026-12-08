@@ -56,7 +56,14 @@ pub struct Utxo {
     
     /// Optional label
     pub label: Option<String>,
+
+    /// Whether this output originated from a coinbase transaction (requires 100-block maturity)
+    #[serde(default)]
+    pub is_coinbase: bool,
 }
+
+/// Consensus coinbase maturity threshold (100 confirmations).
+pub const COINBASE_MATURITY: u64 = 100;
 
 impl Utxo {
     /// Get outpoint as string
@@ -67,6 +74,12 @@ impl Utxo {
     /// Calculate value in NOVA (with 8 decimal places)
     pub fn value_nova(&self) -> f64 {
         self.value as f64 / 100_000_000.0
+    }
+
+    /// Returns true if this UTXO is mature enough to be spent (always true for
+    /// non-coinbase outputs; requires `confirmations >= 100` for coinbase outputs).
+    pub fn is_mature(&self) -> bool {
+        !self.is_coinbase || self.confirmations >= COINBASE_MATURITY
     }
 }
 
@@ -221,19 +234,18 @@ impl UtxoIndex {
             .collect())
     }
     
-    /// Calculate total balance for address
+    /// Calculate total spendable mature balance for address
     pub fn get_balance(&self, address: &str, min_confirmations: u64) -> Result<u64, UtxoError> {
         let utxos = self.get_utxos_for_address(address)?;
         
         let balance = utxos.iter()
-            .filter(|u| u.confirmations >= min_confirmations && u.spendable)
-            .map(|u| u.value)
-            .sum();
+            .filter(|u| u.confirmations >= min_confirmations && u.spendable && u.is_mature())
+            .fold(0u64, |acc, u| acc.saturating_add(u.value));
         
         Ok(balance)
     }
     
-    /// Calculate balance for multiple addresses
+    /// Calculate mature spendable balance for multiple addresses
     pub fn get_total_balance(
         &self,
         addresses: &[String],
@@ -246,7 +258,7 @@ impl UtxoIndex {
             let utxos = self.get_utxos_for_address(address)?;
             
             for utxo in utxos {
-                if utxo.confirmations >= min_confirmations {
+                if utxo.confirmations >= min_confirmations && utxo.is_mature() {
                     if include_watch_only || utxo.solvable {
                         total = total.saturating_add(utxo.value);
                     }
@@ -271,11 +283,14 @@ impl UtxoIndex {
         
         match addresses {
             Some(addrs) => {
-                // Filter by specific addresses
+                // Filter by specific addresses (skip immature coinbase outputs)
                 for addr in addrs {
                     if let Some(utxos) = utxos_by_address.get(addr) {
                         for utxo in utxos {
-                            if utxo.confirmations >= min_conf && utxo.confirmations <= max_conf {
+                            if utxo.confirmations >= min_conf
+                                && utxo.confirmations <= max_conf
+                                && utxo.is_mature()
+                            {
                                 result.push(utxo.clone());
                             }
                         }
@@ -283,10 +298,13 @@ impl UtxoIndex {
                 }
             }
             None => {
-                // All addresses
+                // All addresses (skip immature coinbase outputs)
                 for utxos in utxos_by_address.values() {
                     for utxo in utxos {
-                        if utxo.confirmations >= min_conf && utxo.confirmations <= max_conf {
+                        if utxo.confirmations >= min_conf
+                            && utxo.confirmations <= max_conf
+                            && utxo.is_mature()
+                        {
                             result.push(utxo.clone());
                         }
                     }
@@ -459,6 +477,7 @@ mod tests {
             spendable: true,
             solvable: true,
             label: None,
+            is_coinbase: false,
         }
     }
     

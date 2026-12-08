@@ -340,8 +340,11 @@ impl EnvironmentalVerifier {
 
     /// Verify efficiency audit
     fn verify_efficiency_audit(&self, audit: &EfficiencyAudit) -> Result<f64, VerificationError> {
-        // Check if audit is recent (within 90 days)
-        if current_timestamp() - audit.audit_timestamp > 90 * 24 * 3600 {
+        // Check if audit is recent (within 90 days) without underflowing on future timestamps
+        let now = current_timestamp();
+        if audit.audit_timestamp > now.saturating_add(300)
+            || now.saturating_sub(audit.audit_timestamp) > 90 * 24 * 3600
+        {
             return Err(VerificationError::AuditExpired);
         }
 
@@ -429,7 +432,7 @@ pub enum VerificationError {
 fn current_timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs()
 }
 

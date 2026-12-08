@@ -944,6 +944,11 @@ impl OracleRegistry {
             return Err(RegistryError::VotingPeriodEnded);
         }
 
+        // Enforce one-voter-one-vote on slash contest proposals (blocks ballot stuffing)
+        if proposal.contest_votes.iter().any(|v| v.voter_id == voter_id) {
+            return Err(RegistryError::AlreadyVoted { voter_id });
+        }
+
         // Mark as contested
         proposal.contested = true;
 
@@ -1012,6 +1017,12 @@ impl OracleRegistry {
                 // Slash overturned (terminal state, zero stake deducted)
                 proposal.executed = true;
                 proposal.overturned = true;
+                let overturned_oracle_id = proposal.oracle_id.clone();
+                if let Ok(mut oracles) = self.oracles.write() {
+                    if let Some(oracle) = oracles.get_mut(&overturned_oracle_id) {
+                        oracle.pending_slashes.retain(|p| p != proposal_id);
+                    }
+                }
                 info!("Slashing proposal {} overturned by vote", proposal_id);
                 return Ok(0);
             }

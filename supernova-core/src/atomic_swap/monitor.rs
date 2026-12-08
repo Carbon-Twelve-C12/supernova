@@ -3,7 +3,9 @@
 //! This module monitors both Bitcoin and Supernova blockchains for
 //! HTLC-related events and automatically triggers claims when secrets are revealed.
 
-use crate::atomic_swap::bitcoin_adapter::{extract_secret_from_bitcoin_tx, BitcoinRpcClient};
+use crate::atomic_swap::bitcoin_adapter::{
+    extract_secret_from_bitcoin_tx, extract_verified_secret_from_bitcoin_tx, BitcoinRpcClient,
+};
 use crate::atomic_swap::error::MonitorError;
 use crate::atomic_swap::{
     AtomicSwapError, BitcoinHTLCReference, HTLCState, SupernovaHTLC, SwapSession, SwapState,
@@ -371,10 +373,14 @@ impl CrossChainMonitor {
                     }
                     Err(e) => {
                         tracing::error!("Failed to get Bitcoin block height: {:?}", e);
-                        // Fall back to checking active swaps
-                        let swaps = self.active_swaps.read().await;
-                        for (swap_id, swap) in swaps.iter() {
-                            if let Err(e) = self.check_bitcoin_htlc(swap).await {
+                        // Clone active swaps and release read guard before calling check_bitcoin_htlc,
+                        // which may acquire active_swaps.write() via trigger_supernova_claim.
+                        let swaps_snapshot: Vec<([u8; 32], SwapSession)> = {
+                            let swaps = self.active_swaps.read().await;
+                            swaps.iter().map(|(id, s)| (*id, s.clone())).collect()
+                        };
+                        for (swap_id, swap) in swaps_snapshot {
+                            if let Err(e) = self.check_bitcoin_htlc(&swap).await {
                                 log::error!(
                                     "Error checking Bitcoin HTLC for swap {}: {:?}",
                                     hex::encode(swap_id),
@@ -382,7 +388,6 @@ impl CrossChainMonitor {
                                 );
                             }
                         }
-                        drop(swaps);
                     }
                 }
 
@@ -403,10 +408,14 @@ impl CrossChainMonitor {
     /// Monitor Supernova blockchain for events
     async fn monitor_supernova_events(&self) {
         loop {
-            // Check each active swap for Supernova events
-            let swaps = self.active_swaps.read().await;
-            for (swap_id, swap) in swaps.iter() {
-                if let Err(e) = self.check_supernova_htlc(swap).await {
+            // Snapshot active swaps and release read lock before calling check_supernova_htlc,
+            // which may acquire active_swaps.write() inside trigger_supernova_refund.
+            let swaps_snapshot: Vec<([u8; 32], SwapSession)> = {
+                let swaps = self.active_swaps.read().await;
+                swaps.iter().map(|(id, s)| (*id, s.clone())).collect()
+            };
+            for (swap_id, swap) in swaps_snapshot {
+                if let Err(e) = self.check_supernova_htlc(&swap).await {
                     log::error!(
                         "Error checking Supernova HTLC for swap {}: {:?}",
                         hex::encode(swap_id),
@@ -414,7 +423,6 @@ impl CrossChainMonitor {
                     );
                 }
             }
-            drop(swaps);
 
             // Wait before next check
             tokio::time::sleep(tokio::time::Duration::from_secs(self.config.poll_interval)).await;
@@ -455,24 +463,17 @@ impl CrossChainMonitor {
 
     /// Analyze a Bitcoin transaction for swap-related events
     async fn analyze_bitcoin_transaction(&self, tx: &bitcoin::Transaction) -> Option<SwapEvent> {
-        // Try to extract secret from transaction inputs
-        if let Ok(secret) = extract_secret_from_bitcoin_tx(tx) {
-            // Calculate secret hash
-            use sha2::{Digest, Sha256};
-            let secret_hash_bytes = Sha256::digest(&secret);
-            let mut secret_hash = [0u8; 32];
-            secret_hash.copy_from_slice(&secret_hash_bytes);
-
-            // Find which swap this secret belongs to
-            let swaps = self.active_swaps.read().await;
-            for (swap_id, session) in swaps.iter() {
-                if session.nova_htlc.hash_lock.hash_value == secret_hash {
-                    return Some(SwapEvent::SecretRevealed {
-                        swap_id: *swap_id,
-                        secret_hash,
-                        revealed_in_tx: tx.txid().to_string(),
-                    });
-                }
+        // Match verified 32-byte SHA-256 preimage against every active swap's hashlock.
+        let mut swaps = self.active_swaps.write().await;
+        for (swap_id, session) in swaps.iter_mut() {
+            let expected_hash = session.nova_htlc.hash_lock.hash_value;
+            if let Ok(secret) = extract_verified_secret_from_bitcoin_tx(tx, &expected_hash) {
+                session.secret = Some(secret);
+                return Some(SwapEvent::SecretRevealed {
+                    swap_id: *swap_id,
+                    secret_hash: expected_hash,
+                    revealed_in_tx: tx.txid().to_string(),
+                });
             }
         }
 
@@ -487,7 +488,7 @@ impl CrossChainMonitor {
         match &event {
             SwapEvent::SecretRevealed {
                 swap_id,
-                secret_hash: _,
+                secret_hash,
                 revealed_in_tx,
             } => {
                 tracing::info!(
@@ -496,18 +497,39 @@ impl CrossChainMonitor {
                     revealed_in_tx
                 );
 
-                // If auto-claim is enabled, trigger Supernova claim
+                // If auto-claim is enabled, trigger Supernova claim using the verified preimage
                 if self.config.auto_claim {
-                    // Get the swap session and find the secret
-                    let swaps = self.active_swaps.read().await;
-                    if let Some(swap) = swaps.get(swap_id) {
-                        // In a real implementation, we would extract the actual secret from the Bitcoin tx
-                        // For now, we'll use a placeholder
-                        let secret = [0u8; 32]; // This should be extracted from the Bitcoin transaction
-                        let swap_clone = swap.clone();
-                        drop(swaps); // Release the read lock before calling trigger_supernova_claim
+                    let swap_clone = {
+                        let swaps = self.active_swaps.read().await;
+                        swaps.get(swap_id).cloned()
+                    };
+                    if let Some(swap) = swap_clone {
+                        // Retrieve the verified preimage captured by analyze_bitcoin_transaction
+                        // (or already held by the session) and verify it matches the HTLC hashlock.
+                        let secret = swap
+                            .secret
+                            .or(swap.nova_htlc.hash_lock.preimage)
+                            .ok_or_else(|| {
+                                MonitorError::ClaimFailed(format!(
+                                    "Verified preimage unavailable for swap {} (btc tx {})",
+                                    hex::encode(swap_id),
+                                    revealed_in_tx
+                                ))
+                            })?;
+                        if swap.nova_htlc.hash_lock.hash_value != *secret_hash
+                            || !swap
+                                .nova_htlc
+                                .hash_lock
+                                .verify_preimage(&secret)
+                                .unwrap_or(false)
+                        {
+                            return Err(MonitorError::ClaimFailed(format!(
+                                "Revealed secret failed hashlock verification for swap {}",
+                                hex::encode(swap_id)
+                            )));
+                        }
 
-                        self.trigger_supernova_claim(&swap_clone, secret).await?;
+                        self.trigger_supernova_claim(&swap, secret).await?;
                     }
                 }
 
@@ -548,10 +570,11 @@ impl CrossChainMonitor {
                 .await
                 .map_err(|e| MonitorError::BlockStreamError(e.to_string()))?;
 
-            // Check if the HTLC has been claimed
-            // In a real implementation, we'd check if the output has been spent
-            // For now, we'll try to extract a secret from the transaction
-            if let Ok(secret) = extract_secret_from_bitcoin_tx(&tx) {
+            // Extract and cryptographically verify the 32-byte preimage against this swap's hashlock
+            if let Ok(secret) = extract_verified_secret_from_bitcoin_tx(
+                &tx,
+                &swap.nova_htlc.hash_lock.hash_value,
+            ) {
                 // Secret revealed! Trigger Supernova claim if auto-claim is enabled
                 if self.config.auto_claim {
                     self.trigger_supernova_claim(swap, secret).await?;

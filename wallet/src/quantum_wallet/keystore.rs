@@ -14,7 +14,7 @@ use fips204::traits::{
 use fips204::{ml_dsa_65, ml_dsa_87};
 use fips205::slh_dsa_shake_256s;
 use fips205::traits::{
-    KeyGen as SlhDsaKeyGen, SerDes as SlhDsaSerDes, Signer as SlhDsaSigner,
+    SerDes as SlhDsaSerDes, Signer as SlhDsaSigner,
     Verifier as SlhDsaVerifier,
 };
 use rand::rngs::OsRng;
@@ -151,20 +151,8 @@ impl std::fmt::Debug for KeyPair {
     }
 }
 
-/// Expand a 32-byte seed into domain-separated `(sk_seed, sk_prf, pk_seed)` for FIPS 205 SLH-DSA-256s.
-fn expand_slh_dsa_256s_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
-    let derive = |tag: &[u8]| -> [u8; 32] {
-        let mut h = Sha3_512::new();
-        h.update(b"supernova-wallet-fips205-slhdsa-256s-v1");
-        h.update(tag);
-        h.update(seed);
-        let d = h.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&d[..32]);
-        out
-    };
-    (derive(b"sk_seed"), derive(b"sk_prf"), derive(b"pk_seed"))
-}
+// SLH-DSA-SHAKE-256s seed expansion is unified with `supernova_core::crypto::quantum::SlhDsaVaultKeyPair::from_seed`
+// so wallet cold-vault recovery and consensus/core derivation always produce identical keys and addresses.
 
 impl KeyPair {
     /// Generate a new quantum-resistant keypair (NIST FIPS 204 ML-DSA-87) from OS entropy.
@@ -202,9 +190,10 @@ impl KeyPair {
                 (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
             }
             KeyScheme::SlhDsa256sColdVault => {
-                let (sk_seed, sk_prf, pk_seed) = expand_slh_dsa_256s_seed(seed);
-                let (pk, sk) = slh_dsa_shake_256s::KG::keygen_from_seed(&sk_seed, &sk_prf, &pk_seed);
-                (pk.into_bytes().to_vec(), sk.into_bytes().to_vec())
+                // Delegate directly to `supernova-core`'s canonical FIPS 205 Cold Vault derivation
+                // so cold-vault seeds always derive identical keys across core and wallet.
+                let vault = supernova_core::crypto::quantum::SlhDsaVaultKeyPair::from_seed(seed);
+                (vault.public_key.clone(), vault.secret_key.clone())
             }
         };
 
@@ -490,11 +479,22 @@ impl Keystore {
     }
 
     /// Derive the next sequential HD address for the requested scheme.
+    ///
+    /// Guards lock state and HD initialization BEFORE incrementing `next_hd_index`
+    /// so failed calls never skip derivation indices.
     pub fn derive_next_address(
         &self,
         scheme: KeyScheme,
         label: Option<String>,
     ) -> Result<Address, KeystoreError> {
+        if self.is_locked() {
+            return Err(KeystoreError::Locked);
+        }
+        if self.hd_derivation.is_none() {
+            return Err(KeystoreError::GenerationFailed(
+                "Keystore was not initialized with a BIP39 HD mnemonic".to_string(),
+            ));
+        }
         let idx = self.next_hd_index.fetch_add(1, Ordering::SeqCst);
         self.derive_hd_address(idx, scheme, label)
     }
@@ -540,6 +540,19 @@ impl Keystore {
         *self.locked.write().map_err(|_| 
             KeystoreError::EncryptionError("Lock poisoned".to_string())
         )? = true;
+        Ok(())
+    }
+
+    /// Lock the keystore and evict + zeroize all in-memory keypairs (for storage-backed wallets
+    /// that reload encrypted keypairs from disk on `unlock()`).
+    pub fn lock_and_zeroize(&self) -> Result<(), KeystoreError> {
+        *self.locked.write().map_err(|_|
+            KeystoreError::EncryptionError("Lock poisoned".to_string())
+        )? = true;
+        let mut keypairs = self.keypairs.write().map_err(|_|
+            KeystoreError::EncryptionError("Lock poisoned".to_string())
+        )?;
+        keypairs.clear();
         Ok(())
     }
     

@@ -145,15 +145,12 @@ impl MerkleTree {
                 current_index - 1
             };
 
-            // Add path index (0 for left, 1 for right)
-            path_indices.push(current_index % 2);
-
-            // Add sibling to lemma if it exists
+            // Only emit a proof step when a sibling actually exists at this level.
+            // `MerkleTree::new` promotes an unpaired trailing odd node verbatim
+            // without hashing it with itself, so no lemma element is consumed.
             if sibling_index < level_len {
+                path_indices.push(current_index % 2);
                 lemma.push(self.nodes[level][sibling_index]);
-            } else {
-                // If there's no sibling, duplicate the current node
-                lemma.push(self.nodes[level][current_index]);
             }
 
             // Move to parent index for the next level
@@ -170,6 +167,10 @@ impl MerkleTree {
 
     /// Verify a proof
     pub fn verify_proof(proof: &MerkleProof) -> bool {
+        if proof.lemma.len() != proof.path_indices.len() {
+            return false;
+        }
+
         if proof.lemma.is_empty() {
             // Special case: if there's only one node, the proof is valid if
             // the leaf hash equals the root hash
@@ -179,20 +180,18 @@ impl MerkleTree {
         let mut current_hash = proof.leaf_hash;
 
         // Traverse the path and compute the root
-        for (i, path_index) in proof.path_indices.iter().enumerate() {
-            if i >= proof.lemma.len() {
-                return false;
-            }
-
-            let sibling = proof.lemma[i];
-
-            // Compute the parent hash
-            if *path_index == 0 {
-                // Current node is left child
-                current_hash = Self::hash_pair(&current_hash, &sibling);
-            } else {
-                // Current node is right child
-                current_hash = Self::hash_pair(&sibling, &current_hash);
+        for (sibling, &path_index) in proof.lemma.iter().zip(proof.path_indices.iter()) {
+            // Compute the parent hash (reject any path index other than 0 or 1)
+            match path_index {
+                0 => {
+                    // Current node is left child
+                    current_hash = Self::hash_pair(&current_hash, sibling);
+                }
+                1 => {
+                    // Current node is right child
+                    current_hash = Self::hash_pair(sibling, &current_hash);
+                }
+                _ => return false,
             }
         }
 
@@ -354,5 +353,29 @@ mod tests {
             tree.create_proof(1),
             Err(MerkleError::IndexOutOfBounds(1))
         ));
+    }
+
+    #[test]
+    fn test_odd_leaf_counts_verify_for_every_leaf() {
+        for count in [1usize, 3, 5, 7, 9, 11] {
+            let data: Vec<Vec<u8>> = (0..count).map(|i| format!("leaf-{i}").into_bytes()).collect();
+            let tree = MerkleTree::new(&data);
+            for i in 0..count {
+                let proof = tree.create_proof(i).unwrap();
+                assert!(
+                    MerkleTree::verify_proof(&proof),
+                    "Merkle proof failed for leaf {i} in {count}-leaf tree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_mismatched_lemma_and_path_indices_rejected() {
+        let data = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+        let tree = MerkleTree::new(&data);
+        let mut proof = tree.create_proof(0).unwrap();
+        proof.path_indices.pop();
+        assert!(!MerkleTree::verify_proof(&proof));
     }
 }

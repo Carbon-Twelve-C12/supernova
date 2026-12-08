@@ -95,9 +95,11 @@ impl BlockTemplate {
             network,
         );
 
-        // Get prioritized transactions from mempool
-        let coinbase_size = bincode::serialize(&coinbase).unwrap().len();
-        let available_size = BLOCK_MAX_SIZE - coinbase_size;
+        // Get prioritized transactions from mempool (panic-free size calculation)
+        let coinbase_size = bincode::serialize(&coinbase)
+            .map(|b| b.len())
+            .unwrap_or(256);
+        let available_size = BLOCK_MAX_SIZE.saturating_sub(coinbase_size);
         let transactions = Self::select_transactions(mempool, available_size).await;
 
         Self {
@@ -127,13 +129,13 @@ impl BlockTemplate {
         let txids: Vec<Vec<u8>> = transactions.iter().map(|tx| tx.hash().to_vec()).collect();
         let fees = mempool.get_transaction_fees(&txids).await;
 
-        // Create tuples of (transaction, fee, size) for sorting
+        // Create tuples of (transaction, fee, size) for sorting (panic-free)
         let mut tx_fee_size: Vec<(Transaction, u64, usize)> = transactions
             .into_iter()
             .zip(fees.into_iter())
-            .map(|(tx, fee)| {
-                let size = bincode::serialize(&tx).unwrap().len();
-                (tx, fee, size)
+            .filter_map(|(tx, fee)| {
+                let size = bincode::serialize(&tx).ok()?.len();
+                Some((tx, fee, size))
             })
             .collect();
 
@@ -193,8 +195,10 @@ impl BlockTemplate {
 
     // Efficient update that only refreshes transactions
     pub async fn update_transactions(&mut self, mempool: &dyn MempoolInterface) {
-        let coinbase_size = bincode::serialize(&self.coinbase).unwrap().len();
-        let available_size = BLOCK_MAX_SIZE - coinbase_size;
+        let coinbase_size = bincode::serialize(&self.coinbase)
+            .map(|b| b.len())
+            .unwrap_or(256);
+        let available_size = BLOCK_MAX_SIZE.saturating_sub(coinbase_size);
         self.transactions = Self::select_transactions(mempool, available_size).await;
         self.creation_time = Instant::now();
         self.needs_refresh.store(false, Ordering::Relaxed);
@@ -337,43 +341,36 @@ impl BlockTemplate {
         Ok(())
     }
 
-    // Add method to update template with additional fee to prioritize mining
+    /// Update the coinbase output with additional transaction fees while preserving
+    /// every original output's `pub_key_script`, version, and lock_time (W3-03).
     pub fn add_fee_to_coinbase(&mut self, additional_fee: u64) {
         if additional_fee == 0 {
             return;
         }
 
-        // Update the coinbase output with additional fee
-        if let Some(output) = self.coinbase.outputs().first() {
-            // Since we can't modify output directly, create a new output with higher amount
-            let current_amount = output.amount();
-            let new_amount = current_amount + additional_fee;
-
-            // Since we can't access private fields, we need to recreate the transaction
-            // First, create new outputs by recreating them based on available data
+        if let Some(first_output) = self.coinbase.outputs().first() {
+            let new_amount = first_output.amount().saturating_add(additional_fee);
             let mut new_outputs = Vec::with_capacity(self.coinbase.outputs().len());
 
-            // Replace first output with increased amount
+            // Preserve original miner pub_key_script so rewards are never burned
             new_outputs.push(TransactionOutput::new(
                 new_amount,
-                Vec::new(), // We can't access the original pubkey script, use empty for now
+                first_output.script_pubkey().to_vec(),
             ));
 
-            // Keep remaining outputs unchanged if any
-            for i in 1..self.coinbase.outputs().len() {
-                let o = &self.coinbase.outputs()[i];
+            // Keep all remaining outputs intact with their original scripts
+            for output in self.coinbase.outputs().iter().skip(1) {
                 new_outputs.push(TransactionOutput::new(
-                    o.amount(),
-                    Vec::new(), // We can't access the original pubkey script, use empty for now
+                    output.amount(),
+                    output.script_pubkey().to_vec(),
                 ));
             }
 
-            // Create a new coinbase transaction
             self.coinbase = Transaction::new(
-                1, // Use default version
+                self.coinbase.version(),
                 self.coinbase.inputs().to_vec(),
                 new_outputs,
-                0, // Use default lock_time
+                self.coinbase.lock_time(),
             );
         }
     }

@@ -666,7 +666,7 @@ impl HybridPqSession {
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-        let cipher = ChaCha20Poly1305::new(self.send_key.as_ref().into());
+        let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*self.send_key));
         let ct = cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
             .map_err(|_| P2PError::Internal("AEAD encryption failed".to_string()))?;
@@ -698,7 +698,7 @@ impl HybridPqSession {
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-        let cipher = ChaCha20Poly1305::new(self.recv_key.as_ref().into());
+        let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*self.recv_key));
         let plaintext = cipher
             .decrypt(Nonce::from_slice(&nonce_bytes), &frame[8..])
             .map_err(|_| P2PError::DecryptionFailed)?;

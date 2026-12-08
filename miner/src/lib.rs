@@ -1,9 +1,12 @@
 // Supernova Miner Library
 
-// Enforce panic-free code in production
-#![cfg_attr(not(test), warn(clippy::unwrap_used))]
-#![cfg_attr(not(test), warn(clippy::expect_used))]
-#![cfg_attr(not(test), warn(clippy::panic))]
+// Enforce panic-free code in production (ADR-0009)
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+#![cfg_attr(not(test), deny(clippy::panic))]
+#![cfg_attr(not(test), deny(clippy::unreachable))]
+#![cfg_attr(not(test), deny(clippy::todo))]
+#![cfg_attr(not(test), deny(clippy::unimplemented))]
 // Allow certain warnings for pragmatic reasons
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]

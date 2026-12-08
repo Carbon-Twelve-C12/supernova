@@ -173,11 +173,12 @@ impl TransactionBuilder {
             .try_fold(0u64, |acc, o| acc.checked_add(o.value))
             .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
 
-        // Group solvable UTXOs by owning address so every selected input shares one signing key
+        // Group solvable, spendable, mature UTXOs by owning address so every selected
+        // input shares one signing key and immature coinbase outputs are never spent.
         let mut by_address: std::collections::BTreeMap<&str, Vec<Utxo>> =
             std::collections::BTreeMap::new();
         for utxo in available_utxos {
-            if utxo.solvable {
+            if utxo.solvable && utxo.spendable && utxo.is_mature() {
                 by_address
                     .entry(utxo.address.as_str())
                     .or_default()
@@ -203,7 +204,16 @@ impl TransactionBuilder {
         let mut last_err: Option<TransactionError> = None;
         let mut chosen: Option<Vec<Utxo>> = None;
         for (group_total, group_utxos) in groups {
-            let estimated_fee = self.estimate_fee(group_utxos.len().min(10), self.outputs.len() + 1)?;
+            let group_scheme = group_utxos
+                .first()
+                .and_then(|u| self.keystore.get_keypair(&u.address).ok())
+                .map(|kp| kp.scheme)
+                .unwrap_or_default();
+            let estimated_fee = self.estimate_fee_for_scheme(
+                group_utxos.len().min(10),
+                self.outputs.len() + 1,
+                group_scheme,
+            )?;
             let target = output_total
                 .checked_add(estimated_fee)
                 .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
@@ -472,7 +482,7 @@ impl TransactionBuilder {
             KeyScheme::MlDsa65 => 3309 + 1952 + 32,
             KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 32,
         };
-        base + witness_bytes.div_ceil(4)
+        base.saturating_add(witness_bytes.saturating_add(3) / 4)
     }
     
     // Coin selection algorithms
@@ -570,6 +580,7 @@ mod tests {
             spendable: true,
             solvable: true,
             label: None,
+            is_coinbase: false,
         }
     }
     

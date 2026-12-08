@@ -614,12 +614,13 @@ impl TransactionPool {
     /// Get mempool information for API
     pub fn get_info(&self) -> MempoolInfo {
         let transaction_count = self.transactions.len();
-        let total_size: usize = self.transactions.iter().map(|entry| entry.size).sum();
-        let total_fee: u64 = self
+        let total_size: usize = self
             .transactions
             .iter()
-            .map(|entry| entry.fee_rate * entry.size as u64)
-            .sum();
+            .fold(0usize, |acc, entry| acc.saturating_add(entry.size));
+        let total_fee: u64 = self.transactions.iter().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.fee_rate.saturating_mul(entry.size as u64))
+        });
 
         // Calculate average fee rate (guard total_size > 0 against divide-by-zero panic)
         let avg_fee_rate = if total_size > 0 {
@@ -740,9 +741,10 @@ impl TransactionPool {
         let fee_rate = self.config.min_fee_rate; // Simplified fee calculation
 
         // Check for high fees if not allowed
-        if !allow_high_fees && fee_rate > self.config.min_fee_rate * 10 {
+        let high_fee_threshold = self.config.min_fee_rate.saturating_mul(10);
+        if !allow_high_fees && fee_rate > high_fee_threshold {
             return Err(MempoolError::FeeTooLow {
-                required: self.config.min_fee_rate * 10,
+                required: high_fee_threshold,
                 provided: fee_rate,
             });
         }

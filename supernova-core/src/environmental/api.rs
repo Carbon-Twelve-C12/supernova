@@ -139,7 +139,8 @@ impl Default for EnvironmentalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            fee_allocation_percentage: 2.0,
+            // Neutral monetary policy: zero forced transaction-fee diversion by default.
+            fee_allocation_percentage: 0.0,
             enforce_standards: false,
             min_renewable_percentage: 25.0,
             max_fee_discount: 50.0,
@@ -1196,7 +1197,9 @@ mod tests {
     fn test_purchase_environmental_assets_fails_closed_not_fabricated() {
         let mut api = EnvironmentalApi::new();
 
-        // Fund the environmental treasury with a real balance (2% of 1,000,000).
+        // Opt into 2% fee allocation for this test so the treasury is funded and
+        // the purchase path is exercised (default allocation is 0% under neutral policy).
+        api.treasury.update_fee_allocation_percentage(2.0).unwrap();
         let allocated = api.treasury.process_block_allocation(1_000_000);
         assert!(
             allocated > 0,

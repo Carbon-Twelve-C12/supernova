@@ -446,11 +446,33 @@ impl DifficultyAdjustment {
         let mantissa = target & 0x00FFFFFF;
 
         let mut hash = [0u8; 32];
+        if exponent == 0 || mantissa == 0 {
+            return hash;
+        }
+        if exponent > 32 {
+            // Overflowing compact target saturates to maximum 256-bit hash
+            return [0xFF; 32];
+        }
 
-        // Convert mantissa to big-endian bytes
-        hash[32 - exponent] = ((mantissa >> 16) & 0xFF) as u8;
-        hash[32 - exponent + 1] = ((mantissa >> 8) & 0xFF) as u8;
-        hash[32 - exponent + 2] = (mantissa & 0xFF) as u8;
+        // Compact target represents `mantissa * 256^(exponent - 3)` in big-endian
+        let bytes = [
+            ((mantissa >> 16) & 0xFF) as u8,
+            ((mantissa >> 8) & 0xFF) as u8,
+            (mantissa & 0xFF) as u8,
+        ];
+        if exponent <= 3 {
+            let shifted = mantissa >> (8 * (3 - exponent));
+            for i in 0..exponent {
+                hash[31 - i] = ((shifted >> (8 * i)) & 0xFF) as u8;
+            }
+        } else {
+            let start = 32 - exponent;
+            for (offset, byte) in bytes.iter().enumerate() {
+                if let Some(slot) = hash.get_mut(start + offset) {
+                    *slot = *byte;
+                }
+            }
+        }
 
         hash
     }

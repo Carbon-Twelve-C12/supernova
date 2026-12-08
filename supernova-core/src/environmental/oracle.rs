@@ -573,39 +573,70 @@ impl EnvironmentalOracle {
         request_id: String,
         verification_data: OracleSubmission,
     ) -> Result<(), OracleError> {
-        // Verify oracle is registered and active
-        let oracles = self
-            .oracles
-            .read()
-            .map_err(|_| OracleError::LockPoisoned)?;
-        let oracle_info = oracles
-            .get(&oracle_id)
-            .ok_or_else(|| OracleError::OracleNotRegistered(oracle_id.clone()))?;
-
-        if !oracle_info.is_active {
-            return Err(OracleError::OracleSlashed(oracle_id));
-        }
-
-        // Verify the submission's signature against the registered oracle's
-        // ML-DSA public key (carbon-negative Step 1). Fail-closed.
-        if !self.verify_oracle_signature(&verification_data, &request_id, &oracle_info.public_key) {
+        // Ensure submission payload's oracle_id matches the authenticated caller
+        if verification_data.oracle_id != oracle_id {
             return Err(OracleError::InvalidSignature(
-                "Invalid oracle signature".to_string(),
+                "Submission oracle_id does not match caller".to_string(),
             ));
         }
 
-        // Add submission
+        // Reject submissions for already-completed requests to prevent reward replay
+        {
+            let completed = self
+                .completed_verifications
+                .read()
+                .map_err(|_| OracleError::LockPoisoned)?;
+            if completed.contains_key(&request_id) {
+                return Err(OracleError::VerificationFailed(format!(
+                    "Verification request {} already completed",
+                    request_id
+                )));
+            }
+        }
+
+        // Verify oracle is registered, active, and signature is valid.
+        // Scoped so the read guard on `self.oracles` is dropped BEFORE
+        // `process_consensus` -> `distribute_rewards_and_penalties` acquires
+        // `self.oracles.write()` (prevents guaranteed RwLock self-deadlock).
+        {
+            let oracles = self
+                .oracles
+                .read()
+                .map_err(|_| OracleError::LockPoisoned)?;
+            let oracle_info = oracles
+                .get(&oracle_id)
+                .ok_or_else(|| OracleError::OracleNotRegistered(oracle_id.clone()))?;
+
+            if !oracle_info.is_active {
+                return Err(OracleError::OracleSlashed(oracle_id));
+            }
+
+            // Verify the submission's signature against the registered oracle's
+            // ML-DSA public key (carbon-negative Step 1). Fail-closed.
+            if !self.verify_oracle_signature(&verification_data, &request_id, &oracle_info.public_key)
+            {
+                return Err(OracleError::InvalidSignature(
+                    "Invalid oracle signature".to_string(),
+                ));
+            }
+        }
+
+        // Add submission (enforce at-most-one submission per oracle per request)
         let mut submissions = self
             .oracle_submissions
             .write()
             .map_err(|_| OracleError::LockPoisoned)?;
-        submissions
-            .entry(request_id.clone())
-            .or_default()
-            .push(verification_data);
+        let entry = submissions.entry(request_id.clone()).or_default();
+        if entry.iter().any(|s| s.oracle_id == oracle_id) {
+            return Err(OracleError::VerificationFailed(format!(
+                "Oracle {} already submitted verification for request {}",
+                oracle_id, request_id
+            )));
+        }
+        entry.push(verification_data);
 
         // Check if we have enough submissions for consensus
-        let submission_count = submissions.get(&request_id).map(|s| s.len()).unwrap_or(0);
+        let submission_count = entry.len();
         if submission_count >= self.consensus_params.min_oracles {
             drop(submissions);
             self.process_consensus(&request_id)?;
@@ -697,40 +728,6 @@ impl EnvironmentalOracle {
             )));
         }
 
-        // Create verification result
-        let pending = self
-            .pending_verifications
-            .read()
-            .map_err(|_| OracleError::LockPoisoned)?;
-        let _request = pending
-            .get(request_id)
-            .ok_or_else(|| OracleError::ConsensusNotReached("Request not found".to_string()))?;
-
-        let result = VerificationResult {
-            request_id: request_id.to_string(),
-            status: VerificationStatus::Verified,
-            consensus_details: ConsensusDetails {
-                total_oracles: total_trusted,  // SECURITY: Use trusted oracle count
-                agreeing_oracles: max_count,
-                disagreeing_oracles: total_trusted - max_count,
-                consensus_percentage,
-                consensus_reached,
-            },
-            participating_oracles: trusted_submissions  // SECURITY: Only list trusted oracles
-                .iter()
-                .map(|s| s.oracle_id.clone())
-                .collect(),
-            completed_at: Utc::now(),
-            verified_data: self.extract_verified_data(&trusted_submissions[0].data),
-            consensus_proof: self.generate_consensus_proof(oracle_submissions),
-        };
-
-        // Store result
-        self.completed_verifications
-            .write()
-            .map_err(|_| OracleError::LockPoisoned)?
-            .insert(request_id.to_string(), result.clone());
-
         // `majority_group` is Some whenever `verification_groups` has at
         // least one entry, which is guaranteed above by the `trusted_
         // submissions.len() >= min_oracles` check. Propagate defensively.
@@ -739,6 +736,53 @@ impl EnvironmentalOracle {
                 "No majority group after consensus (invariant violation)".to_string(),
             )
         })?;
+
+        let majority_representative = verification_groups
+            .get(&majority_key)
+            .and_then(|g| g.first())
+            .ok_or_else(|| {
+                OracleError::ConsensusNotReached(
+                    "Majority group empty after consensus (invariant violation)".to_string(),
+                )
+            })?;
+
+        // Atomically claim the pending request (removes it so rewards cannot be replayed)
+        {
+            let mut pending = self
+                .pending_verifications
+                .write()
+                .map_err(|_| OracleError::LockPoisoned)?;
+            let _request = pending
+                .remove(request_id)
+                .ok_or_else(|| OracleError::ConsensusNotReached("Request not found".to_string()))?;
+        }
+
+        let result = VerificationResult {
+            request_id: request_id.to_string(),
+            status: VerificationStatus::Verified,
+            consensus_details: ConsensusDetails {
+                total_oracles: total_trusted, // SECURITY: Use trusted oracle count
+                agreeing_oracles: max_count,
+                disagreeing_oracles: total_trusted - max_count,
+                consensus_percentage,
+                consensus_reached,
+            },
+            participating_oracles: trusted_submissions // SECURITY: Only list trusted oracles
+                .iter()
+                .map(|s| s.oracle_id.clone())
+                .collect(),
+            completed_at: Utc::now(),
+            // SECURITY: Extract verified data from the majority consensus group,
+            // never from an arbitrary index 0 submission (which could be a minority outlier).
+            verified_data: self.extract_verified_data(&majority_representative.data),
+            consensus_proof: self.generate_consensus_proof(oracle_submissions),
+        };
+
+        // Store result
+        self.completed_verifications
+            .write()
+            .map_err(|_| OracleError::LockPoisoned)?
+            .insert(request_id.to_string(), result.clone());
 
         // Distribute rewards and penalties
         self.distribute_rewards_and_penalties(&result, &verification_groups, &majority_key)?;

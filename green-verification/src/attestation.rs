@@ -163,6 +163,17 @@ impl GreenAttestation {
             });
         }
 
+        // Reject degenerate zero-threshold committees (prevents 0-sig acceptance).
+        if committee.threshold_m == 0 {
+            return Err(GreenError::QuorumNotMet { have: 0, need: 1 });
+        }
+
+        // Bound signature list to committee size BEFORE running expensive ML-DSA
+        // verifications (blocks CPU DoS via thousands of duplicate/bogus signatures).
+        if self.signatures.len() > committee.size() {
+            return Err(GreenError::DuplicateSigner);
+        }
+
         let digest = self.canonical_digest();
 
         // Count DISTINCT valid signers. A HashSet of oracle_ids defends against

@@ -226,25 +226,28 @@ impl ChainState {
             processed.insert(genesis_hash);
         }
 
-        // Process genesis outputs to UTXO set
-        for (index, output) in genesis.transactions()[0].outputs().iter().enumerate() {
-            let outpoint = OutPoint {
-                txid: genesis.transactions()[0].hash(),
-                vout: index as u32,
-            };
+        // Process genesis outputs to UTXO set (guard against empty genesis block)
+        if let Some(coinbase) = genesis.transactions().first() {
+            let coinbase_txid = coinbase.hash();
+            for (index, output) in coinbase.outputs().iter().enumerate() {
+                let outpoint = OutPoint {
+                    txid: coinbase_txid,
+                    vout: index as u32,
+                };
 
-            let utxo_entry = UtxoEntry {
-                outpoint,
-                output: output.clone(),
-                height: 0,
-                is_coinbase: true,
-                is_confirmed: true,
-            };
+                let utxo_entry = UtxoEntry {
+                    outpoint,
+                    output: output.clone(),
+                    height: 0,
+                    is_coinbase: true,
+                    is_confirmed: true,
+                };
 
-            // Add to UTXO set
-            self.utxo_set
-                .add(utxo_entry)
-                .map_err(ChainStateError::UtxoError)?;
+                // Add to UTXO set
+                self.utxo_set
+                    .add(utxo_entry)
+                    .map_err(ChainStateError::UtxoError)?;
+            }
         }
 
         // Create genesis checkpoint

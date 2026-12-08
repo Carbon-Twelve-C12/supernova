@@ -7,7 +7,7 @@ metrics_enabled = true
 metrics_port = 9000
 log_level = "info"
 network_name = "Supernova Testnet"
-enable_lightning = true
+enable_lightning = false
 enable_quantum_security = true
 
 [network]
@@ -90,7 +90,7 @@ max_checkpoints = 7
 enabled = true
 bind_address = "127.0.0.1"
 port = 8332
-cors_allowed_origins = ["*"]
+cors_allowed_origins = ["http://127.0.0.1:3000", "http://localhost:3000"]
 max_request_size = 10485760
 rate_limit_per_minute = 60
 authentication_required = false
@@ -109,6 +109,6 @@ enable_network_simulation = false
 simulated_latency_ms = 0
 genesis_hash = "00000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b"
 genesis_timestamp = 1704067200  # Jan 1, 2024
-target_block_time = 600  # 10 minutes
-initial_supply = 21000000  # 21M NOVA
+target_block_time = 150  # 2.5 minutes
+initial_supply = 42000000  # 42M NOVA hard cap
 simulated_packet_loss = 0.0 

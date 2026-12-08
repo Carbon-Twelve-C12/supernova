@@ -35,10 +35,13 @@ impl MiningMetrics {
     }
 
     pub fn record_hash(&self, _worker_id: usize, hashes: u64) {
-        let current_rate = self.total_hash_rate.load(Ordering::Relaxed);
         self.total_hash_rate
-            .store(current_rate + hashes, Ordering::Relaxed);
-        *self.last_hash_time.lock().unwrap() = Some(Instant::now());
+            .fetch_add(hashes, Ordering::Relaxed);
+        let mut guard = self
+            .last_hash_time
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Instant::now());
     }
 
     pub fn record_block(&self) {
@@ -51,7 +54,10 @@ impl MiningMetrics {
             blocks_found: self.blocks_found.load(Ordering::Relaxed),
             active_workers: self.active_workers.load(Ordering::Relaxed),
             uptime: self.start_time.elapsed(),
-            last_hash: *self.last_hash_time.lock().unwrap(),
+            last_hash: *self
+                .last_hash_time
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
         }
     }
 }
@@ -325,15 +331,12 @@ impl MiningWorker {
                 );
             }
 
+            // Clone block template under lock and set starting nonce in O(1) outside the lock (W3-03)
             let mut block = {
                 let template = shared_template.lock().await;
-                let mut block = template.create_block();
-
-                for _ in 0..current_nonce {
-                    block.increment_nonce();
-                }
-                block
+                template.create_block()
             };
+            block.header.set_nonce(current_nonce);
 
             for _ in 0..update_interval {
                 if self.check_proof_of_work(&block) {
@@ -351,7 +354,7 @@ impl MiningWorker {
                 }
                 block.increment_nonce();
                 attempts += 1;
-                current_nonce += 1;
+                current_nonce = current_nonce.wrapping_add(1);
             }
         }
 

@@ -352,8 +352,12 @@ pub fn build_bitcoin_p2wsh_htlc_script(
         locktime_bytes.push(0x00);
     }
 
-    let mut script = Vec::with_capacity(120);
+    let mut script = Vec::with_capacity(124);
     script.push(0x63); // OP_IF
+    script.push(0x82); // OP_SIZE
+    script.push(0x01); // PUSH 1 byte
+    script.push(0x20); // 32 bytes (matches Supernova [u8; 32] preimage)
+    script.push(0x88); // OP_EQUALVERIFY
     script.push(0xa8); // OP_SHA256
     script.push(0x20); // PUSH 32 bytes
     script.extend_from_slice(hash_lock);
@@ -522,10 +526,14 @@ impl LiquidityRouter {
             relative_timeout: (nova_timeout_secs / 150) as u32,
             grace_period: 12,
         };
+        // Strip plaintext preimage from the public Supernova HTLC shared with the maker
+        // so only Alice's local `plan.hash_lock` retains the secret until she claims.
+        let public_hash_lock =
+            HashLock::from_hash(hash_lock.hash_type.clone(), hash_lock.hash_value);
         let supernova_htlc = SupernovaHTLC::new(
             initiator,
             participant,
-            hash_lock.clone(),
+            public_hash_lock,
             time_lock,
             net_nova,
             FeeStructure::default(),

@@ -193,9 +193,17 @@ impl SupernovaHTLC {
             _ => return Ok(false),
         }
 
-        // Verify hash preimage
-        let computed_hash = compute_hash(preimage)?;
-        if computed_hash != self.hash_lock.hash_value {
+        // Enforce strict separation between claim and refund windows
+        let current_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if current_time >= self.time_lock.absolute_timeout {
+            return Ok(false);
+        }
+
+        // Verify hash preimage using the HTLC's configured HashFunction (SHA256/BLAKE3/SHA3_256)
+        if !self.hash_lock.verify_preimage(preimage)? {
             return Ok(false);
         }
 
@@ -302,14 +310,22 @@ impl SupernovaHTLC {
             .unwrap_or_default()
             .as_secs();
 
-        current_time >= self.time_lock.absolute_timeout + self.time_lock.grace_period as u64
+        current_time
+            >= self
+                .time_lock
+                .absolute_timeout
+                .saturating_add(self.time_lock.grace_period as u64)
     }
 
     /// Check if the HTLC is expired at a specific chain height (useful for tests/simulations).
     ///
     /// This treats `absolute_timeout` as an absolute height and applies the `grace_period`.
     pub fn is_expired_at_height(&self, current_height: u64) -> bool {
-        current_height >= self.time_lock.absolute_timeout + self.time_lock.grace_period as u64
+        current_height
+            >= self
+                .time_lock
+                .absolute_timeout
+                .saturating_add(self.time_lock.grace_period as u64)
     }
 
     /// Create a funding transaction output for this HTLC

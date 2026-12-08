@@ -459,10 +459,10 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
         // Generate swap ID
         let swap_id = crate::atomic_swap::crypto::generate_secure_random_32();
 
-        // Create timeout configuration
+        // Create timeout configuration (Bitcoin: 600s/block; Supernova: 150s/block, half window for safety)
         let timeout_blocks = crate::atomic_swap::TimeoutConfig {
-            bitcoin_claim_timeout: (params.timeout_minutes as u32 * 60) / 600, // ~10 min blocks
-            supernova_claim_timeout: (params.timeout_minutes as u32 * 60) / 500, // Shorter for safety
+            bitcoin_claim_timeout: ((params.timeout_minutes as u32).saturating_mul(60) / 600).max(1),
+            supernova_claim_timeout: ((params.timeout_minutes as u32).saturating_mul(30) / 150).max(1),
             refund_safety_margin: 6,
         };
 
@@ -884,8 +884,12 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
                     (signed_tx, true)
                 }
                 Err(e) => {
-                    log::warn!("RefundSigner failed: {}; tx remains unsigned", e);
-                    (unsigned_refund_tx, false)
+                    log::error!("RefundSigner failed for swap {}: {}", hex::encode(&swap_id), e);
+                    return Err(RpcError {
+                        code: -32603,
+                        message: format!("Refund signing failed: {}", e),
+                        data: None,
+                    });
                 }
             }
         } else {
@@ -910,8 +914,12 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
                         true
                     }
                     Err(e) => {
-                        log::warn!("Refund {} broadcast failed: {}", refund_txid_hex, e);
-                        false
+                        log::error!("Refund {} broadcast failed: {}", refund_txid_hex, e);
+                        return Err(RpcError {
+                            code: -32603,
+                            message: format!("Refund broadcast failed: {}", e),
+                            data: None,
+                        });
                     }
                 }
             } else {

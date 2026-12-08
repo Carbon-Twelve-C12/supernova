@@ -49,14 +49,21 @@ impl MiningMetrics {
 
     pub fn record_block_found(&self) {
         self.blocks_mined.fetch_add(1, Ordering::Relaxed);
-        *self.last_block_time.lock().unwrap() = Some(Instant::now());
+        let mut guard = self
+            .last_block_time
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Instant::now());
     }
 
     pub fn get_stats(&self) -> MiningStats {
         let blocks = self.blocks_mined.load(Ordering::Relaxed);
         let hash_rate = self.hash_rate.load(Ordering::Relaxed);
         let uptime = self.start_time.elapsed();
-        let last_block = *self.last_block_time.lock().unwrap();
+        let last_block = *self
+            .last_block_time
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         MiningStats {
             blocks_mined: blocks,

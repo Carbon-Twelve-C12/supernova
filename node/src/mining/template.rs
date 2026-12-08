@@ -148,6 +148,53 @@ impl BlockTemplate {
             selected_txs.push(tx);
         }
 
+        // Topologically sort selected transactions so intra-block parent transactions
+        // always precede children that spend their outputs (Kahn's algorithm, W3-03).
+        let selected_txs = {
+            let n = selected_txs.len();
+            let mut txid_to_idx: std::collections::HashMap<[u8; 32], usize> =
+                std::collections::HashMap::with_capacity(n);
+            for (idx, tx) in selected_txs.iter().enumerate() {
+                txid_to_idx.insert(tx.hash(), idx);
+            }
+            let mut in_degree = vec![0usize; n];
+            let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (idx, tx) in selected_txs.iter().enumerate() {
+                let mut seen_parents = std::collections::HashSet::new();
+                for inp in tx.inputs() {
+                    if let Some(&parent_idx) = txid_to_idx.get(&inp.prev_tx_hash()) {
+                        if parent_idx != idx && seen_parents.insert(parent_idx) {
+                            children[parent_idx].push(idx);
+                            in_degree[idx] += 1;
+                        }
+                    }
+                }
+            }
+            let mut ready: std::collections::VecDeque<usize> = in_degree
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &deg)| if deg == 0 { Some(i) } else { None })
+                .collect();
+            let mut ordered_indices = Vec::with_capacity(n);
+            while let Some(u) = ready.pop_front() {
+                ordered_indices.push(u);
+                for &v in &children[u] {
+                    in_degree[v] = in_degree[v].saturating_sub(1);
+                    if in_degree[v] == 0 {
+                        ready.push_back(v);
+                    }
+                }
+            }
+            let mut slots: Vec<Option<Transaction>> = selected_txs.into_iter().map(Some).collect();
+            let mut ordered = Vec::with_capacity(ordered_indices.len());
+            for idx in ordered_indices {
+                if let Some(tx) = slots[idx].take() {
+                    ordered.push(tx);
+                }
+            }
+            ordered
+        };
+
         // Build coinbase transaction (100% of block subsidy + real mempool fees to miner)
         let mut coinbase = build_coinbase_transaction(
             height,

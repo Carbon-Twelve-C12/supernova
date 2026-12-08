@@ -261,102 +261,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.debug = true;
     }
 
-    // Execute command
-    let result = match cli.command {
-        Commands::GetBlockchainInfo => {
-            json!({
-                "chain": "testnet",
-                "blocks": 0,
-                "headers": 0,
-                "bestblockhash": "0000000000000000000000000000000000000000000000000000000000000000",
-                "difficulty": "0x1d00ffff",
-                "mediantime": 0,
-                "verificationprogress": 1.0,
-                "initialblockdownload": false,
-                "chainwork": "0x0",
-                "size_on_disk": 0,
-                "pruned": false
-            })
-        }
-        Commands::GetNetworkInfo => {
-            json!({
-                "version": 10000,
-                "subversion": "/Supernova:1.0.0/",
-                "protocolversion": 70015,
-                "localservices": "0000000000000000",
-                "localrelay": true,
-                "timeoffset": 0,
-                "networkactive": true,
-                "connections": 0,
-                "networks": []
-            })
-        }
-        Commands::GetMiningInfo => {
-            json!({
-                "blocks": 0,
-                "difficulty": "0x1d00ffff",
-                "networkhashps": 0,
-                "pooledtx": 0,
-                "chain": "testnet"
-            })
-        }
-        Commands::GetPeerInfo => {
-            json!([])
-        }
+    // Wire all commands to live node JSON-RPC via RpcClient (no hardcoded dummy JSON)
+    let rpc_client = rpc::RpcClient::new(config.rpc_url.clone(), config.timeout)?;
+
+    let result: serde_json::Value = match cli.command {
+        Commands::GetBlockchainInfo => rpc_client.call("getblockchaininfo", json!([])).await?,
+        Commands::GetNetworkInfo => rpc_client.call("getnetworkinfo", json!([])).await?,
+        Commands::GetMiningInfo => rpc_client.call("getmininginfo", json!([])).await?,
+        Commands::GetPeerInfo => rpc_client.call("getpeerinfo", json!([])).await?,
         Commands::GetBlock { height } => {
-            json!({
-                "hash": "0000000000000000000000000000000000000000000000000000000000000000",
-                "confirmations": 1,
-                "height": height,
-                "version": 1,
-                "merkleroot": "0000000000000000000000000000000000000000000000000000000000000000",
-                "time": 0,
-                "mediantime": 0,
-                "nonce": 0,
-                "bits": "1d00ffff",
-                "difficulty": 1.0,
-                "chainwork": "0x0",
-                "nTx": 0,
-                "previousblockhash": null,
-                "nextblockhash": null
-            })
+            let block_hash: String = rpc_client.call("getblockhash", json!([height])).await?;
+            rpc_client.call("getblock", json!([block_hash, 1])).await?
         }
         Commands::GetTransaction { txid } => {
-            json!({
-                "txid": txid,
-                "hash": txid,
-                "version": 2,
-                "size": 0,
-                "vsize": 0,
-                "weight": 0,
-                "locktime": 0,
-                "vin": [],
-                "vout": [],
-                "hex": ""
-            })
+            rpc_client
+                .call("getrawtransaction", json!([txid, true]))
+                .await?
         }
-        Commands::GetNewAddress => {
-            json!({
-                "address": "testnet1qnewaddress000000000000000000000000000"
-            })
-        }
-        Commands::GetBalance => {
-            json!({
-                "balance": 0.0,
-                "unconfirmed_balance": 0.0,
-                "immature_balance": 0.0
-            })
-        }
+        Commands::GetNewAddress => rpc_client.call("getnewaddress", json!([])).await?,
+        Commands::GetBalance => rpc_client.call("getbalance", json!([])).await?,
         Commands::SendToAddress { address, amount } => {
-            json!({
-                "txid": "0000000000000000000000000000000000000000000000000000000000000000",
-                "address": address,
-                "amount": amount
-            })
+            if !amount.is_finite() || amount <= 0.0 || amount > 42_000_000.0 {
+                return Err("Amount must be a finite positive value within the 42M NOVA cap".into());
+            }
+            rpc_client
+                .call("sendtoaddress", json!([address, amount]))
+                .await?
         }
         Commands::Swap(cmd) => {
             commands::swap::execute(commands::swap::SwapCmd { command: cmd }, &config).await?;
-            return Ok(()); // Commands handle their own output
+            return Ok(());
         }
     };
 

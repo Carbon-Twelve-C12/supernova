@@ -1,0 +1,40 @@
+# Exclude VCS, build artifacts, secrets, local state, and OS/sync duplicates from Docker contexts
+.git
+.gitignore
+.github
+target/
+**/target/
+node_modules/
+**/node_modules/
+
+# Environment & credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.kdbx
+*.wallet
+.supernova/
+data/
+backups/
+checkpoints/
+logs/
+*.log
+
+# macOS / iCloud / editor artifacts
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+* 2*
+* 3*
+* 4*
+* 5*
+
+# Documentation & formal specs (not needed for node binary image builds)
+docs/
+specs/
+*.md

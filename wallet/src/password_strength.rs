@@ -259,19 +259,19 @@ impl PasswordStrengthChecker {
 
     /// Check for sequential characters (abc, 123, etc.)
     fn has_sequence(&self, password: &str) -> bool {
-        let chars: Vec<char> = password.chars().collect();
+        let chars: Vec<u32> = password.chars().map(|c| c as u32).collect();
         
         for i in 0..chars.len().saturating_sub(2) {
-            let c1 = chars[i] as u8;
-            let c2 = chars[i + 1] as u8;
-            let c3 = chars[i + 2] as u8;
+            let c1 = chars[i];
+            let c2 = chars[i + 1];
+            let c3 = chars[i + 2];
 
-            // Check ascending sequence
-            if c2 == c1 + 1 && c3 == c2 + 1 {
+            // Check ascending sequence (overflow-safe across full Unicode scalar range)
+            if c1.checked_add(1) == Some(c2) && c2.checked_add(1) == Some(c3) {
                 return true;
             }
             // Check descending sequence
-            if c2 == c1 - 1 && c3 == c2 - 1 {
+            if c1.checked_sub(1) == Some(c2) && c2.checked_sub(1) == Some(c3) {
                 return true;
             }
         }
@@ -479,23 +479,21 @@ impl Default for PasswordStrengthChecker {
     }
 }
 
-/// Generate a secure passphrase using BIP39 wordlist
-/// In production, this would use the actual BIP39 wordlist
+/// Generate a cryptographically random passphrase drawn uniformly from the
+/// full 2,048-word English BIP39 wordlist using OS entropy (`OsRng`, 11 bits/word).
 pub fn generate_passphrase(word_count: usize) -> String {
-    // Simplified: In production, use actual BIP39 wordlist
-    // This is a placeholder implementation
-    let words = ["abandon", "ability", "able", "about", "above", "absent"];
-    let mut passphrase = String::new();
-    
-    for i in 0..word_count {
-        if i > 0 {
-            passphrase.push(' ');
-        }
-        // In production, randomly select from full BIP39 wordlist
-        passphrase.push_str(words[i % words.len()]);
+    use bip39::Language;
+    use rand::rngs::OsRng;
+    use rand::Rng;
+
+    let wordlist = Language::English.word_list();
+    let mut rng = OsRng;
+    let mut words = Vec::with_capacity(word_count);
+    for _ in 0..word_count {
+        let idx = rng.gen_range(0..wordlist.len());
+        words.push(wordlist[idx]);
     }
-    
-    passphrase
+    words.join(" ")
 }
 
 #[cfg(test)]
