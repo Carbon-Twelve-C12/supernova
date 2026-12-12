@@ -485,7 +485,10 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
       }
 
       try {
-        const block = await indexer.get<Record<string, unknown>>(`/api/blocks/${encodeURIComponent(idStr)}`);
+        const blockPath = isHeight
+          ? `/api/blocks/${encodeURIComponent(idStr)}`
+          : `/api/blocks/hash/${encodeURIComponent(idStr.toLowerCase())}`;
+        const block = await indexer.get<Record<string, unknown>>(blockPath);
         return okResult({ source: 'indexer', block });
       } catch (indexerErr) {
         try {
@@ -741,7 +744,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
         rpc.call('getnetworkinfo').catch((e) => ({ error: e instanceof Error ? e.message : String(e) })),
         rpc.call('getpeerinfo').catch((e) => ({ error: e instanceof Error ? e.message : String(e) })),
         indexer.get('/health').catch((e) => ({ error: e instanceof Error ? e.message : String(e) })),
-        indexer.get('/api/network').catch((e) => ({ error: e instanceof Error ? e.message : String(e) })),
+        indexer.get('/api/network/health').catch((e) => ({ error: e instanceof Error ? e.message : String(e) })),
       ]);
 
       return okResult({

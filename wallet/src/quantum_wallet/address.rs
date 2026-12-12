@@ -162,7 +162,7 @@ impl Address {
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
         
         // Canonical payload is 33 bytes for v0/v1/v2 ([version || 32-byte hash])
-        // or 37 bytes for v3 Timelocked Recovery Vault ([0x03 || 32-byte commitment || 4-byte delay_le]).
+        // or 37 bytes for v3 Timelocked Recovery Vault ([0x03 || delay_blocks_le (4B) || commitment (32B)]).
         if decoded.is_empty() {
             return Err(AddressError::InvalidFormat("Empty address payload".to_string()));
         }
@@ -174,22 +174,24 @@ impl Address {
             )));
         }
 
+        let mut pubkey_hash = [0u8; 32];
         if witness_version == 3 && decoded.len() == 37 {
-            let delay = u32::from_le_bytes([decoded[33], decoded[34], decoded[35], decoded[36]]);
+            // Canonical v3 layout: [0x03 || delay_blocks_le (4B) || commitment (32B)]
+            let delay = u32::from_le_bytes([decoded[1], decoded[2], decoded[3], decoded[4]]);
             if delay == 0 {
                 return Err(AddressError::InvalidFormat(
                     "v3 Recovery Vault delay_blocks must be >= 1".to_string(),
                 ));
             }
-        } else if decoded.len() != 33 {
+            pubkey_hash.copy_from_slice(&decoded[5..37]);
+        } else if decoded.len() == 33 {
+            pubkey_hash.copy_from_slice(&decoded[1..33]);
+        } else {
             return Err(AddressError::InvalidFormat(format!(
                 "Invalid address payload length: expected 33 bytes (or 37 for v3 vault), got {}",
                 decoded.len()
             )));
         }
-
-        let mut pubkey_hash = [0u8; 32];
-        pubkey_hash.copy_from_slice(&decoded[1..33]);
 
         Ok(Self {
             address: address.to_ascii_lowercase(),
@@ -216,7 +218,7 @@ impl Address {
 
     /// Encode this address as a canonical versioned `OutputDescriptor` scriptPubKey:
     /// - `v0`/`v1`/`v2`: 34 bytes `[witness_version][0x20][32-byte hash]`
-    /// - `v3` Recovery Vault: 38 bytes `[0x03][0x24][32-byte commitment][4-byte delay_le]`
+    /// - `v3` Recovery Vault: 38 bytes `[0x03][0x24][4-byte delay_le][32-byte commitment]`
     pub fn to_script_pubkey(&self) -> Vec<u8> {
         if self.witness_version == 3 {
             if let Ok((_, data, Variant::Bech32m)) = bech32::decode(&self.address) {

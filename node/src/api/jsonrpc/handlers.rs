@@ -1630,18 +1630,102 @@ async fn generate_blocks(
 
 // Helper functions
 
-/// Format transaction as JSON
+/// Format transaction as full verbose JSON (BIP-style `vin`/`vout`, SegWit PQ
+/// `wtxid`/`weight`/`vsize`, and decoded Bech32m `v0`–`v3` descriptor addresses).
 fn format_transaction(tx: &supernova_core::types::transaction::Transaction) -> Value {
+    use supernova_core::types::witness_program::{OutputDescriptor, WitnessVersion};
+
     let tx_size = bincode::serialize(tx).unwrap_or_default().len();
-    let weight = tx_size * 4; // Simplified weight calculation
+    let weight = tx.weight().value();
+    let vsize = tx.vbytes();
+    let is_coinbase = tx.is_coinbase();
+
+    let vin: Vec<Value> = tx
+        .inputs()
+        .iter()
+        .enumerate()
+        .map(|(idx, inp)| {
+            if is_coinbase {
+                json!({
+                    "coinbase": hex::encode(inp.script_sig()),
+                    "sequence": inp.sequence(),
+                })
+            } else {
+                let mut witness_hex: Vec<String> =
+                    inp.witness().iter().map(hex::encode).collect();
+                if witness_hex.is_empty() && idx == 0 {
+                    if let Some(sig_data) = tx.signature_data() {
+                        if !sig_data.data.is_empty() {
+                            witness_hex.push(hex::encode(&sig_data.data));
+                        }
+                        if !sig_data.public_key.is_empty() {
+                            witness_hex.push(hex::encode(&sig_data.public_key));
+                        }
+                    }
+                }
+                json!({
+                    "txid": hex::encode(inp.prev_tx_hash()),
+                    "vout": inp.prev_output_index(),
+                    "scriptSig": {
+                        "hex": hex::encode(inp.script_sig()),
+                    },
+                    "txinwitness": witness_hex,
+                    "sequence": inp.sequence(),
+                })
+            }
+        })
+        .collect();
+
+    let vout: Vec<Value> = tx
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(n, out)| {
+            let script = out.script_pubkey();
+            let (script_type, address) = if script.first() == Some(&0x6a) {
+                ("nulldata", None)
+            } else if let Ok(desc) = OutputDescriptor::from_script_pubkey(script) {
+                let ty = match desc.version {
+                    WitnessVersion::V0MlDsa65 => "p2pq_mldsa65",
+                    WitnessVersion::V1MlDsa87 => "p2pq_mldsa87",
+                    WitnessVersion::V2SlhDsa256sVault => "p2pq_slhdsa_cold_vault",
+                    WitnessVersion::V3RecoveryVault => "p2pq_recovery_vault",
+                    _ => "p2pq_reserved",
+                };
+                (ty, desc.to_bech32m("nova").ok())
+            } else {
+                ("nonstandard", None)
+            };
+
+            let mut spk = json!({
+                "hex": hex::encode(script),
+                "type": script_type,
+            });
+            if let Some(addr) = address {
+                if let Some(obj) = spk.as_object_mut() {
+                    obj.insert("address".to_string(), Value::String(addr));
+                }
+            }
+
+            json!({
+                "value": out.value() as f64 / 100_000_000.0,
+                "n": n as u32,
+                "scriptPubKey": spk,
+            })
+        })
+        .collect();
 
     json!({
         "txid": hex::encode(tx.hash()),
-        "hash": hex::encode(tx.hash()),
+        "wtxid": hex::encode(tx.wtxid()),
+        "hash": hex::encode(tx.wtxid()),
         "version": tx.version(),
         "size": tx_size,
         "weight": weight,
+        "vsize": vsize,
         "locktime": tx.lock_time(),
+        "vin": vin,
+        "vout": vout,
     })
 }
 
