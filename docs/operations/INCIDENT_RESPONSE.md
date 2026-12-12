@@ -133,7 +133,6 @@ This document outlines the incident response procedures for the Supernova blockc
 | Channel | Purpose | Update Frequency |
 |---------|---------|------------------|
 | status.supernova.io | Public status page | Real-time |
-| @SupernovaStatus (Twitter) | User updates | As needed |
 | Discord Announcements | Community updates | As needed |
 | Email List | Partner/exchange updates | Major incidents |
 

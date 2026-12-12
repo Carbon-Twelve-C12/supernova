@@ -777,4 +777,4 @@ Verify reward address:
 
 ---
 
-For more information, visit the [Supernova Documentation](https://docs.supernovanetwork.xyz) or join the community on [Discord](https://discord.gg/supernova). 
+For more information, visit the [Supernova Documentation](https://docs.supernovanetwork.xyz) or join the community on [Discord](https://discord.gg/4pyVBSGuk). 

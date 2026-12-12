@@ -96,7 +96,7 @@ docker exec supernova-node supernova-cli environmental status
 
 - **Full Guide**: [TESTNET_GUIDE.md](TESTNET_GUIDE.md)
 - **Troubleshooting**: [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
-- **Discord**: https://discord.gg/supernova
+- **Discord**: https://discord.gg/4pyVBSGuk
 - **API Docs**: https://api.testnet.supernovanetwork.xyz/docs
 
 ---

@@ -227,7 +227,7 @@ addresses. Your funds remain secure, but migration provides
 additional future protection.
 
 Migration Guide: https://docs.supernova.io/quantum-migration
-Status Updates: @SupernovaStatus
+Status Updates: https://discord.gg/4pyVBSGuk
 
 This is a PRECAUTIONARY measure. No funds have been compromised.
 ```

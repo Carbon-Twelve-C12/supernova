@@ -696,7 +696,7 @@ sudo systemctl start supernova-node
 
 ### Getting Help
 
-- [Supernova Discord Community](https://discord.gg/supernova)
+- [Supernova Discord Community](https://discord.gg/4pyVBSGuk)
 - [Supernova GitHub Issues](https://github.com/supernova/supernova/issues)
 - [Supernova Documentation](https://docs.supernovanetwork.xyz)
 
@@ -773,4 +773,4 @@ sudo systemctl start supernova-node
 
 You have now successfully installed and configured a Supernova blockchain node. Follow the post-installation steps to ensure your node is properly secured and monitored.
 
-For more information, refer to the [Supernova Documentation](https://docs.supernovanetwork.xyz) or join the [Supernova Community](https://discord.gg/supernova) for assistance. 
+For more information, refer to the [Supernova Documentation](https://docs.supernovanetwork.xyz) or join the [Supernova Community](https://discord.gg/4pyVBSGuk) for assistance. 

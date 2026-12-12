@@ -434,7 +434,7 @@ Options:
 
 ### Community Resources
 
-- **Discord:** [discord.supernovanetwork.xyz](https://discord.gg/RJ3FpAnG) - Community support
+- **Discord:** [discord.gg/4pyVBSGuk](https://discord.gg/4pyVBSGuk) - Community support
 - **Documentation:** [docs.supernovanetwork.xyz](https://docs.supernovanetwork.xyz)
 - **Block Explorer:** Coming soon.
 

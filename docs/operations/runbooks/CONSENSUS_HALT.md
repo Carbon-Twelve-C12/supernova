@@ -150,7 +150,7 @@ Current Block Height: [HEIGHT]
 
 Updates will be posted every 15 minutes.
 
-Follow @SupernovaStatus for updates.
+Follow Discord (https://discord.gg/4pyVBSGuk) and GitHub Releases for updates.
 ```
 
 ## Post-Incident

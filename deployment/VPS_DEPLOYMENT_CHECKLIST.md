@@ -192,7 +192,7 @@ ufw enable
 ## Support Resources
 
 - **Documentation**: https://docs.supernovanetwork.xyz
-- **Discord**: https://discord.gg/supernova
+- **Discord**: https://discord.gg/4pyVBSGuk
 - **GitHub Issues**: https://github.com/mjohnson518/supernova/issues
 - **Email Support**: support@supernovanetwork.xyz
 
