@@ -164,26 +164,56 @@ impl Node {
         // Initialize chain state
         let chain_state = Arc::new(RwLock::new(ChainState::new(Arc::clone(&db))?));
 
-        // Initialize genesis block if needed
-        if chain_state
-            .read()
-            .map_err(|_| NodeError::General("Chain state lock poisoned".to_string()))?
-            .get_height()
-            == 0
-        {
+        // Initialize genesis block only when the database has no persisted genesis yet.
+        // At height 0 after first boot, `get_height() == 0` still holds while
+        // `get_best_block_hash()` and `get_genesis_hash()` are already populated.
+        let needs_genesis = {
+            let state = chain_state
+                .read()
+                .map_err(|_| NodeError::General("Chain state lock poisoned".to_string()))?;
+            state.get_height() == 0
+                && state.get_best_block_hash() == [0u8; 32]
+                && state.get_genesis_hash() == [0u8; 32]
+        };
+
+        if needs_genesis {
             tracing::info!("Creating genesis block for chain: {}", config.node.chain_id);
-            
+
             // Create genesis block
             let genesis_block = crate::blockchain::create_genesis_block(&config.node.chain_id)
                 .map_err(|e| NodeError::General(format!("Genesis creation failed: {}", e)))?;
-            
+
             chain_state
                 .write()
                 .map_err(|_| NodeError::General("Chain state lock poisoned".to_string()))?
                 .initialize_with_genesis(genesis_block)
                 .map_err(NodeError::StorageError)?;
-                
+
             tracing::info!("Genesis block initialized successfully");
+        } else {
+            let expected_genesis = crate::blockchain::create_genesis_block(&config.node.chain_id)
+                .map_err(|e| NodeError::General(format!("Genesis verification failed: {}", e)))?;
+            let (stored_genesis, stored_height) = {
+                let state = chain_state
+                    .read()
+                    .map_err(|_| NodeError::General("Chain state lock poisoned".to_string()))?;
+                (state.get_genesis_hash(), state.get_height())
+            };
+            if stored_genesis != [0u8; 32] && stored_genesis != expected_genesis.hash() {
+                return Err(NodeError::StorageError(
+                    crate::storage::StorageError::DatabaseError(format!(
+                        "Stored genesis hash {} does not match chain '{}' genesis {}",
+                        hex::encode(stored_genesis),
+                        config.node.chain_id,
+                        hex::encode(expected_genesis.hash()),
+                    )),
+                ));
+            }
+            tracing::info!(
+                "Loaded existing chain state (genesis={}, height={})",
+                hex::encode(&stored_genesis[..8]),
+                stored_height
+            );
         }
         
         // Initialize mempool
