@@ -520,6 +520,7 @@ impl WalletManager {
             confirmations: 10, // Enough confirmations for spending
             spendable: true,
             solvable: true,
+            is_coinbase: false,
             label: Some("test_utxo".to_string()),
         };
         

@@ -109,8 +109,8 @@ async fn get_info(
     let chain_work = format!("0x{:x}", (difficulty * height as f64) as u128);
     let verification_progress = node.network().get_sync_progress();
 
-    // Get network info
-    let connections = node.network().peer_count_sync() as u32;
+    // Get network info (await live peer count from P2P proxy, not stale cache)
+    let connections = node.network().peer_count().await as u32;
 
     // Get mempool info
     let mempool_size = node.mempool().size();
@@ -172,15 +172,19 @@ async fn get_blockchain_info(
         data: None,
     })?;
 
-    let best_block_hash = if height > 0 {
-        storage.get_block_hash_by_height(height).map_err(|e| JsonRpcError {
+    let best_block_hash = storage
+        .get_block_hash_by_height(height)
+        .map_err(|e| JsonRpcError {
             code: ErrorCode::BlockchainError as i32,
             message: format!("Failed to get best block hash: {}", e),
             data: None,
-        })?.unwrap_or([0u8; 32])
-    } else {
-        [0u8; 32]
-    };
+        })?
+        .unwrap_or_else(|| {
+            node.chain_state()
+                .read()
+                .map(|c| c.get_best_block_hash())
+                .unwrap_or([0u8; 32])
+        });
 
     let (difficulty, median_time) = if height > 0 {
         if let Ok(Some(block)) = storage.get_block(&best_block_hash) {
@@ -195,6 +199,8 @@ async fn get_blockchain_info(
     let chain_work = format!("0x{:x}", (difficulty * height as f64) as u128);
     let verification_progress = node.network().get_sync_progress();
     let size_on_disk = directory_size_on_disk(storage.path());
+    let connections = node.network().peer_count().await as u32;
+    let mempool_size = node.mempool().size();
 
     Ok(json!({
         "chain": node.config().read()
@@ -213,45 +219,123 @@ async fn get_blockchain_info(
         "pruned": false,
         "chainwork": chain_work,
         "size_on_disk": size_on_disk,
+        "connections": connections,
+        "mempoolSize": mempool_size,
+        "averageBlockTime": 150,
     }))
 }
 
-/// Get block by hash
+/// Get block by hash or numeric height (supports both u8 and boolean verbosity).
 async fn get_block(
     params: Value,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
-    // Extract parameters
-    #[derive(serde::Deserialize)]
-    struct Params {
-        blockhash: String,
-        #[serde(default = "default_verbosity")]
-        verbosity: u8,
-    }
+    let parse_verbosity = |val: Option<&Value>| -> Result<u8, JsonRpcError> {
+        match val {
+            None | Some(Value::Null) => Ok(1),
+            Some(Value::Bool(b)) => Ok(if *b { 1 } else { 0 }),
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| JsonRpcError {
+                    code: ErrorCode::InvalidParams as i32,
+                    message: "Invalid verbosity parameter (must be 0, 1, or 2)".to_string(),
+                    data: None,
+                }),
+            _ => Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Invalid verbosity parameter (must be boolean or 0, 1, 2)".to_string(),
+                data: None,
+            }),
+        }
+    };
 
-    fn default_verbosity() -> u8 { 1 }
+    let (block_ref, verbosity): (Value, u8) = match params {
+        Value::Array(arr) if !arr.is_empty() => {
+            let v = parse_verbosity(arr.get(1))?;
+            let id = arr.first().cloned().unwrap_or(Value::Null);
+            (id, v)
+        }
+        Value::Object(map) => {
+            let v = parse_verbosity(map.get("verbosity"))?;
+            let id = map
+                .get("blockhash")
+                .or_else(|| map.get("hash"))
+                .or_else(|| map.get("height"))
+                .cloned()
+                .ok_or_else(|| JsonRpcError {
+                    code: ErrorCode::InvalidParams as i32,
+                    message: "Missing blockhash or height parameter".to_string(),
+                    data: None,
+                })?;
+            (id, v)
+        }
+        _ => {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Expected [blockhash_or_height, verbosity?]".to_string(),
+                data: None,
+            });
+        }
+    };
 
-    let params: Params = extract_params(params)?;
-
-    // Parse hash from hex
-    let hash_bytes = hex::decode(&params.blockhash).map_err(|_| JsonRpcError {
-        code: ErrorCode::InvalidParams as i32,
-        message: "Invalid block hash format".to_string(),
-        data: None,
-    })?;
-
-    let mut hash = [0u8; 32];
-    if hash_bytes.len() != 32 {
-        return Err(JsonRpcError {
-            code: ErrorCode::InvalidParams as i32,
-            message: "Invalid block hash length".to_string(),
-            data: None,
-        });
-    }
-    hash.copy_from_slice(&hash_bytes);
+    let storage = node.storage();
+    let (hash, label): ([u8; 32], String) = match block_ref {
+        Value::Number(n) => {
+            let h = n.as_u64().ok_or_else(|| JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Block height must be a non-negative integer".to_string(),
+                data: None,
+            })?;
+            let resolved = storage
+                .get_block_hash_by_height(h)
+                .map_err(|e| JsonRpcError {
+                    code: ErrorCode::BlockchainError as i32,
+                    message: format!("Failed to resolve block height {}: {}", h, e),
+                    data: None,
+                })?
+                .or_else(|| {
+                    if h == 0 {
+                        node.chain_state().read().ok().map(|c| c.get_genesis_hash())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|bh| *bh != [0u8; 32])
+                .ok_or_else(|| JsonRpcError {
+                    code: ErrorCode::BlockchainError as i32,
+                    message: format!("Block not found at height {}", h),
+                    data: None,
+                })?;
+            (resolved, h.to_string())
+        }
+        Value::String(s) => {
+            let hash_bytes = hex::decode(&s).map_err(|_| JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Invalid block hash format".to_string(),
+                data: None,
+            })?;
+            let mut arr = [0u8; 32];
+            if hash_bytes.len() != 32 {
+                return Err(JsonRpcError {
+                    code: ErrorCode::InvalidParams as i32,
+                    message: "Invalid block hash length".to_string(),
+                    data: None,
+                });
+            }
+            arr.copy_from_slice(&hash_bytes);
+            (arr, s)
+        }
+        _ => {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Block identifier must be a 64-char hex hash or integer height".to_string(),
+                data: None,
+            });
+        }
+    };
 
     // Get block
-    let storage = node.storage();
     let block = storage.get_block(&hash).map_err(|e| JsonRpcError {
         code: ErrorCode::BlockchainError as i32,
         message: format!("Failed to get block: {}", e),
@@ -262,13 +346,13 @@ async fn get_block(
         Some(block) => block,
         None => return Err(JsonRpcError {
             code: ErrorCode::BlockchainError as i32,
-            message: format!("Block not found: {}", params.blockhash),
+            message: format!("Block not found: {}", label),
             data: None,
         }),
     };
 
     // Format response based on verbosity
-    match params.verbosity {
+    match verbosity {
         0 => {
             // Return hex-encoded serialized block
             let serialized = bincode::serialize(&block).map_err(|e| JsonRpcError {
@@ -282,13 +366,13 @@ async fn get_block(
         1 | 2 => {
             // Format block as JSON
             let mut txids = Vec::with_capacity(block.transactions().len());
-            let mut txs = Vec::with_capacity(if params.verbosity == 2 { block.transactions().len() } else { 0 });
+            let mut txs = Vec::with_capacity(if verbosity == 2 { block.transactions().len() } else { 0 });
 
             for tx in block.transactions() {
                 let txid = tx.hash();
                 txids.push(hex::encode(txid));
 
-                if params.verbosity == 2 {
+                if verbosity == 2 {
                     // Full transaction details for verbosity 2
                     txs.push(format_transaction(tx));
                 }
@@ -299,6 +383,21 @@ async fn get_block(
 
             let block_size = bincode::serialize(&block).unwrap_or_default().len();
             let difficulty = calculate_difficulty_from_bits(block.header().bits());
+            let prev_hash_hex = hex::encode(block.prev_block_hash());
+            let merkle_root_hex = hex::encode(block.merkle_root());
+            let validator_address = block
+                .transactions()
+                .first()
+                .and_then(|tx| tx.outputs().first())
+                .map(|out| {
+                    let s = out.script_pubkey();
+                    if s.is_empty() {
+                        "genesis".to_string()
+                    } else {
+                        hex::encode(&s[..s.len().min(32)])
+                    }
+                })
+                .unwrap_or_else(|| "genesis".to_string());
 
             let mut result = json!({
                 "hash": hex::encode(block.hash()),
@@ -306,13 +405,18 @@ async fn get_block(
                 "size": block_size,
                 "height": block.height(),
                 "version": block.version(),
-                "merkleroot": hex::encode(block.merkle_root()),
-                "tx": if params.verbosity == 2 { Value::Array(txs) } else { Value::Array(txids.into_iter().map(Value::String).collect()) },
+                "merkleroot": merkle_root_hex,
+                "merkleRoot": merkle_root_hex,
+                "tx": if verbosity == 2 { Value::Array(txs) } else { Value::Array(txids.into_iter().map(Value::String).collect()) },
+                "transactions": block.transactions().len(),
                 "time": block.timestamp(),
+                "timestamp": block.timestamp(),
                 "nonce": block.nonce(),
                 "bits": format!("{:08x}", block.header().bits()),
                 "difficulty": difficulty,
-                "previousblockhash": hex::encode(block.prev_block_hash()),
+                "previousblockhash": prev_hash_hex,
+                "previousHash": prev_hash_hex,
+                "validatorAddress": validator_address,
             });
 
             if block.height() > 0 {
@@ -850,7 +954,7 @@ async fn get_network_info(
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
     let network = node.network();
-    let connections = network.peer_count_sync() as u32;
+    let connections = network.peer_count().await as u32;
 
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION").replace(".", ""),
@@ -1717,7 +1821,7 @@ async fn get_network_stats(
     };
 
     let network_hashrate = calculate_hashrate(difficulty, 150); // 2.5 minute block time
-    let connections = node.network().peer_count_sync() as u32;
+    let connections = node.network().peer_count().await as u32;
     let mempool_size = node.mempool().size();
 
     // Source carbon intensity and renewable-mining share from the environmental

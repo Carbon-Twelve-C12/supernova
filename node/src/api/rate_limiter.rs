@@ -21,21 +21,24 @@ pub struct ApiRateLimitConfig;
 impl ApiRateLimitConfig {
     /// Maximum requests per IP per minute (global limit)
     /// 
-    /// SECURITY: Prevents single IP from flooding all endpoints.
-    pub const MAX_REQUESTS_PER_IP_PER_MINUTE: usize = 60;
+    /// SECURITY: Prevents single IP from flooding all endpoints while allowing
+    /// bursty explorer/dashboard read traffic (10-block page loads + polling).
+    pub const MAX_REQUESTS_PER_IP_PER_MINUTE: usize = 240;
     
     /// Maximum requests per endpoint per IP per minute
     /// 
-    /// SECURITY: Prevents targeting specific expensive endpoints.
-    pub const MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE: usize = 30;
+    /// SECURITY: Prevents targeting specific expensive endpoints while allowing
+    /// parallel `getblock` calls from block explorers.
+    pub const MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE: usize = 180;
     
     /// Rate limit window duration
     pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60); // 1 minute
     
     /// Maximum concurrent requests per IP
     /// 
-    /// SECURITY: Prevents request queue saturation.
-    pub const MAX_CONCURRENT_REQUESTS_PER_IP: usize = 5;
+    /// SECURITY: Prevents request queue saturation while supporting parallel
+    /// explorer queries (e.g. 10x `getblock` + telemetry in flight).
+    pub const MAX_CONCURRENT_REQUESTS_PER_IP: usize = 24;
     
     /// Expensive endpoint multiplier
     /// 

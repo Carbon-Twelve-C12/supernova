@@ -12,6 +12,26 @@ use crate::api_facade::ApiFacade;
 use crate::api::rate_limiter::{ApiRateLimiter, ApiRateLimitConfig, is_expensive_endpoint};
 use types::{JsonRpcRequest, JsonRpcResponse, ErrorCode};
 
+/// Extract the client IP for rate limiting. Honors `X-Real-IP` only when the
+/// direct TCP peer is loopback (trusted local reverse proxy such as nginx).
+fn extract_client_ip(http_req: &HttpRequest) -> std::net::IpAddr {
+    let peer_ip = http_req
+        .peer_addr()
+        .map(|addr| addr.ip())
+        .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if peer_ip.is_loopback() {
+        if let Some(real_ip) = http_req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        {
+            return real_ip;
+        }
+    }
+    peer_ip
+}
+
 /// JSON-RPC request handler
 /// 
 /// Enhanced with rate limiting to prevent API DoS attacks.
@@ -25,10 +45,7 @@ pub async fn handle_jsonrpc(
     let id = req.id.clone();
 
     // SECURITY: Extract client IP address for rate limiting
-    let client_ip = http_req
-        .peer_addr()
-        .map(|addr| addr.ip())
-        .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let client_ip = extract_client_ip(&http_req);
 
     // SECURITY: Check if endpoint is expensive
     let is_expensive = is_expensive_endpoint(&req.method);
@@ -127,10 +144,7 @@ pub async fn handle_jsonrpc_batch(
     // must NOT be a bypass for the DoS protection enforced on the single-call
     // path — each sub-request is dispatched serially and counts against the
     // same per-IP / per-endpoint / concurrency limits.
-    let client_ip = http_req
-        .peer_addr()
-        .map(|addr| addr.ip())
-        .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let client_ip = extract_client_ip(&http_req);
 
     let mut responses = Vec::with_capacity(requests.len());
 
@@ -297,9 +311,10 @@ mod batch_limit_tests {
         let limiter = ApiRateLimiter::new();
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
-        // 60 tokens / 10 (expensive multiplier) = 6 expensive calls permitted.
+        let expected_budget = ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE
+            / ApiRateLimitConfig::EXPENSIVE_ENDPOINT_MULTIPLIER;
         let mut allowed = 0usize;
-        for _ in 0..12 {
+        for _ in 0..(expected_budget + 6) {
             match limiter.check_rate_limit(ip, "generate", true) {
                 Ok(()) => {
                     allowed += 1;
@@ -312,7 +327,7 @@ mod batch_limit_tests {
         }
 
         assert_eq!(
-            allowed, 6,
+            allowed, expected_budget,
             "expensive batch sub-requests must exhaust the per-IP budget, not bypass it"
         );
         assert!(
