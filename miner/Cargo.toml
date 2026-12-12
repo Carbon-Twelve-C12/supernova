@@ -3,6 +3,15 @@ name = "miner"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+description = "Standalone multi-threaded NIST FIPS 202 SHA3-512 PoW miner for Supernova"
+
+[[bin]]
+name = "supernova-miner"
+path = "src/main.rs"
+
+[[bin]]
+name = "verify-v3-vault"
+path = "src/bin/verify_v3_vault.rs"
 
 [dependencies]
 supernova-core = { path = "../supernova-core", features = ["lightning"] }
@@ -15,8 +24,12 @@ bincode = "1.3"
 rand = "0.8"
 rand_core = "0.6"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "1.0"
 num_cpus = "1.16"
+clap = { version = "4.3", features = ["derive", "env"] }
+reqwest = { version = "0.11", features = ["json"] }
+hex = "0.4"
 
 [dev-dependencies]
 tokio-test = "0.4"

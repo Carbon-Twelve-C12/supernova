@@ -177,14 +177,30 @@ impl WalletManager {
             }
         }
         
-        // Load existing UTXOs from storage
+        // Load existing UTXOs from storage, pruning any already spent on-chain so
+        // restarts never resurrect spent outputs.
         if let Ok(utxos) = storage.list_utxos() {
+            let mut pruned_spent: usize = 0;
             for utxo in utxos {
+                let still_unspent = match db.get_utxo(&utxo.txid, utxo.vout) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => true, // Fail-open on transient read error
+                };
+                if !still_unspent {
+                    let _ = storage.delete_utxo(&utxo.txid, utxo.vout);
+                    pruned_spent += 1;
+                    continue;
+                }
                 if let Err(e) = utxo_index.add_utxo(utxo) {
                     tracing::warn!("Failed to load UTXO: {}", e);
                 }
             }
-            tracing::info!("Loaded {} UTXOs from storage", utxo_index.total_utxos());
+            tracing::info!(
+                "Loaded {} live UTXOs from storage (pruned {} already-spent)",
+                utxo_index.total_utxos(),
+                pruned_spent
+            );
         }
 
         // Sync UTXO confirmation counts with current chain tip height on boot
@@ -364,21 +380,17 @@ impl WalletManager {
             let prev_txid = input.prev_tx_hash();
             let prev_vout = input.prev_output_index();
             
-            // Check if this spends one of our UTXOs
+            // Check if this spends one of our UTXOs (always prune from disk even if
+            // already marked pending-spent in memory during broadcast).
             if !self.utxo_index.is_spent(&prev_txid, prev_vout) {
                 if let Ok(_utxo) = self.utxo_index.get_utxo(&prev_txid, prev_vout) {
-                    // Mark as spent
                     self.utxo_index.mark_spent(&prev_txid, prev_vout)
                         .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-                    
-                    // Delete from storage
-                    self.storage.read()
-                        .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-                        .delete_utxo(&prev_txid, prev_vout)
-                        .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-                    
                     tracing::info!("UTXO spent: {}:{}", hex::encode(&prev_txid[..8]), prev_vout);
                 }
+            }
+            if let Ok(storage_guard) = self.storage.read() {
+                let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
             }
         }
         
@@ -462,15 +474,16 @@ impl WalletManager {
             .store_transaction(&txid, &transaction)
             .ok(); // Don't fail if history storage fails
         
-        // Mark input UTXOs as pending spent
+        // Mark input UTXOs as spent in memory and remove from disk storage
         for input in transaction.inputs() {
             let prev_txid = input.prev_tx_hash();
             let prev_vout = input.prev_output_index();
             
-            // Mark as spent in UTXO index (will be removed when block confirms)
             if let Err(e) = self.utxo_index.mark_spent(&prev_txid, prev_vout) {
                 tracing::warn!("Failed to mark UTXO as spent: {}", e);
-                // Don't fail the whole transaction for this
+            }
+            if let Ok(storage_guard) = self.storage.read() {
+                let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
             }
         }
         

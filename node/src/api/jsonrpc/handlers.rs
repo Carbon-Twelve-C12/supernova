@@ -1371,6 +1371,12 @@ async fn submit_block(
         return Ok(Value::String("duplicate-or-inconclusive".to_string()));
     }
 
+    // Evict confirmed transactions from mempool
+    let mempool = node.mempool();
+    for tx in block.transactions() {
+        mempool.remove_transaction(&tx.hash());
+    }
+
     // Scan block for wallet transactions
     let wallet_manager = node.wallet_manager();
     if let Ok(wallet) = wallet_manager.write() {

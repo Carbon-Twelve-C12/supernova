@@ -53,7 +53,8 @@ pub struct Address {
     address_type: AddressType,
     /// Public key hash (32 bytes from SHA3-512)
     pubkey_hash: [u8; 32],
-    /// Post-quantum witness program version (`0` = ML-DSA-65, `1` = ML-DSA-87 default, `2` = SLH-DSA-256s Cold Vault)
+    /// Post-quantum witness program version (`0` = ML-DSA-65, `1` = ML-DSA-87 default,
+    /// `2` = SLH-DSA-256s Cold Vault, `3` = Timelocked Recovery Vault)
     #[serde(default = "default_witness_version")]
     witness_version: u8,
 }
@@ -160,12 +161,10 @@ impl Address {
         let decoded = Vec::<u8>::from_base32(&data)
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
         
-        // Canonical payload is 33 bytes: [witness_version (0..=15) || 32-byte pubkey_hash]
-        if decoded.len() != 33 {
-            return Err(AddressError::InvalidFormat(format!(
-                "Invalid address payload length: expected 33 bytes ([version || 32-byte hash]), got {}",
-                decoded.len()
-            )));
+        // Canonical payload is 33 bytes for v0/v1/v2 ([version || 32-byte hash])
+        // or 37 bytes for v3 Timelocked Recovery Vault ([0x03 || 32-byte commitment || 4-byte delay_le]).
+        if decoded.is_empty() {
+            return Err(AddressError::InvalidFormat("Empty address payload".to_string()));
         }
         let witness_version = decoded[0];
         if witness_version > 15 {
@@ -174,10 +173,24 @@ impl Address {
                 witness_version
             )));
         }
-        
+
+        if witness_version == 3 && decoded.len() == 37 {
+            let delay = u32::from_le_bytes([decoded[33], decoded[34], decoded[35], decoded[36]]);
+            if delay == 0 {
+                return Err(AddressError::InvalidFormat(
+                    "v3 Recovery Vault delay_blocks must be >= 1".to_string(),
+                ));
+            }
+        } else if decoded.len() != 33 {
+            return Err(AddressError::InvalidFormat(format!(
+                "Invalid address payload length: expected 33 bytes (or 37 for v3 vault), got {}",
+                decoded.len()
+            )));
+        }
+
         let mut pubkey_hash = [0u8; 32];
         pubkey_hash.copy_from_slice(&decoded[1..33]);
-        
+
         Ok(Self {
             address: address.to_ascii_lowercase(),
             address_type: AddressType::Standard,
@@ -201,9 +214,23 @@ impl Address {
         self.witness_version
     }
 
-    /// Encode this address as a canonical 34-byte versioned `OutputDescriptor` scriptPubKey:
-    /// `[witness_version: u8][0x20][32-byte SHA3-512(pk)[..32]]`.
+    /// Encode this address as a canonical versioned `OutputDescriptor` scriptPubKey:
+    /// - `v0`/`v1`/`v2`: 34 bytes `[witness_version][0x20][32-byte hash]`
+    /// - `v3` Recovery Vault: 38 bytes `[0x03][0x24][32-byte commitment][4-byte delay_le]`
     pub fn to_script_pubkey(&self) -> Vec<u8> {
+        if self.witness_version == 3 {
+            if let Ok((_, data, Variant::Bech32m)) = bech32::decode(&self.address) {
+                if let Ok(decoded) = Vec::<u8>::from_base32(&data) {
+                    if decoded.len() == 37 && decoded[0] == 3 {
+                        let mut script = Vec::with_capacity(38);
+                        script.push(3);
+                        script.push(36);
+                        script.extend_from_slice(&decoded[1..37]);
+                        return script;
+                    }
+                }
+            }
+        }
         let mut script = Vec::with_capacity(34);
         script.push(self.witness_version);
         script.push(0x20);

@@ -297,8 +297,12 @@ enum SwarmEventWrapper {
     },
     Message {
         peer_id: PeerId,
+        source_peer: Option<PeerId>,
         topic: String,
         data: Vec<u8>,
+    },
+    PqTopicSubscribed {
+        peer_id: PeerId,
     },
     Discovered {
         peers: Vec<PeerId>,
@@ -334,9 +338,15 @@ impl SwarmEventWrapper {
                             ..
                         } => Ok(SwarmEventWrapper::Message {
                             peer_id: propagation_source,
+                            source_peer: message.source,
                             topic: message.topic.to_string(),
                             data: message.data,
                         }),
+                        gossipsub::Event::Subscribed { peer_id, topic }
+                            if topic == TopicHash::from_raw("pq-handshake") =>
+                        {
+                            Ok(SwarmEventWrapper::PqTopicSubscribed { peer_id })
+                        }
                         _ => Err("Unhandled gossipsub event".into()),
                     },
                     SupernovaBehaviourEvent::Mdns(mdns_event) => match mdns_event {
@@ -1113,6 +1123,7 @@ impl P2PNetwork {
                                                     gossipsub::Event::Message { propagation_source, message, .. } => {
                                                         let wrapped = SwarmEventWrapper::Message {
                                                             peer_id: propagation_source,
+                                                            source_peer: message.source,
                                                             topic: message.topic.to_string(),
                                                             data: message.data,
                                                         };
@@ -1120,6 +1131,11 @@ impl P2PNetwork {
                                                     }
                                                     gossipsub::Event::Subscribed { peer_id, topic } => {
                                                         info!("✓ Peer {} SUBSCRIBED to topic: {}", peer_id, topic);
+                                                        if topic == TopicHash::from_raw("pq-handshake") {
+                                                            let _ = swarm_event_tx
+                                                                .send(SwarmEventWrapper::PqTopicSubscribed { peer_id })
+                                                                .await;
+                                                        }
                                                     }
                                                     gossipsub::Event::Unsubscribed { peer_id, topic } => {
                                                         warn!("✗ Peer {} UNSUBSCRIBED from topic: {}", peer_id, topic);
@@ -1905,8 +1921,44 @@ impl P2PNetwork {
             SwarmEventWrapper::IncomingConnection { local_addr } => {
                 debug!("Incoming connection on {}", local_addr);
             }
+            SwarmEventWrapper::PqTopicSubscribed { peer_id } => {
+                // Deterministic tie-breaker: lexicographically smaller PeerId initiates
+                // once the peer has actually subscribed to `pq-handshake`, avoiding the
+                // ConnectionEstablished pre-subscription race and duplicate inits.
+                let already_active = pq_ctx.pq_sessions.read().await.contains_key(&peer_id)
+                    || pq_ctx.pending_pq_handshakes.read().await.contains_key(&peer_id);
+                if !already_active && pq_ctx.local_peer_id.to_bytes() < peer_id.to_bytes() {
+                    let binding = Self::pq_channel_binding(&pq_ctx.local_peer_id, &peer_id);
+                    match pq_ctx.quantum_p2p.initiate_hybrid_handshake_bound(&binding) {
+                        Ok((init, pending)) => {
+                            pq_ctx
+                                .pending_pq_handshakes
+                                .write()
+                                .await
+                                .insert(peer_id, pending);
+                            let msg = Message::PqHandshakeInit {
+                                target_peer: peer_id.to_bytes(),
+                                init,
+                            };
+                            if let Ok(bytes) = bincode::serialize(&msg) {
+                                let _ = swarm_cmd_tx.try_send(SwarmCommand::Publish(
+                                    TopicHash::from_raw("pq-handshake"),
+                                    bytes,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Failed to initiate Hybrid X25519+ML-KEM-1024 handshake with {}: {}",
+                                peer_id, e
+                            );
+                        }
+                    }
+                }
+            }
             SwarmEventWrapper::Message {
                 peer_id,
+                source_peer,
                 topic: _,
                 data,
             } => {
@@ -2088,16 +2140,19 @@ impl P2PNetwork {
                         }
                         Message::PqHandshakeInit { target_peer, init } => {
                             if target_peer == pq_ctx.local_peer_id.to_bytes() {
+                                // Use libp2p-authenticated message author (not gossipsub relay hop)
+                                // so channel binding matches the initiator even over multi-hop mesh.
+                                let author_peer = source_peer.unwrap_or(peer_id);
                                 let binding =
-                                    Self::pq_channel_binding(&pq_ctx.local_peer_id, &peer_id);
+                                    Self::pq_channel_binding(&pq_ctx.local_peer_id, &author_peer);
                                 match pq_ctx
                                     .quantum_p2p
                                     .respond_hybrid_handshake_bound(&init, &binding)
                                 {
                                     Ok((response, session)) => {
-                                        pq_ctx.pq_sessions.write().await.insert(peer_id, session);
+                                        pq_ctx.pq_sessions.write().await.insert(author_peer, session);
                                         let reply = Message::PqHandshakeResponse {
-                                            target_peer: peer_id.to_bytes(),
+                                            target_peer: author_peer.to_bytes(),
                                             response,
                                         };
                                         if let Ok(bytes) = bincode::serialize(&reply) {
@@ -2108,13 +2163,13 @@ impl P2PNetwork {
                                         }
                                         info!(
                                             "Established Hybrid X25519+ML-KEM-1024 session with peer {} (responder)",
-                                            peer_id
+                                            author_peer
                                         );
                                     }
                                     Err(e) => {
                                         warn!(
                                             "Hybrid PQ handshake init from {} failed verification: {}",
-                                            peer_id, e
+                                            author_peer, e
                                         );
                                     }
                                 }
@@ -2125,11 +2180,12 @@ impl P2PNetwork {
                             response,
                         } => {
                             if target_peer == pq_ctx.local_peer_id.to_bytes() {
+                                let author_peer = source_peer.unwrap_or(peer_id);
                                 let pending =
-                                    pq_ctx.pending_pq_handshakes.write().await.remove(&peer_id);
+                                    pq_ctx.pending_pq_handshakes.write().await.remove(&author_peer);
                                 if let Some(pending) = pending {
                                     let binding =
-                                        Self::pq_channel_binding(&pq_ctx.local_peer_id, &peer_id);
+                                        Self::pq_channel_binding(&pq_ctx.local_peer_id, &author_peer);
                                     match pq_ctx.quantum_p2p.complete_hybrid_handshake_bound(
                                         pending, &response, &binding,
                                     ) {
@@ -2138,16 +2194,16 @@ impl P2PNetwork {
                                                 .pq_sessions
                                                 .write()
                                                 .await
-                                                .insert(peer_id, session);
+                                                .insert(author_peer, session);
                                             info!(
                                                 "Established Hybrid X25519+ML-KEM-1024 session with peer {} (initiator)",
-                                                peer_id
+                                                author_peer
                                             );
                                         }
                                         Err(e) => {
                                             warn!(
                                                 "Hybrid PQ handshake response from {} failed verification: {}",
-                                                peer_id, e
+                                                author_peer, e
                                             );
                                         }
                                     }
@@ -2156,10 +2212,11 @@ impl P2PNetwork {
                         }
                         Message::PqEncryptedFrame { target_peer, frame } => {
                             if target_peer == pq_ctx.local_peer_id.to_bytes() {
+                                let author_peer = source_peer.unwrap_or(peer_id);
                                 let decrypted = {
                                     let mut sessions = pq_ctx.pq_sessions.write().await;
                                     sessions
-                                        .get_mut(&peer_id)
+                                        .get_mut(&author_peer)
                                         .map(|s| s.decrypt_frame(&frame))
                                 };
                                 match decrypted {
