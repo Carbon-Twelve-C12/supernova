@@ -201,12 +201,33 @@ where
             });
         }
 
-        // Get client IP for rate limiting
-        let client_ip = req
-            .connection_info()
+        // Get client IP for rate limiting. When the direct TCP peer is loopback
+        // (trusted local reverse proxy such as nginx), honor `X-Real-IP` so an
+        // external scanner failing auth only blocks its own IP — never 127.0.0.1.
+        let peer_ip = req
             .peer_addr()
-            .unwrap_or("unknown")
-            .to_string();
+            .map(|a| a.ip())
+            .or_else(|| {
+                req.connection_info()
+                    .peer_addr()
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            });
+        let client_ip = if peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false) {
+            req.headers()
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| {
+                    peer_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                })
+        } else {
+            peer_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
 
         // Check if IP is blocked due to too many failed attempts
         if self.rate_limiter.is_blocked(&client_ip) {

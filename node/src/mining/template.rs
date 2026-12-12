@@ -84,6 +84,7 @@ impl BlockTemplate {
         // This replaces a hardcoded easy `0x207fffff`, which the testnet floor
         // (0x1e0fffff) would reject.
         let difficulty_bits = chain.get_difficulty_target();
+        let db = Arc::clone(chain.get_db());
 
         drop(chain); // Release lock
         
@@ -121,9 +122,8 @@ impl BlockTemplate {
         let mut spent_in_block: std::collections::HashSet<([u8; 32], u32)> =
             std::collections::HashSet::new();
         let mut cumulative_weight: u64 = 0;
-        let mut total_fees: u64 = 0;
 
-        for (tx, fee, weight) in candidates {
+        for (tx, _estimated_fee, weight) in candidates {
             // Skip any transaction conflicting with an input already selected in this block
             if tx
                 .inputs()
@@ -136,15 +136,10 @@ impl BlockTemplate {
                 Some(w) if w <= max_tx_weight => w,
                 _ => continue,
             };
-            let next_fees = match total_fees.checked_add(fee) {
-                Some(f) => f,
-                None => continue,
-            };
             for inp in tx.inputs() {
                 spent_in_block.insert((inp.prev_tx_hash(), inp.prev_output_index()));
             }
             cumulative_weight = next_weight;
-            total_fees = next_fees;
             selected_txs.push(tx);
         }
 
@@ -194,6 +189,36 @@ impl BlockTemplate {
             }
             ordered
         };
+
+        // Compute exact consensus-matching UTXO fees (`sum(prevouts) - sum(outputs)`)
+        // rather than relying on mempool `fee_rate * raw_size` estimates, which can
+        // diverge from SegWit/PQ witness-discounted fees and violate the coinbase cap.
+        let mut intra_block_utxos: std::collections::HashMap<
+            ([u8; 32], u32),
+            supernova_core::types::transaction::TransactionOutput,
+        > = std::collections::HashMap::new();
+        let mut verified_txs = Vec::with_capacity(selected_txs.len());
+        let mut total_fees: u64 = 0;
+
+        for tx in selected_txs {
+            let get_prevout = |txid: &[u8; 32], vout: u32| {
+                if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                    return Some(out.clone());
+                }
+                db.get_utxo(txid, vout).ok().flatten()
+            };
+            if let Some(fee) = tx.calculate_fee(&get_prevout) {
+                if let Some(next_fees) = total_fees.checked_add(fee) {
+                    total_fees = next_fees;
+                    let tx_hash = tx.hash();
+                    for (vout, out) in tx.outputs().iter().enumerate() {
+                        intra_block_utxos.insert((tx_hash, vout as u32), out.clone());
+                    }
+                    verified_txs.push(tx);
+                }
+            }
+        }
+        let selected_txs = verified_txs;
 
         // Build coinbase transaction (100% of block subsidy + real mempool fees to miner)
         let mut coinbase = build_coinbase_transaction(

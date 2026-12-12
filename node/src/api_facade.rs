@@ -4,6 +4,7 @@
 //! shared across threads in the API server.
 
 use crate::api::types::*;
+use crate::environmental::green_store::GreenAttestationStore;
 use crate::environmental::EnvironmentalMonitor;
 use crate::mempool::TransactionPool;
 use crate::network::NetworkProxy;
@@ -37,6 +38,8 @@ pub struct ApiFacade {
     wallet_manager: Arc<StdRwLock<WalletManager>>,
     /// Environmental monitor providing real energy/carbon telemetry
     environmental: Arc<EnvironmentalMonitor>,
+    /// Persistent Level-2 green-verification attestation store (ADR-0002)
+    green_store: Arc<GreenAttestationStore>,
     /// Testnet manager / faucet (if testnet mode is enabled)
     testnet_manager: Option<Arc<crate::testnet::NodeTestnetManager>>,
 }
@@ -90,6 +93,12 @@ impl ApiFacade {
             }
         };
 
+        let green_store_path = node
+            .config()
+            .read()
+            .map(|c| c.storage.db_path.join("green_attestations.json"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("./data/green_attestations.json"));
+
         Ok(Self {
             config: node.config(),
             db: node.db(),
@@ -101,6 +110,7 @@ impl ApiFacade {
             lightning_manager: node.lightning(),
             wallet_manager,
             environmental: Arc::new(EnvironmentalMonitor::new()),
+            green_store: Arc::new(GreenAttestationStore::open(green_store_path)),
             testnet_manager: node.testnet_manager(),
         })
     }
@@ -138,6 +148,11 @@ impl ApiFacade {
     /// Get environmental monitor (real energy/carbon telemetry)
     pub fn environmental(&self) -> Arc<EnvironmentalMonitor> {
         Arc::clone(&self.environmental)
+    }
+
+    /// Get persistent Level-2 green-verification attestation store (ADR-0002)
+    pub fn green_store(&self) -> Arc<GreenAttestationStore> {
+        Arc::clone(&self.green_store)
     }
 
     /// Get Lightning manager (if Lightning Network is enabled)

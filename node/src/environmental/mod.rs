@@ -1,3 +1,5 @@
+pub mod green_store;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};

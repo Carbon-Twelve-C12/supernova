@@ -47,16 +47,21 @@ pub async fn dispatch(
         "submitblock" => submit_block(params, node).await,
         "generate" => generate_blocks(params, node).await,
 
-        // Environmental methods
+        // Environmental & ADR-0002 Green-Verification methods
         "getenvironmentalmetrics" => get_environmental_metrics(params, node).await,
         "getenvironmentalinfo" => get_environmental_info(params, node).await,
         "getnetworkstats" => get_network_stats(params, node).await,
+        "getgreenattestations" => get_green_attestations(params, node).await,
+        "getnetworkgreenstats" => get_network_green_stats(params, node).await,
+        "submitgreenattestation" => submit_green_attestation(params, node).await,
+        "bootstraptestnetgreenquorum" => bootstrap_testnet_green_quorum(params, node).await,
 
         // Wallet methods
         "getnewaddress" => get_new_address(params, node).await,
         "getbalance" => get_balance(params, node).await,
         "listunspent" => list_unspent(params, node).await,
         "sendtoaddress" => send_to_address(params, node).await,
+        "requestfaucet" => request_faucet(params, node).await,
         
         // Network admin methods
         "addnode" => add_node(params, node).await,
@@ -1571,6 +1576,12 @@ async fn generate_blocks(
                 data: None,
             })?;
 
+        // Evict confirmed transactions from mempool
+        let mempool = node.mempool();
+        for tx in mined_block.transactions() {
+            mempool.remove_transaction(&tx.hash());
+        }
+
         // Scan block for wallet transactions
         let wallet_manager = node.wallet_manager();
         if let Ok(wallet) = wallet_manager.write() {
@@ -1740,6 +1751,230 @@ async fn get_environmental_info(
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
     environmental_info_json(&node.environmental())
+}
+
+/// List verified ADR-0002 green attestations, optionally filtered by Bech32
+/// address, hex pubkey hash, or node label (`params[0]`).
+async fn get_green_attestations(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let filter = match params {
+        Value::Array(ref arr) => arr
+            .first()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        _ => None,
+    };
+
+    let store = node.green_store();
+    let attestations = store
+        .list_attestations(filter.as_deref())
+        .map_err(|e| JsonRpcError {
+            code: ErrorCode::InternalError as i32,
+            message: format!("Failed to read green attestations: {}", e),
+            data: None,
+        })?;
+    let stats = store.network_stats().map_err(|e| JsonRpcError {
+        code: ErrorCode::InternalError as i32,
+        message: format!("Failed to read green network stats: {}", e),
+        data: None,
+    })?;
+
+    Ok(json!({
+        "committeeEpoch": stats.committee_epoch,
+        "committeeSize": stats.committee_size,
+        "committeeThreshold": stats.committee_threshold,
+        "totalAttestations": attestations.len(),
+        "nullifierCount": stats.nullifier_count,
+        "genesisMonetaryPolicy": stats.genesis_monetary_policy,
+        "attestations": attestations,
+    }))
+}
+
+/// Get network-wide ADR-0002 green verification summary.
+async fn get_network_green_stats(
+    _params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let stats = node.green_store().network_stats().map_err(|e| JsonRpcError {
+        code: ErrorCode::InternalError as i32,
+        message: format!("Failed to read green network stats: {}", e),
+        data: None,
+    })?;
+
+    serde_json::to_value(stats).map_err(|e| JsonRpcError {
+        code: ErrorCode::InternalError as i32,
+        message: format!("Failed to serialize green stats: {}", e),
+        data: None,
+    })
+}
+
+/// Submit a cryptographically signed ADR-0002 `GreenAttestation` for ML-DSA-65
+/// quorum verification, nullifier deduplication, and persistence.
+///
+/// Expected params: `[ { "attestation": <GreenAttestation>, "metadata": <AttestationMetadata> } ]`
+async fn submit_green_attestation(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    use crate::environmental::green_store::AttestationMetadata;
+    use green_verification::attestation::GreenAttestation;
+
+    let payload = match params {
+        Value::Array(ref arr) => arr.first().cloned().ok_or_else(|| JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Missing attestation submission object in params[0]".to_string(),
+            data: None,
+        })?,
+        Value::Object(_) => params,
+        _ => {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Invalid parameters for submitgreenattestation".to_string(),
+                data: None,
+            });
+        }
+    };
+
+    #[derive(serde::Deserialize)]
+    struct SubmissionPayload {
+        attestation: GreenAttestation,
+        metadata: AttestationMetadata,
+    }
+
+    let parsed: SubmissionPayload = serde_json::from_value(payload).map_err(|e| JsonRpcError {
+        code: ErrorCode::InvalidParams as i32,
+        message: format!("Invalid green attestation payload: {}", e),
+        data: None,
+    })?;
+
+    let current_height = node
+        .chain_state()
+        .read()
+        .map(|c| c.get_height())
+        .unwrap_or(0);
+
+    let verified = node
+        .green_store()
+        .submit_attestation(parsed.attestation, parsed.metadata, current_height)
+        .map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+            data: None,
+        })?;
+
+    serde_json::to_value(verified).map_err(|e| JsonRpcError {
+        code: ErrorCode::InternalError as i32,
+        message: format!("Failed to serialize verified attestation: {}", e),
+        data: None,
+    })
+}
+
+/// Testnet-only RPC: bootstrap a genuine 5-member ML-DSA-65 (Dilithium3) oracle
+/// committee (4-of-5 quorum) and sign + verify real `GreenAttestation` objects
+/// bound to the supplied testnet nodes.
+///
+/// Expected params: `[ [ { "nodeLabel": "...", "gridZone": "NL", "minerAddress": "nova1...", "energyType": "Wind", "mwhMilli": 1000 }, ... ] ]`
+#[cfg(feature = "testnet")]
+async fn bootstrap_testnet_green_quorum(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    use green_verification::types::EnergyType;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NodeBootstrapSpec {
+        node_label: String,
+        grid_zone: String,
+        miner_address: String,
+        #[serde(default = "default_energy_type")]
+        energy_type: String,
+        #[serde(default = "default_mwh_milli")]
+        mwh_milli: u64,
+    }
+
+    fn default_energy_type() -> String {
+        "Wind".to_string()
+    }
+    fn default_mwh_milli() -> u64 {
+        1000
+    }
+
+    let list_val = match params {
+        Value::Array(ref arr) if arr.len() == 1 && arr[0].is_array() => arr[0].clone(),
+        Value::Array(_) => params,
+        _ => {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Expected array of node bootstrap specs".to_string(),
+                data: None,
+            });
+        }
+    };
+
+    let specs: Vec<NodeBootstrapSpec> =
+        serde_json::from_value(list_val).map_err(|e| JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: format!("Invalid node bootstrap specs: {}", e),
+            data: None,
+        })?;
+
+    if specs.is_empty() || specs.len() > 32 {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Provide between 1 and 32 node specs".to_string(),
+            data: None,
+        });
+    }
+
+    let mut prepared = Vec::with_capacity(specs.len());
+    for s in specs {
+        let energy = match s.energy_type.to_ascii_lowercase().as_str() {
+            "solar" => EnergyType::Solar,
+            "wind" => EnergyType::Wind,
+            "hydro" => EnergyType::Hydro,
+            "geothermal" => EnergyType::Geothermal,
+            "nuclear" => EnergyType::Nuclear,
+            _ => EnergyType::Other,
+        };
+        prepared.push((s.node_label, s.grid_zone, s.miner_address, energy, s.mwh_milli));
+    }
+
+    let current_height = node
+        .chain_state()
+        .read()
+        .map(|c| c.get_height())
+        .unwrap_or(0);
+
+    let verified = node
+        .green_store()
+        .bootstrap_testnet_quorum(&prepared, current_height)
+        .map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+            data: None,
+        })?;
+
+    Ok(json!({
+        "bootstrapped": verified.len(),
+        "attestations": verified,
+    }))
+}
+
+#[cfg(not(feature = "testnet"))]
+async fn bootstrap_testnet_green_quorum(
+    _params: Value,
+    _node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    Err(JsonRpcError {
+        code: ErrorCode::MethodNotFound as i32,
+        message: "bootstraptestnetgreenquorum is only available in testnet mode".to_string(),
+        data: None,
+    })
 }
 
 /// Build the environmental-info JSON payload from real monitor telemetry.
@@ -2079,14 +2314,25 @@ async fn send_to_address(
         }
     };
     
+    let txid = send_to_address_internal(&address_str, amount_nova, comment, &node)?;
+    Ok(Value::String(txid))
+}
+
+/// Shared wallet transaction builder & broadcaster for `sendtoaddress` and `requestfaucet`.
+fn send_to_address_internal(
+    address_str: &str,
+    amount_nova: f64,
+    comment: Option<String>,
+    node: &web::Data<Arc<ApiFacade>>,
+) -> Result<String, JsonRpcError> {
     // Validate address format
     use wallet::quantum_wallet::Address;
-    let recipient_address = Address::from_str(&address_str)
+    let recipient_address = Address::from_str(address_str)
         .map_err(|e| JsonRpcError {
             code: -5, // Invalid address
             message: format!("Invalid address: {}", e),
-        data: None,
-    })?;
+            data: None,
+        })?;
 
     // Validate finite positive amount within the 42,000,000 NOVA hard supply cap (W3-07)
     if !amount_nova.is_finite() || amount_nova <= 0.0 || amount_nova > 42_000_000.0 {
@@ -2105,9 +2351,9 @@ async fn send_to_address(
             data: None,
         });
     }
-    
+
     // Acquire write lock across coin selection -> broadcast to serialize concurrent
-    // `sendtoaddress` RPC calls and prevent double-spending identical UTXOs (W3-01).
+    // sends and prevent double-spending identical UTXOs (W3-01).
     let wallet_manager = node.wallet_manager();
     let wallet = wallet_manager.write()
         .map_err(|_| JsonRpcError {
@@ -2115,7 +2361,7 @@ async fn send_to_address(
             message: "Wallet lock poisoned".to_string(),
             data: None,
         })?;
-    
+
     // Check balance
     let balance = wallet.get_balance(1)
         .map_err(|e| JsonRpcError {
@@ -2123,7 +2369,7 @@ async fn send_to_address(
             message: format!("Failed to check balance: {}", e),
             data: None,
         })?;
-    
+
     // Estimate fee using SegWit vbytes for default ML-DSA-87 (1 input, 2 outputs)
     use wallet::quantum_wallet::{KeyScheme, TransactionBuilder};
     let estimated_fee = TransactionBuilder::estimate_transaction_vbytes_for_scheme(
@@ -2132,14 +2378,14 @@ async fn send_to_address(
         KeyScheme::default(),
     ) as u64
         * 1000; // 1000 attonovas/vbyte
-    
+
     let total_needed = amount_attonovas.checked_add(estimated_fee)
         .ok_or_else(|| JsonRpcError {
             code: -3,
             message: "Amount overflow".to_string(),
             data: None,
         })?;
-    
+
     if balance < total_needed {
         return Err(JsonRpcError {
             code: -6, // Insufficient funds
@@ -2151,7 +2397,7 @@ async fn send_to_address(
             data: None,
         });
     }
-    
+
     // Get available UTXOs
     let utxos = wallet.list_unspent(1, 9999999, None)
         .map_err(|e| JsonRpcError {
@@ -2159,7 +2405,7 @@ async fn send_to_address(
             message: format!("Failed to get UTXOs: {}", e),
             data: None,
         })?;
-    
+
     if utxos.is_empty() {
         return Err(JsonRpcError {
             code: -6,
@@ -2167,16 +2413,16 @@ async fn send_to_address(
             data: None,
         });
     }
-    
+
     // Build transaction
     use wallet::quantum_wallet::BuilderConfig;
     let builder_config = BuilderConfig {
         fee_rate: 1000, // 1000 attonovas per byte
         ..Default::default()
     };
-    
+
     let mut builder = TransactionBuilder::new(wallet.keystore(), builder_config);
-    
+
     // Add output to recipient
     builder.add_output(recipient_address, amount_attonovas)
         .map_err(|e| JsonRpcError {
@@ -2184,7 +2430,7 @@ async fn send_to_address(
             message: format!("Failed to add output: {}", e),
             data: None,
         })?;
-    
+
     // Generate change address
     let change_address = wallet.generate_new_address(Some("change".to_string()))
         .map_err(|e| JsonRpcError {
@@ -2192,16 +2438,16 @@ async fn send_to_address(
             message: format!("Failed to generate change address: {}", e),
             data: None,
         })?;
-    
+
     let change_addr = Address::from_str(&change_address)
         .map_err(|e| JsonRpcError {
             code: -1,
             message: format!("Invalid change address: {}", e),
             data: None,
         })?;
-    
+
     builder.set_change_address(change_addr);
-    
+
     // Select coins
     builder.select_coins(&utxos)
         .map_err(|e| JsonRpcError {
@@ -2209,7 +2455,7 @@ async fn send_to_address(
             message: format!("Coin selection failed: {}", e),
             data: None,
         })?;
-    
+
     // Build and sign transaction
     let transaction = builder.build_and_sign()
         .map_err(|e| JsonRpcError {
@@ -2217,7 +2463,7 @@ async fn send_to_address(
             message: format!("Failed to build transaction: {}", e),
             data: None,
         })?;
-    
+
     // Submit to mempool and broadcast
     let txid = wallet.submit_transaction_to_mempool(transaction)
         .map_err(|e| JsonRpcError {
@@ -2228,7 +2474,7 @@ async fn send_to_address(
             message: format!("Failed to submit transaction: {}", e),
             data: None,
         })?;
-    
+
     tracing::info!(
         "Sent transaction {} ({} NOVA to {}){}",
         hex::encode(&txid[..8]),
@@ -2236,8 +2482,144 @@ async fn send_to_address(
         address_str,
         comment.as_ref().map(|c| format!(" - {}", c)).unwrap_or_default()
     );
-    
-    Ok(Value::String(hex::encode(txid)))
+
+    Ok(hex::encode(txid))
+}
+
+/// Request testnet tokens from the node faucet (real on-chain UTXO broadcast).
+#[cfg(feature = "testnet")]
+async fn request_faucet(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let address_str = match params {
+        Value::Array(ref arr) => arr
+            .first()
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Missing recipient address parameter".to_string(),
+                data: None,
+            })?,
+        _ => {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: "Invalid parameters for requestfaucet".to_string(),
+                data: None,
+            });
+        }
+    };
+
+    // Validate Bech32 post-quantum address up front
+    use wallet::quantum_wallet::{Address, KeyScheme, TransactionBuilder};
+    let _parsed = Address::from_str(&address_str).map_err(|e| JsonRpcError {
+        code: -5,
+        message: format!("Invalid recipient address: {}", e),
+        data: None,
+    })?;
+
+    // Verify faucet is configured and enabled on this node
+    let faucet = node
+        .get_faucet()
+        .map_err(|e| JsonRpcError {
+            code: -1,
+            message: format!("Failed to access faucet: {}", e),
+            data: None,
+        })?
+        .ok_or_else(|| JsonRpcError {
+            code: -32000,
+            message: "Testnet faucet is not enabled on this node".to_string(),
+            data: None,
+        })?;
+
+    let status = faucet.get_faucet_status().await.map_err(|e| JsonRpcError {
+        code: -32000,
+        message: format!("Testnet faucet is not active: {}", e),
+        data: None,
+    })?;
+
+    if !status.is_active {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: "Testnet faucet is disabled".to_string(),
+            data: None,
+        });
+    }
+
+    let amount_attonovas = status.distribution_amount;
+    let amount_nova = amount_attonovas as f64 / 100_000_000.0;
+
+    // Pre-check wallet liquidity before consuming the requester's cooldown slot
+    let estimated_fee = TransactionBuilder::estimate_transaction_vbytes_for_scheme(
+        1,
+        2,
+        KeyScheme::default(),
+    ) as u64
+        * 1000;
+    let total_needed = amount_attonovas.saturating_add(estimated_fee);
+    {
+        let wallet_manager = node.wallet_manager();
+        let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
+            code: -13,
+            message: "Wallet lock poisoned".to_string(),
+            data: None,
+        })?;
+        let balance = wallet.get_balance(1).map_err(|e| JsonRpcError {
+            code: -1,
+            message: format!("Failed to check faucet wallet balance: {}", e),
+            data: None,
+        })?;
+        if balance < total_needed {
+            return Err(JsonRpcError {
+                code: -6,
+                message: format!(
+                    "Faucet wallet has insufficient mature balance ({} NOVA available, {} NOVA needed)",
+                    balance as f64 / 100_000_000.0,
+                    total_needed as f64 / 100_000_000.0
+                ),
+                data: None,
+            });
+        }
+    }
+
+    // Enforce faucet cooldown / rate-limit rules
+    faucet
+        .request_faucet_coins(&address_str)
+        .await
+        .map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+            data: None,
+        })?;
+
+    // Broadcast real ML-DSA signed transaction to mempool & P2P network
+    let txid = send_to_address_internal(
+        &address_str,
+        amount_nova,
+        Some("testnet faucet".to_string()),
+        &node,
+    )?;
+
+    Ok(json!({
+        "txid": txid,
+        "amount": amount_nova,
+        "recipient": address_str,
+    }))
+}
+
+/// Request faucet (disabled on mainnet builds)
+#[cfg(not(feature = "testnet"))]
+async fn request_faucet(
+    _params: Value,
+    _node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    Err(JsonRpcError {
+        code: ErrorCode::MethodNotFound as i32,
+        message: "requestfaucet is only available in testnet mode".to_string(),
+        data: None,
+    })
 }
 
 /// Add test UTXO (testnet only)

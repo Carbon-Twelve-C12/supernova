@@ -308,20 +308,6 @@ impl Node {
         
         let network = Arc::new(network);
 
-        // Spawn network event processing task (handles tx/block relay and IBD sync)
-        let mempool_clone = Arc::clone(&mempool);
-        let chain_state_clone = Arc::clone(&chain_state);
-        let sync_command_tx = command_tx.clone();
-        tokio::spawn(async move {
-            Self::process_network_events(
-                event_rx,
-                mempool_clone,
-                chain_state_clone,
-                sync_command_tx,
-            )
-            .await;
-        });
-
         // Initialize testnet manager if enabled
         let testnet_manager = if config.testnet.enabled {
             // Convert TestnetConfig to TestnetNodeConfig
@@ -470,6 +456,22 @@ impl Node {
                 None
             }
         };
+
+        // Spawn network event processing task (handles tx/block relay, IBD sync, and wallet scanning)
+        let mempool_clone = Arc::clone(&mempool);
+        let chain_state_clone = Arc::clone(&chain_state);
+        let sync_command_tx = command_tx.clone();
+        let wallet_manager_clone = wallet_manager.clone();
+        tokio::spawn(async move {
+            Self::process_network_events(
+                event_rx,
+                mempool_clone,
+                chain_state_clone,
+                sync_command_tx,
+                wallet_manager_clone,
+            )
+            .await;
+        });
 
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
@@ -626,6 +628,7 @@ impl Node {
         mempool: Arc<TransactionPool>,
         chain_state: Arc<RwLock<ChainState>>,
         command_tx: mpsc::Sender<crate::network::NetworkCommand>,
+        wallet_manager: Option<Arc<RwLock<crate::wallet_manager::WalletManager>>>,
     ) {
         tracing::info!("Network event processing task started");
         
@@ -740,6 +743,14 @@ impl Node {
                             // Evict confirmed transactions from the mempool
                             for tx in block.transactions() {
                                 mempool.remove_transaction(&tx.hash());
+                            }
+                            // Scan confirmed peer block for wallet UTXOs & height updates
+                            if let Some(ref wm) = wallet_manager {
+                                if let Ok(wallet) = wm.write() {
+                                    if let Err(e) = wallet.scan_block(&block) {
+                                        tracing::warn!("Failed to scan peer block for wallet: {}", e);
+                                    }
+                                }
                             }
                             tracing::info!("Successfully added received block {} at height {} to chain",
                                 hex::encode(&block_hash_clone[..8]), block_height);

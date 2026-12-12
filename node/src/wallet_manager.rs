@@ -186,6 +186,17 @@ impl WalletManager {
             }
             tracing::info!("Loaded {} UTXOs from storage", utxo_index.total_utxos());
         }
+
+        // Sync UTXO confirmation counts with current chain tip height on boot
+        let initial_height = chain_state
+            .read()
+            .map(|c| c.get_height())
+            .unwrap_or(0);
+        if initial_height > 0 {
+            if let Err(e) = utxo_index.update_height(initial_height) {
+                tracing::warn!("Failed to sync UTXO heights at boot: {}", e);
+            }
+        }
         
         Ok(Self {
             storage: Arc::new(RwLock::new(storage)),
@@ -424,9 +435,9 @@ impl WalletManager {
             .outputs()
             .iter()
             .fold(0u64, |acc, out| acc.saturating_add(out.value()));
-        let vbytes = transaction.vbytes().max(1);
+        let raw_size = (tx_size as u64).max(1);
         let fee_rate = match input_total {
-            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / vbytes,
+            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / raw_size,
             _ => 1000,
         }
         .max(1);
