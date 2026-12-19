@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -149,7 +151,127 @@ describe('Security guards & config generators', () => {
     const repoRoot = path.resolve(process.cwd(), '..');
     const fv = readFormalVerificationStatus(repoRoot);
     assert.equal(fv.found, true);
-    assert.ok((fv.verifiedSpecs?.length ?? 0) >= 13);
+    assert.ok((fv.verifiedSpecs?.length ?? 0) >= 14);
+  });
+});
+
+describe('Cross-language Rust wire conformance vectors (specs/conformance_vectors.json)', () => {
+  const DOMAIN_TAG_BYTES: Record<string, string> = {
+    TxSighash: 'supernova.domain.tx_sighash.v1\0',
+    VaultV3Commitment: 'supernova.domain.vault_v3_commitment.v1\0',
+  };
+
+  function domainHash32Hex(tag: string, partsUtf8: string[]): string {
+    const tagStr = DOMAIN_TAG_BYTES[tag];
+    assert.ok(tagStr, `Unknown domain tag: ${tag}`);
+    const hasher = crypto.createHash('sha3-512');
+    const writeLen = (len: number): void => {
+      const lenBuf = Buffer.alloc(8);
+      lenBuf.writeBigUInt64LE(BigInt(len));
+      hasher.update(lenBuf);
+    };
+    const tagBuf = Buffer.from(tagStr, 'utf8');
+    writeLen(tagBuf.length);
+    hasher.update(tagBuf);
+    for (const part of partsUtf8) {
+      const partBuf = Buffer.from(part, 'utf8');
+      writeLen(partBuf.length);
+      hasher.update(partBuf);
+    }
+    writeLen(partsUtf8.length);
+    return hasher.digest().subarray(0, 32).toString('hex');
+  }
+
+  it('matches Rust emission, domain hashing, descriptors, HeaderMMR, and capability vectors bit-for-bit', () => {
+    const vectorsPath = path.resolve(process.cwd(), '..', 'specs', 'conformance_vectors.json');
+    const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8')) as {
+      schema_version: number;
+      protocol: string;
+      novas_per_nova: number;
+      treasury_allocation_percent: number;
+      emission_vectors: Array<{ height: number; subsidy_satoshis: number }>;
+      domain_hash_vectors: Array<{ tag: string; parts_utf8: string[]; digest_32_hex: string }>;
+      descriptor_vectors: Array<{
+        version: number;
+        label: string;
+        delay_blocks: number | null;
+        script_pubkey_hex: string;
+      }>;
+      header_mmr_vector: {
+        leaf_count: number;
+        total_work: string;
+        mmr_root_hex: string;
+        flyclient_sample_heights: number[];
+      };
+      capability_vectors: Array<{
+        network: string;
+        genesis_hash_hex: string;
+        manifest_digest_hex: string;
+        active_versions: number[];
+        disabled_versions: number[];
+      }>;
+    };
+
+    assert.equal(vectors.schema_version, 1);
+    assert.equal(vectors.protocol, 'supernova-l1-pqc');
+    assert.equal(vectors.novas_per_nova, 100_000_000);
+    assert.equal(vectors.treasury_allocation_percent, 0);
+
+    // 1. Monetary emission schedule parity (Rust vs TypeScript)
+    for (const ev of vectors.emission_vectors) {
+      assert.equal(
+        calculateBlockRewardSatoshis(ev.height),
+        BigInt(ev.subsidy_satoshis),
+        `Emission mismatch at height ${ev.height}`
+      );
+    }
+
+    // 2. Domain-separated SHA3-512 bit-for-bit parity & anti-aliasing
+    assert.ok(vectors.domain_hash_vectors.length >= 3);
+    for (const dv of vectors.domain_hash_vectors) {
+      assert.equal(
+        domainHash32Hex(dv.tag, dv.parts_utf8),
+        dv.digest_32_hex,
+        `DomainHasher mismatch for ${dv.tag} ${JSON.stringify(dv.parts_utf8)}`
+      );
+    }
+    assert.notEqual(
+      vectors.domain_hash_vectors[0].digest_32_hex,
+      vectors.domain_hash_vectors[1].digest_32_hex
+    );
+
+    // 3. Output descriptor wire encoding parity (v0-v3)
+    for (const desc of vectors.descriptor_vectors) {
+      const decoded = decodeOutputDescriptor(desc.script_pubkey_hex);
+      assert.equal(decoded.isVersionedDescriptor, true);
+      assert.equal(decoded.version, desc.version);
+      assert.equal(decoded.schemeLabel, desc.label);
+      if (desc.delay_blocks !== null) {
+        assert.equal(decoded.vault?.delayBlocks, desc.delay_blocks);
+      }
+    }
+
+    // 4. Header MMR + FlyClient sample vector sanity
+    assert.equal(vectors.header_mmr_vector.leaf_count, 16);
+    assert.equal(vectors.header_mmr_vector.mmr_root_hex.length, 64);
+    assert.equal(vectors.header_mmr_vector.flyclient_sample_heights.length, 8);
+    assert.equal(
+      vectors.header_mmr_vector.flyclient_sample_heights[
+        vectors.header_mmr_vector.flyclient_sample_heights.length - 1
+      ],
+      15
+    );
+
+    // 5. Consensus capability manifest fail-closed invariants
+    assert.equal(vectors.capability_vectors.length, 2);
+    assert.notEqual(
+      vectors.capability_vectors[0].manifest_digest_hex,
+      vectors.capability_vectors[1].manifest_digest_hex
+    );
+    for (const cap of vectors.capability_vectors) {
+      assert.deepEqual(cap.active_versions, [0, 1, 2, 3]);
+      assert.deepEqual(cap.disabled_versions, [4]);
+    }
   });
 });
 

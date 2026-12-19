@@ -9,6 +9,7 @@ pub mod difficulty;
 pub mod difficulty_retarget;
 pub mod fork_resolution_v2;
 pub mod header_mmr;
+pub mod light_client;
 pub mod secure_fork_resolution;
 pub mod time_warp_prevention;
 pub mod timestamp_validation;
@@ -30,6 +31,11 @@ pub use capabilities::{
 pub use chainwork::{work_from_target, work_to_u64_saturating, Work};
 pub use header_mmr::{
     HeaderMmr, HeaderMmrError, HeaderMmrLeaf, HeaderMmrProof, MmrProofStep, WeightedMmrNode,
+};
+pub use light_client::{
+    header_work_u128, verify_tx_merkle_inclusion, FlyClientConfig, FlyClientProof,
+    FlyClientProver, FlyClientSample, FlyClientVerifier, LightClientError, TrustedCheckpoint,
+    TxMerkleStep,
 };
 pub use checkpoint::{
     Checkpoint, CheckpointConfig, CheckpointError, CheckpointManager, CheckpointResult,

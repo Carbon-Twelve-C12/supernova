@@ -27,6 +27,7 @@ pub mod block;
 pub mod blockchain;
 pub mod cli;
 pub mod config;
+pub mod conformance_vectors;
 pub mod consensus;
 pub mod consensus_verification;
 pub mod crypto;

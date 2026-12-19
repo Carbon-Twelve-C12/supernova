@@ -19,3 +19,4 @@
 #![cfg_attr(test, allow(clippy::panic))]
 
 pub mod mining;
+pub mod stratum;

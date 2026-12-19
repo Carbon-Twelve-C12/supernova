@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "protocol": "supernova-l1-pqc",
+  "novas_per_nova": 100000000,
+  "treasury_allocation_percent": 0,
+  "emission_vectors": [
+    {
+      "height": 0,
+      "subsidy_satoshis": 5000000000
+    },
+    {
+      "height": 1,
+      "subsidy_satoshis": 5000000000
+    },
+    {
+      "height": 419999,
+      "subsidy_satoshis": 5000000000
+    },
+    {
+      "height": 420000,
+      "subsidy_satoshis": 2500000000
+    },
+    {
+      "height": 840000,
+      "subsidy_satoshis": 1250000000
+    },
+    {
+      "height": 1260000,
+      "subsidy_satoshis": 625000000
+    },
+    {
+      "height": 2100000,
+      "subsidy_satoshis": 156250000
+    }
+  ],
+  "domain_hash_vectors": [
+    {
+      "tag": "TxSighash",
+      "parts_utf8": [
+        "ab",
+        "c"
+      ],
+      "digest_32_hex": "9324f7e141ec93d83156ddf3e1e292b918115cad925ddd37e97b5204965bee64"
+    },
+    {
+      "tag": "TxSighash",
+      "parts_utf8": [
+        "a",
+        "bc"
+      ],
+      "digest_32_hex": "8b45bd7c15620f0f020ee46c0d9e875b487372b4d6e61126a1333aeef369930f"
+    },
+    {
+      "tag": "VaultV3Commitment",
+      "parts_utf8": [
+        "hot-key-hash",
+        "recovery-key-hash"
+      ],
+      "digest_32_hex": "81629b9ef423d695f9909a895873f013c54881902d5477dc4bcc6b6a72209740"
+    }
+  ],
+  "descriptor_vectors": [
+    {
+      "version": 0,
+      "label": "v0_mldsa65",
+      "delay_blocks": null,
+      "script_pubkey_hex": "00201111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "version": 1,
+      "label": "v1_mldsa87",
+      "delay_blocks": null,
+      "script_pubkey_hex": "01201111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "version": 2,
+      "label": "v2_slhdsa256s_vault",
+      "delay_blocks": null,
+      "script_pubkey_hex": "02201111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "version": 3,
+      "label": "v3_recovery_vault",
+      "delay_blocks": 576,
+      "script_pubkey_hex": "032440020000abababababababababababababababababababababababababababababababab"
+    }
+  ],
+  "header_mmr_vector": {
+    "leaf_count": 16,
+    "total_work": "46000",
+    "mmr_root_hex": "fe7f0fe97b01c76e9777940ddfcbaf24162e52a483cb525287344f51c1859b41",
+    "flyclient_sample_heights": [
+      3,
+      11,
+      10,
+      13,
+      6,
+      4,
+      14,
+      15
+    ]
+  },
+  "capability_vectors": [
+    {
+      "network": "supernova-mainnet",
+      "genesis_hash_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "manifest_digest_hex": "aafe2b62a22e9e532554e019b98284cab4479034a7ea2e5ee05312bfe8a9e6f7",
+      "active_versions": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "disabled_versions": [
+        4
+      ]
+    },
+    {
+      "network": "supernova-testnet",
+      "genesis_hash_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "manifest_digest_hex": "a56d1993a437e23bf0a4591224061e511a91d5e1b0d2314e436fa13decb45eb7",
+      "active_versions": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "disabled_versions": [
+        4
+      ]
+    }
+  ]
+}
