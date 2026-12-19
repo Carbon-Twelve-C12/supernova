@@ -6,33 +6,47 @@ on:
     paths:
       - 'specs/**'
       - 'scripts/verify-specs.sh'
+      - 'supernova-core/src/consensus/**'
+      - 'supernova-core/src/crypto/**'
+      - 'supernova-core/src/types/**'
+      - 'supernova-core/src/conformance_vectors.rs'
       - 'supernova-core/src/environmental/oracle_registry.rs'
-      - 'supernova-core/src/crypto/key_rotation.rs'
       - 'supernova-core/src/lightning/**'
       - 'supernova-core/src/atomic_swap/**'
       - 'wallet/src/quantum_wallet/**'
       - 'wallet/src/backup_warning.rs'
       - 'wallet/src/history.rs'
-      - 'miner/src/mining/**'
+      - 'miner/src/**'
       - 'green-verification/src/**'
       - 'node/src/shutdown.rs'
       - 'node/src/mempool/mev_protection.rs'
+      - 'node/src/storage/**'
+      - 'node/src/network/**'
+      - 'node/src/metrics/**'
+      - 'mcp/tests/**'
   pull_request:
     branches: [ main, develop ]
     paths:
       - 'specs/**'
       - 'scripts/verify-specs.sh'
+      - 'supernova-core/src/consensus/**'
+      - 'supernova-core/src/crypto/**'
+      - 'supernova-core/src/types/**'
+      - 'supernova-core/src/conformance_vectors.rs'
       - 'supernova-core/src/environmental/oracle_registry.rs'
-      - 'supernova-core/src/crypto/key_rotation.rs'
       - 'supernova-core/src/lightning/**'
       - 'supernova-core/src/atomic_swap/**'
       - 'wallet/src/quantum_wallet/**'
       - 'wallet/src/backup_warning.rs'
       - 'wallet/src/history.rs'
-      - 'miner/src/mining/**'
+      - 'miner/src/**'
       - 'green-verification/src/**'
       - 'node/src/shutdown.rs'
       - 'node/src/mempool/mev_protection.rs'
+      - 'node/src/storage/**'
+      - 'node/src/network/**'
+      - 'node/src/metrics/**'
+      - 'mcp/tests/**'
 
 jobs:
   everystate:
@@ -47,3 +61,9 @@ jobs:
         run: npm install -g everystate
       - name: Run all TLA+ specs, mutation proofs, and trace conformance checks
         run: ./scripts/verify-specs.sh
+
+      - name: Verify cross-language wire conformance vectors (Rust <-> TypeScript)
+        working-directory: mcp
+        run: |
+          npm ci
+          npm test

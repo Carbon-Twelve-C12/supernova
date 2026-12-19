@@ -4,36 +4,43 @@
 
 ---
 
-## 1. Reproduce All 40 Formal Verification Proofs (TLA+ via `everystate`)
+## 1. Reproduce All 43 Formal Verification Proofs & Wire Conformance Vectors
 
-Verify all **13 executable TLA+ specifications**, **14 broken-mutation counterexample proofs**, and **13 Rust execution trace conformance proofs** (including `ConsensusForkChoice`, `MonetarySupplyConservation`, and `RecoveryVault`) in under 10 seconds with zero Java dependencies:
+Verify all **14 executable TLA+ specifications**, **15 broken-mutation counterexample proofs**, and **14 Rust execution trace conformance proofs** (including `ConsensusForkChoice`, `MonetarySupplyConservation`, `RecoveryVault`, and `WalletReservationJournal`) in under 10 seconds with zero Java dependencies, plus cross-language Rust ↔ TypeScript wire conformance vectors:
 
 ```bash
 # Install everystate (Rust-native TLA+ checker)
 npm install -g everystate   # or: cargo install everystate
 
-# Run the entire formal verification suite
+# Run the entire 43-check formal verification suite
 ./scripts/verify-specs.sh
 
 # Machine-readable JSON report for CI / audit pipelines
 ./scripts/verify-specs.sh --json
+
+# Verify cross-language wire conformance vectors (specs/conformance_vectors.json)
+cargo test --release -p supernova-core --lib conformance_vectors
+(cd mcp && npm test)
 ```
 
 ---
 
-## 2. Deterministic Production Release Builds (Docker + Pinned Rust `1.90`)
+## 2. Deterministic Production Release Builds (Pinned Rust `1.90.0`)
 
-Build bit-for-bit verifiable Linux release binaries matching CI and `Dockerfile` (default production features ONLY—never `--all-features`):
+Build bit-for-bit verifiable release binaries matching `.github/workflows/release.yml` (default production features ONLY—never `--all-features`, symbols stripped, absolute paths remapped to `/supernova` and `/builder`):
 
 ```bash
-# 1. Build reproducible production container image
+# Option A: Native deterministic release bundle + SHA256SUMS + manifest
+./scripts/build-reproducible-release.sh --version v1.0.0-RC5
+
+# Option B: Reproducible Docker container image
 SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
 docker build \
   --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
   -t supernova-node:reproducible \
   -f Dockerfile .
 
-# 2. Extract and hash compiled release binaries
+# Extract and hash compiled release binaries
 docker create --name supernova-extract supernova-node:reproducible >/dev/null
 docker cp supernova-extract:/usr/local/bin/supernova-node ./supernova-node
 docker cp supernova-extract:/usr/local/bin/supernova-cli ./supernova-cli

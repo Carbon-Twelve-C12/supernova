@@ -3900,6 +3900,7 @@ mod tests {
         for _ in 0..3 {
             let event = SwarmEventWrapper::Message {
                 peer_id,
+                source_peer: Some(peer_id),
                 topic: "blocks".to_string(),
                 data: data.clone(),
             };

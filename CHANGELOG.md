@@ -15,10 +15,17 @@ for the STRIDE analysis that guides hardening.
 
 ## [Unreleased]
 
-Targeting **`v1.0.0-RC5`** (testnet launch) and **`v1.0.0`** (mainnet). This
-section tracks work on `main` since `v1.0.0-RC4`.
+Targeting **`v1.0.0-RC5`** (mainnet-candidate code freeze) and **`v1.0.0`** (mainnet genesis: January 3, 2027 18:15 UTC). This section tracks work on `main` since `v1.0.0-RC4`.
 
 ### Added
+- **Typed Domain-Separated SHA3-512 Framing** (`supernova-core/src/crypto/domain_hash.rs`): `DomainTag` registry + length-prefixed `DomainHasher` eliminating concatenation aliasing across consensus, P2P, vaults, MMR, and wallet journals.
+- **Variable-Difficulty Weighted Header MMR & FlyClient Light Client** (`supernova-core/src/consensus/{header_mmr,light_client}.rs`): `HeaderMmr`, `FlyClientProver`, `FlyClientVerifier`, `TrustedCheckpoint`, `FlyClientProof`, and `verify_tx_merkle_inclusion` (SPV Merkle branch) over real SHA3-512 headers.
+- **Fail-Closed Consensus Capability Manifest** (`supernova-core/src/consensus/capabilities.rs`): `ConsensusCapabilityManifest` binding `v0`–`v3` active output descriptors and keeping `v4` explicitly disabled unless explicitly activated by consensus rules.
+- **Wallet Crash/Reorg-Safe UTXO Reservation Journal + 14th Formal TLA+ Spec** (`wallet/src/quantum_wallet/reservation_journal.rs`, `specs/WalletReservationJournal.tla`): crash-safe `PendingBroadcast` / `BroadcastUncertain` / `ConfirmedSpent` state machine backed by 43/43 `everystate` proofs (`./scripts/verify-specs.sh`).
+- **Forward-Secret Hybrid PQ P2P Session Rekeying** (`supernova-core/src/network/quantum_p2p.rs`): `HybridPqSession::rekey()` and `needs_rekey()` ratchet bound via `DomainTag::PqSessionRekey`.
+- **Cross-Language Rust ↔ TypeScript Wire Conformance Vectors** (`supernova-core/src/conformance_vectors.rs`, `specs/conformance_vectors.json`, `mcp/tests/mcp.test.ts`): deterministic pinned JSON vectors verified bit-for-bit in both Rust and Node.js TypeScript.
+- **Native Pure-Rust Stratum V2 Mining Pool Server** (`miner/src/stratum.rs`): async `tokio` pool server (`SetupConnection`, `OpenStandardMiningChannel` with voluntary `CleanEnergyTag`, `NewMiningJob`, real SHA3-512 PoW share & full-block verification, duplicate nonce replay rejection).
+- **Reproducible Release Builder & Live 3-Node Testnet Soak Verifier** (`scripts/build-reproducible-release.sh`, `scripts/testnet-soak-verify.sh`): deterministic `--remap-path-prefix` / `-C strip=symbols` builds with `SHA256SUMS` and `release-manifest.json`, plus automated 3-node cluster convergence & WAL restart soak probes.
 - **Property-based tests** (`supernova-core/tests/proptests.rs`, 21
   strategies across difficulty adjustment, ML-DSA verify, hash
   determinism, transaction/block bincode round-trip, constant-time

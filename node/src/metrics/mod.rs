@@ -320,10 +320,13 @@ mod tests {
     use super::*;
     use crate::metrics::registry::MetricsConfig;
 
-    #[test]
-    fn test_init_metrics() {
-        let result = init_metrics();
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn test_init_metrics() {
+        // Bind an ephemeral loopback port so running tests on a host that
+        // already runs a live node on :9000 never fails with EADDRINUSE.
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], 0).into();
+        let result = init_metrics_with_endpoint(addr);
+        assert!(result.is_ok(), "init_metrics_with_endpoint failed: {:?}", result);
     }
 
     #[test]

@@ -128,9 +128,9 @@ echo "=================================================================="
 echo
 
 if [[ -x "./scripts/verify-specs.sh" ]]; then
-  echo "[1/2] Running 40/40 everystate TLA+ formal verification suite..."
+  echo "[1/2] Running 43/43 everystate TLA+ formal verification suite..."
   ./scripts/verify-specs.sh >/dev/null
-  echo "✓ All 40/40 formal proofs passed."
+  echo "✓ All 43/43 formal proofs passed."
   echo
 fi
 

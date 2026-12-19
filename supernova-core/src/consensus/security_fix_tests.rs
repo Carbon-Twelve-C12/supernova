@@ -138,14 +138,14 @@ mod tests {
         let coinbase1 = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(25_000_000_000, vec![1])],
+            vec![TransactionOutput::new(2_500_000_000, vec![1])],
             0,
         );
 
         let coinbase2 = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![4, 5, 6])],
-            vec![TransactionOutput::new(25_000_000_000, vec![2])],
+            vec![TransactionOutput::new(2_500_000_000, vec![2])],
             0,
         );
 
@@ -168,7 +168,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(50_000_000_000, vec![1, 2, 3, 4])],
+            vec![TransactionOutput::new(5_000_000_000, vec![1, 2, 3, 4])],
             0,
         );
 
@@ -193,7 +193,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(100_000_000_000, vec![1, 2, 3, 4])], // Too much!
+            vec![TransactionOutput::new(10_000_000_000, vec![1, 2, 3, 4])], // Too much!
             0,
         );
 
@@ -211,8 +211,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(UnifiedValidationError::InvalidSubsidy {
-                expected: 50_000_000_000,
-                actual: 100_000_000_000
+                expected: 5_000_000_000,
+                actual: 10_000_000_000
             })
         ));
     }
@@ -222,18 +222,18 @@ mod tests {
     fn test_halving_schedule_validation() {
         let validator = UnifiedBlockValidator::new();
 
-        // Test heights around halving boundaries
+        // Test heights around halving boundaries (canonical 8-decimal NOVAS_PER_NOVA = 10^8)
         let test_cases = vec![
-            (0, 50_000_000_000),         // Genesis: 50 NOVA
-            (1, 50_000_000_000),         // Block 1: 50 NOVA
-            (419_999, 50_000_000_000),   // Just before first halving: 50 NOVA
-            (420_000, 25_000_000_000),   // First halving: 25 NOVA
-            (420_001, 25_000_000_000),   // Just after first halving: 25 NOVA
-            (839_999, 25_000_000_000),   // Just before second halving: 25 NOVA
-            (840_000, 12_500_000_000),   // Second halving: 12.5 NOVA
-            (1_260_000, 6_250_000_000),  // Third halving: 6.25 NOVA
-            (1_680_000, 3_125_000_000),  // Fourth halving: 3.125 NOVA
-            (26_880_000, 0),             // After 64 halvings (64 x 420,000): 0 NOVA
+            (0, 5_000_000_000),         // Genesis: 50 NOVA
+            (1, 5_000_000_000),         // Block 1: 50 NOVA
+            (419_999, 5_000_000_000),   // Just before first halving: 50 NOVA
+            (420_000, 2_500_000_000),   // First halving: 25 NOVA
+            (420_001, 2_500_000_000),   // Just after first halving: 25 NOVA
+            (839_999, 2_500_000_000),   // Just before second halving: 25 NOVA
+            (840_000, 1_250_000_000),   // Second halving: 12.5 NOVA
+            (1_260_000, 625_000_000),   // Third halving: 6.25 NOVA
+            (1_680_000, 312_500_000),   // Fourth halving: 3.125 NOVA
+            (26_880_000, 0),            // After 64 halvings (64 x 420,000): 0 NOVA
         ];
 
         for (height, expected_subsidy) in test_cases {
@@ -255,7 +255,7 @@ mod tests {
         let regular_tx = Transaction::new(
             1,
             vec![TransactionInput::new([1; 32], 0, vec![], 0xffffffff)], // References UTXO
-            vec![TransactionOutput::new(40_000_000_000, vec![5, 6, 7, 8])], // 40 NOVA output
+            vec![TransactionOutput::new(4_000_000_000, vec![5, 6, 7, 8])], // 40 NOVA output
             0,
         );
 
@@ -263,7 +263,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(60_000_000_000, vec![1, 2, 3, 4])], // 60 NOVA
+            vec![TransactionOutput::new(6_000_000_000, vec![1, 2, 3, 4])], // 60 NOVA
             0,
         );
 
@@ -274,7 +274,7 @@ mod tests {
             get_utxo: Box::new(|hash, index| {
                 // Mock UTXO for the regular transaction input
                 if hash == &[1; 32] && index == 0 {
-                    Some(TransactionOutput::new(50_000_000_000, vec![9, 10, 11, 12]))
+                    Some(TransactionOutput::new(5_000_000_000, vec![9, 10, 11, 12]))
                 // 50 NOVA input
                 } else {
                     None
@@ -303,7 +303,7 @@ mod tests {
         let regular_tx = Transaction::new(
             1,
             vec![TransactionInput::new([1; 32], 0, vec![], 0xffffffff)],
-            vec![TransactionOutput::new(45_000_000_000, vec![5, 6, 7, 8])], // 45 NOVA output
+            vec![TransactionOutput::new(4_500_000_000, vec![5, 6, 7, 8])], // 45 NOVA output
             0,
         );
 
@@ -311,7 +311,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(61_000_000_000, vec![1, 2, 3, 4])], // 61 NOVA (too much!)
+            vec![TransactionOutput::new(6_100_000_000, vec![1, 2, 3, 4])], // 61 NOVA (too much!)
             0,
         );
 
@@ -321,7 +321,7 @@ mod tests {
             previous_headers: vec![],
             get_utxo: Box::new(|hash, index| {
                 if hash == &[1; 32] && index == 0 {
-                    Some(TransactionOutput::new(50_000_000_000, vec![9, 10, 11, 12]))
+                    Some(TransactionOutput::new(5_000_000_000, vec![9, 10, 11, 12]))
                 // 50 NOVA input
                 } else {
                     None
@@ -349,7 +349,7 @@ mod tests {
         let spend_tx = Transaction::new(
             1,
             vec![TransactionInput::new([99; 32], 0, vec![], 0xffffffff)], // Tries to spend coinbase
-            vec![TransactionOutput::new(50_000_000_000, vec![5, 6, 7, 8])],
+            vec![TransactionOutput::new(5_000_000_000, vec![5, 6, 7, 8])],
             0,
         );
 
@@ -357,7 +357,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(50_000_000_000, vec![1, 2, 3, 4])],
+            vec![TransactionOutput::new(5_000_000_000, vec![1, 2, 3, 4])],
             0,
         );
 
@@ -367,7 +367,7 @@ mod tests {
             previous_headers: vec![],
             get_utxo: Box::new(|hash, index| {
                 if hash == &[99; 32] && index == 0 {
-                    Some(TransactionOutput::new(50_000_000_000, vec![9, 10, 11, 12]))
+                    Some(TransactionOutput::new(5_000_000_000, vec![9, 10, 11, 12]))
                 } else {
                     None
                 }
@@ -397,7 +397,7 @@ mod tests {
             previous_headers: vec![],
             get_utxo: Box::new(|hash, index| {
                 if hash == &[99; 32] && index == 0 {
-                    Some(TransactionOutput::new(50_000_000_000, vec![9, 10, 11, 12]))
+                    Some(TransactionOutput::new(5_000_000_000, vec![9, 10, 11, 12]))
                 } else {
                     None
                 }
@@ -423,7 +423,7 @@ mod tests {
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(50_000_000_000, vec![1, 2, 3, 4])],
+            vec![TransactionOutput::new(5_000_000_000, vec![1, 2, 3, 4])],
             0,
         );
 

@@ -119,19 +119,25 @@ jobs:
           # `supernova-oracle` is deliberately excluded — it is a mock-only
           # development binary gated behind the `mock-oracle` feature and
           # must not be distributed in release artifacts.
-          for bin in supernova-node supernova-cli supernova-banner miner mine_genesis wallet quantum_validation; do
+          for bin in supernova-node supernova-cli supernova-miner supernova-banner mine_genesis wallet quantum_validation; do
             src="target/${TARGET}/release/${bin}"
             if [ -f "$src" ]; then
               cp "$src" "$STAGE/"
             fi
           done
-          # Include top-level legal / operator docs.
+          # Include top-level legal / operator docs and pinned wire conformance vectors.
           for doc in LICENSE README.md CHANGELOG.md; do
             if [ -f "$doc" ]; then
               cp "$doc" "$STAGE/"
             fi
           done
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          mkdir -p "$STAGE/specs"
+          for spec_file in specs/conformance_vectors.json specs/registry.json; do
+            if [ -f "$spec_file" ]; then
+              cp "$spec_file" "$STAGE/specs/"
+            fi
+          done
+          tar --sort=name --mtime="@$(git log -1 --pretty=%ct)" --owner=0 --group=0 --numeric-owner -czf "${STAGE}.tar.gz" "$STAGE" 2>/dev/null || tar -czf "${STAGE}.tar.gz" "$STAGE"
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           echo "archive=${STAGE}.tar.gz" >> "$GITHUB_OUTPUT"
 
