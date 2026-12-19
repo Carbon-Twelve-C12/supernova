@@ -2,11 +2,13 @@
 ///
 /// Provides algorithms and rules governing the blockchain consensus,
 /// including difficulty adjustment, block validation, and fork resolution.
+pub mod capabilities;
 pub mod chainwork;
 pub mod checkpoint;
 pub mod difficulty;
 pub mod difficulty_retarget;
 pub mod fork_resolution_v2;
+pub mod header_mmr;
 pub mod secure_fork_resolution;
 pub mod time_warp_prevention;
 pub mod timestamp_validation;
@@ -22,7 +24,13 @@ mod fork_resolution_attack_tests;
 mod security_fix_tests;
 
 // Re-export key types
+pub use capabilities::{
+    CapabilityError, ConsensusCapabilityManifest, NetworkProfile, WitnessCapability,
+};
 pub use chainwork::{work_from_target, work_to_u64_saturating, Work};
+pub use header_mmr::{
+    HeaderMmr, HeaderMmrError, HeaderMmrLeaf, HeaderMmrProof, MmrProofStep, WeightedMmrNode,
+};
 pub use checkpoint::{
     Checkpoint, CheckpointConfig, CheckpointError, CheckpointManager, CheckpointResult,
     CheckpointSource,

@@ -5,19 +5,19 @@
   "tool_repo": "https://github.com/mattzcarey/everystate",
   "audited_at": "2026-11-30",
   "summary": {
-    "total_state_machines": 85,
+    "total_state_machines": 86,
     "by_crate": {
       "supernova-core": 30,
       "node": 36,
-      "wallet": 8,
+      "wallet": 9,
       "miner": 5,
       "cli": 2,
       "green-verification": 4
     },
-    "specs_verified": 13,
-    "broken_mutations_proven": 14,
-    "conformance_traces_verified": 13,
-    "verified": 23
+    "specs_verified": 14,
+    "broken_mutations_proven": 15,
+    "conformance_traces_verified": 14,
+    "verified": 24
   },
   "state_machines": [
     {
@@ -1126,6 +1126,28 @@
         "TerminalImpliesRecorded"
       ],
       "defect": "Omitting timelock height enforcement on hot-key withdrawal or allowing key substitution would allow a stolen/coerced hot key to drain funds before the offline SLH-DSA recovery key can sweep."
+    },
+    {
+      "id": "SM-WALLET-09",
+      "crate": "wallet",
+      "symbol": "ReservationJournal / ReservationState",
+      "file": "wallet/src/quantum_wallet/reservation_journal.rs",
+      "lines": "55-320",
+      "category": "utxo-reservation-wal",
+      "severity": "P0",
+      "status": "verified-and-hardened",
+      "spec": "specs/WalletReservationJournal.tla",
+      "verified_cfg": "specs/WalletReservationJournal.cfg",
+      "broken_cfgs": [
+        "specs/WalletReservationJournalBroken.cfg"
+      ],
+      "invariants": [
+        "NoDoubleReservation",
+        "BroadcastRequiresPersistedUncertain",
+        "ConfirmedSpentIsTerminal",
+        "UncertainSurvivesCrash"
+      ],
+      "defect": "Losing in-memory UTXO reservations on a wallet/daemon crash mid-broadcast would allow subsequent spends to reuse the same outpoints and create conflicting double-spend attempts."
     }
   ]
 }

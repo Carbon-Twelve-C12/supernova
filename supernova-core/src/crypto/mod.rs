@@ -2,6 +2,7 @@
 // Contains cryptographic primitives and functions
 
 // Public modules
+pub mod domain_hash;
 pub mod falcon_real; // Using Falcon implementation
 pub mod hash;
 pub mod kem;
@@ -37,6 +38,7 @@ pub use falcon_real::{
 
 // Legacy falcon exports removed - use RealFalcon* types instead
 
+pub use domain_hash::{DomainHasher, DomainTag};
 pub use kem::{decapsulate, encapsulate, KemError, KemKeyPair};
 
 // Export key rotation types

@@ -51,6 +51,7 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
 | [`specs/ConsensusForkChoice.tla`](specs/ConsensusForkChoice.tla) | `supernova-core/src/consensus/{secure_fork_resolution,difficulty,timestamp_validation}.rs` | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` |
 | [`specs/MonetarySupplyConservation.tla`](specs/MonetarySupplyConservation.tla) | `supernova-core/src/types/{units,transaction}.rs`, `supernova-core/src/governance/treasury.rs`, `node/src/mining/coinbase.rs` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` |
 | [`specs/RecoveryVault.tla`](specs/RecoveryVault.tla) | `supernova-core/src/types/witness_program.rs` (`v3` Timelocked Recovery Vault) | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` |
+| [`specs/WalletReservationJournal.tla`](specs/WalletReservationJournal.tla) | `wallet/src/quantum_wallet/reservation_journal.rs` | `NoDoubleReservation`, `BroadcastRequiresPersistedUncertain`, `ConfirmedSpentIsTerminal`, `UncertainSurvivesCrash` |
 
 ---
 

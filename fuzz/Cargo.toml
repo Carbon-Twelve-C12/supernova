@@ -26,6 +26,10 @@ path = "targets/quantum_crypto.rs"
 name = "fuzz_p2p_messages"
 path = "targets/p2p_messages.rs"
 
+[[bin]]
+name = "fuzz_header_mmr_and_capabilities"
+path = "targets/header_mmr_and_capabilities.rs"
+
 [dependencies]
 supernova-core = { path = "../supernova-core", features = ["lightning"] }
 afl = "0.15"

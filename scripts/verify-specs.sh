@@ -42,6 +42,7 @@ SPECS=(
   "ConsensusForkChoice"
   "MonetarySupplyConservation"
   "RecoveryVault"
+  "WalletReservationJournal"
 )
 
 # Mutation configs that MUST fail (exit 12 = invariant violation, 13 = liveness violation)
@@ -60,6 +61,7 @@ MUTATIONS=(
   "ConsensusForkChoice:ConsensusForkChoiceBroken.cfg:12"
   "MonetarySupplyConservation:MonetarySupplyConservationBroken.cfg:12"
   "RecoveryVault:RecoveryVaultBroken.cfg:12"
+  "WalletReservationJournal:WalletReservationJournalBroken.cfg:12"
 )
 
 FAILURES=0

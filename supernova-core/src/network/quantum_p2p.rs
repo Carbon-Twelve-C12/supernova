@@ -605,15 +605,26 @@ pub struct HybridHandshakeResponse {
     pub mldsa_signature: Vec<u8>,
 }
 
+/// Rekey threshold: rotate symmetric session keys after 100,000 frames in either direction.
+pub const HYBRID_PQ_REKEY_FRAME_LIMIT: u64 = 100_000;
+/// Rekey threshold: rotate symmetric session keys after 1 GiB encrypted or decrypted.
+pub const HYBRID_PQ_REKEY_BYTE_LIMIT: u64 = 1024 * 1024 * 1024;
+/// Rekey threshold: rotate symmetric session keys after 24 hours.
+pub const HYBRID_PQ_REKEY_MAX_AGE_SECS: u64 = 24 * 3600;
+
 /// Active forward-secret Hybrid `X25519 + ML-KEM-1024` (NIST Level 5) P2P session using
-/// directional ChaCha20-Poly1305 AEAD keys and monotonic sequence counters
-/// (defeating replay, reflection, and "Harvest Now, Decrypt Later" attacks).
+/// directional ChaCha20-Poly1305 AEAD keys, monotonic sequence counters, and one-way
+/// symmetric ratchet rekeying (defeating replay, reflection, and "Harvest Now, Decrypt Later").
 #[derive(Clone)]
 pub struct HybridPqSession {
     send_key: Zeroizing<[u8; 32]>,
     recv_key: Zeroizing<[u8; 32]>,
     send_counter: u64,
     recv_counter: u64,
+    rekey_epoch: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    last_rekey_at: std::time::Instant,
     peer_mldsa_pk: Vec<u8>,
 }
 
@@ -624,6 +635,9 @@ impl std::fmt::Debug for HybridPqSession {
             .field("recv_key", &"[REDACTED]")
             .field("send_counter", &self.send_counter)
             .field("recv_counter", &self.recv_counter)
+            .field("rekey_epoch", &self.rekey_epoch)
+            .field("bytes_sent", &self.bytes_sent)
+            .field("bytes_received", &self.bytes_received)
             .field("peer_mldsa_pk_len", &self.peer_mldsa_pk.len())
             .finish()
     }
@@ -674,6 +688,7 @@ impl HybridPqSession {
         let mut frame = Vec::with_capacity(8 + ct.len());
         frame.extend_from_slice(&seq.to_be_bytes());
         frame.extend_from_slice(&ct);
+        self.bytes_sent = self.bytes_sent.saturating_add(plaintext.len() as u64);
         Ok(frame)
     }
 
@@ -704,7 +719,59 @@ impl HybridPqSession {
             .map_err(|_| P2PError::DecryptionFailed)?;
 
         self.recv_counter = seq.saturating_add(1);
+        self.bytes_received = self.bytes_received.saturating_add(plaintext.len() as u64);
         Ok(plaintext)
+    }
+
+    /// Returns `true` when this session has reached its frame, byte (1 GiB), or age (24h)
+    /// threshold and should advance via [`Self::rekey`] or perform a fresh hybrid handshake.
+    pub fn needs_rekey(&self) -> bool {
+        self.send_counter >= HYBRID_PQ_REKEY_FRAME_LIMIT
+            || self.recv_counter >= HYBRID_PQ_REKEY_FRAME_LIMIT
+            || self.bytes_sent >= HYBRID_PQ_REKEY_BYTE_LIMIT
+            || self.bytes_received >= HYBRID_PQ_REKEY_BYTE_LIMIT
+            || self.last_rekey_at.elapsed().as_secs() >= HYBRID_PQ_REKEY_MAX_AGE_SECS
+    }
+
+    /// Current symmetric ratchet rekey epoch (`0` for initial handshake keys).
+    pub fn rekey_epoch(&self) -> u64 {
+        self.rekey_epoch
+    }
+
+    /// One-way forward-secret symmetric ratchet rekey using [`DomainHasher`] (SHA3-512).
+    /// Replaces `send_key` and `recv_key` (zeroizing prior keys on drop), resets sequence
+    /// counters to `0`, and increments `rekey_epoch`.
+    pub fn rekey(&mut self) -> Result<u64, P2PError> {
+        use crate::crypto::domain_hash::{DomainHasher, DomainTag};
+
+        let next_epoch = self
+            .rekey_epoch
+            .checked_add(1)
+            .ok_or_else(|| P2PError::Internal("Rekey epoch overflow; fresh handshake required".to_string()))?;
+
+        let mut h_send = DomainHasher::new(DomainTag::PqSessionRekey);
+        h_send
+            .update_part(b"direction-key")
+            .update_u64(next_epoch)
+            .update_part(&*self.send_key);
+        let next_send = Zeroizing::new(h_send.finalize_32());
+
+        let mut h_recv = DomainHasher::new(DomainTag::PqSessionRekey);
+        h_recv
+            .update_part(b"direction-key")
+            .update_u64(next_epoch)
+            .update_part(&*self.recv_key);
+        let next_recv = Zeroizing::new(h_recv.finalize_32());
+
+        self.send_key = next_send;
+        self.recv_key = next_recv;
+        self.send_counter = 0;
+        self.recv_counter = 0;
+        self.bytes_sent = 0;
+        self.bytes_received = 0;
+        self.rekey_epoch = next_epoch;
+        self.last_rekey_at = std::time::Instant::now();
+        Ok(next_epoch)
     }
 
     pub fn peer_mldsa_pubkey(&self) -> &[u8] {
@@ -907,6 +974,10 @@ impl QuantumP2PConfig {
             recv_key,
             send_counter: 0,
             recv_counter: 0,
+            rekey_epoch: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_rekey_at: std::time::Instant::now(),
             peer_mldsa_pk: init.initiator_mldsa_pk.clone(),
         };
         Ok((response, session))
@@ -981,6 +1052,10 @@ impl QuantumP2PConfig {
             recv_key,
             send_counter: 0,
             recv_counter: 0,
+            rekey_epoch: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_rekey_at: std::time::Instant::now(),
             peer_mldsa_pk: resp.responder_mldsa_pk.clone(),
         })
     }
@@ -1291,5 +1366,18 @@ mod tests {
             bob.respond_hybrid_handshake(&tampered_init),
             Err(P2PError::InvalidSignature)
         ));
+
+        // 5. One-way forward-secret symmetric ratchet rekeying
+        let pre_rekey_frame = alice_session.encrypt_frame(b"epoch-0-frame").unwrap();
+        assert_eq!(alice_session.rekey().unwrap(), 1);
+        assert_eq!(bob_session.rekey().unwrap(), 1);
+        // Pre-rekey frame MUST fail decryption after epoch advance
+        assert!(matches!(
+            bob_session.decrypt_frame(&pre_rekey_frame),
+            Err(P2PError::DecryptionFailed)
+        ));
+        let post_rekey_frame = alice_session.encrypt_frame(b"epoch-1-frame").unwrap();
+        assert_eq!(bob_session.decrypt_frame(&post_rekey_frame).unwrap(), b"epoch-1-frame");
+        assert!(!alice_session.needs_rekey());
     }
 }
