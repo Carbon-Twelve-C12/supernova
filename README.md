@@ -6,7 +6,6 @@
   <a href="https://supernovanetwork.xyz/"><img src="https://img.shields.io/badge/website-supernovanetwork.xyz-0ea5e9" alt="Website" /></a>
   <a href="https://supernovanetwork.xyz/explorer"><img src="https://img.shields.io/badge/explorer-live%20testnet-10b981" alt="Explorer" /></a>
   <a href="https://github.com/Carbon-Twelve-C12/supernova/releases"><img src="https://img.shields.io/badge/release-v1.0.0--RC7-22c55e" alt="Release Candidate" /></a>
-  <a href="specs/registry.json"><img src="https://img.shields.io/badge/TLA%2B%20everystate-43%2F43%20passing-6366f1" alt="Formal Verification" /></a>
   <a href="https://discord.gg/4pyVBSGuk"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2" alt="Discord" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
   <br/>
@@ -15,7 +14,7 @@
 
 ---
 
-Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain written in Rust. It replaces classical elliptic-curve cryptography at the consensus layer with finalized **NIST post-quantum standards (FIPS 203/204/205)**, combines **SHA3-512 Proof-of-Work** with voluntary **REC/GO verifiable green-mining provenance**, and backs critical protocol state machines with executable **TLA+ formal verification (`everystate`)**.
+Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain written in Rust. It replaces classical elliptic-curve cryptography at the consensus layer with finalized **NIST post-quantum standards (FIPS 203/204/205)** and combines **SHA3-512 Proof-of-Work** with voluntary **REC/GO verifiable green-mining provenance**.
 
 ## Fair Launch & Monetary Policy
 
@@ -34,8 +33,8 @@ Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain
 
 ## Core Protocol Architecture
 
-### 1. NIST Post-Quantum Cryptography & Anti-Downgrade Vaults
-Supernova enforces explicit versioned witness programs encoded in **Bech32m** (`nova1...` mainnet, `tnova1...` testnet, `rnova1...` regtest) with strict anti-downgrade rules:
+### 1. NIST Post-Quantum Cryptography & Versioned Vaults
+Supernova enforces explicit versioned witness programs encoded in **Bech32m** (`nova1...` mainnet, `tnova1...` testnet, `rnova1...` regtest) with strict anti-downgrade protection:
 
 | Witness Version | Scheme | Standard | Purpose |
 |---|---|---|---|
@@ -43,39 +42,34 @@ Supernova enforces explicit versioned witness programs encoded in **Bech32m** (`
 | **`v1`** *(default)* | **ML-DSA-87** | NIST FIPS 204 (CNSA 2.0 Level 5) | Default high-security receive & spend tier |
 | **`v2`** | **SLH-DSA-SHAKE-256s** | NIST FIPS 205 (Level 5) | Hash-only Cold Vault with **zero lattice assumptions** |
 | **`v3`** | **Timelocked Recovery Vault** | ML-DSA-87 + SLH-DSA-256s | Delayed hot-key spend + **0-delay emergency SLH-DSA recovery sweep** with atomic mempool RBF displacement |
-| **`v4..=v15`** | Reserved soft-fork tiers | Fail-closed | Reserved for future audited upgrades (e.g. opt-in PQ shielded pool) |
+| **`v4..=v15`** | Reserved soft-fork tiers | Future upgrades | Reserved for future consensus upgrades |
 
-Additional L1 primitives:
-- **SegWit v2 Witness Separation:** Non-malleable `txid` vs `wtxid`, mandatory coinbase witness commitments, `SNIG`-tagged per-input PQ witnesses for multi-address UTXO consolidation, and archival witness pruning.
-- **Deterministic Post-Quantum BIP39 HD Wallet:** 24-word BIP39 mnemonic derivation into domain-separated ML-DSA-65, ML-DSA-87, and SLH-DSA-256s keys, stored in Argon2id (64 MiB) + AES-256-GCM encrypted sled storage with a crash-safe UTXO `ReservationJournal`.
-- **SHA3-512 Proof-of-Work:** Real CPU mining via standard `getblocktemplate` / `submitblock` JSON-RPC.
+Key Layer-1 features:
+- **SegWit v2 Witness Separation:** Non-malleable `txid` vs `wtxid`, mandatory coinbase witness commitments, per-input post-quantum witnesses for multi-address UTXO consolidation, and archival witness pruning.
+- **Deterministic Post-Quantum BIP39 HD Wallet:** 24-word BIP39 mnemonic derivation into domain-separated ML-DSA-65, ML-DSA-87, and SLH-DSA-256s keys, stored in Argon2id (64 MiB) + AES-256-GCM encrypted sled storage.
+- **SHA3-512 Proof-of-Work:** Native CPU mining via standard `getblocktemplate` / `submitblock` JSON-RPC.
 
 ### 2. Verifiable Green Mining (Voluntary, 0% Protocol Tax)
 - Real-time regional grid carbon-intensity telemetry and per-node energy provenance exposed via REST (`/api/v1/environmental/*`) and JSON-RPC (`getgreenattestations`, `getnetworkgreenstats`).
 - Open attestation workflow for miners retiring real **European Guarantees of Origin (EECS-GO)**, **I-RECs**, or **North American RECs** (M-RETS, WREGIS, PJM-GATS) via registry providers such as Soldera, AIB, Evident, and Energy Web.
 - See [docs/ENVIRONMENTAL_FEATURES.md](docs/ENVIRONMENTAL_FEATURES.md) for the complete miner attestation guide.
 
-### 3. Formal Verification & Panic-Free Production Rust
-- **Panic-Free Production Code (`ADR-0009`):** `supernova-core`, `node`, and `miner` enforce `-D clippy::unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, and `unimplemented` outside tests.
-- **TLA+ Formal Verification (`ADR-0010`):** All 82 implicit/explicit state machines are cataloged in [specs/registry.json](specs/registry.json), backed by **14 executable TLA+ specifications**, **15 broken-mutation proofs**, and **14 Rust trace conformance checks** (`43/43` passing via [`everystate`](https://github.com/mattzcarey/everystate)).
-- **Cross-Language Conformance Vectors:** Deterministic emission, domain-hash, descriptor, `HeaderMmr`, and capability vectors live in [specs/conformance_vectors.json](specs/conformance_vectors.json).
-
 ---
 
 ## Protocol Status
 
-Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protocol, wallet custody suite, mining stack, and formal verification harness, with Layer-2 and transport upgrades staged for `v1.1`:
+Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protocol, wallet custody suite, mining stack, and developer tooling, with Layer-2 and transport upgrades staged for `v1.1`:
 
 | Component | Release | Scope |
 |---|---|---|
 | **L1 Consensus & SHA3-512 PoW** | `v1.0` | 512-bit integer difficulty retargeting, 256-bit `Work`, `O(1)` persisted chain-work, atomic multi-tree sled reorgs |
 | **Post-Quantum Signatures & `v0`–`v3` Vaults** | `v1.0` | Finalized NIST FIPS 204 (ML-DSA-65/87) & FIPS 205 (SLH-DSA-256s), SegWit v2 witnesses, fail-closed `v3` Recovery Vaults with atomic 0-delay RBF sweep |
 | **P2P Networking & Header-First IBD** | `v1.0` | libp2p Noise XX transport with PQ-authenticated peer handshake, multi-batch header/block sync, and per-peer DoS rate limiting |
-| **Wallet, CLI & Solo Mining** | `v1.0` | Deterministic 24-word BIP39 PQ HD `wallet` (Argon2id + AES-256-GCM), multi-address `SNIG` consolidation, Bearer-authenticated `supernova-cli`, native SHA3-512 `supernova-miner` |
+| **Wallet, CLI & Solo Mining** | `v1.0` | Deterministic 24-word BIP39 PQ HD `wallet` (Argon2id + AES-256-GCM), multi-address consolidation, Bearer-authenticated `supernova-cli`, native SHA3-512 `supernova-miner` |
 | **Indexer, Explorer & MCP Server** | `v1.0` | Live EU testnet cluster, PostgreSQL indexer (`indexer.supernovanetwork.xyz`), block explorer, and `@supernova/mcp-server` |
 | **FlyClient / `HeaderMmr` Light Client** | `v1.1` | Weighted `HeaderMmr` and Fiat-Shamir verifier complete in `supernova-core`; on-chain header commitment scheduled via soft fork |
 | **Hybrid PQ P2P Stream Encryption** | `v1.1` | Full `ML-KEM-1024 + X25519` wire-stream payload encryption and synchronized rekeying built on top of the `v1.0` PQ peer handshake |
-| **Post-Quantum Lightning Network** | `v1.1` | Channel state machine formally verified in `specs/LightningChannel.tla`; L2 activation follows dedicated post-mainnet audit |
+| **Post-Quantum Lightning Network** | `v1.1` | Layer-2 payment channels scheduled for activation in `v1.1` |
 
 ---
 
@@ -86,7 +80,7 @@ Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protoc
 git clone https://github.com/Carbon-Twelve-C12/supernova.git
 cd supernova
 
-# Build production binaries (default features only — zero testnet/faucet routes)
+# Build production binaries
 cargo build --release --locked \
   -p supernova-node --bin supernova-node \
   -p supernova-cli --bin supernova-cli \
@@ -125,11 +119,8 @@ export SUPERNOVA_WALLET_PASSPHRASE="<strong-passphrase>"
 ./target/release/wallet decode <nova1-or-tnova1-address>
 ```
 
-### 4. Verify Formal TLA+ Specifications & Build Reproducible Releases
+### 4. Reproducible Release Builds
 ```bash
-# Run all 43 TLA+ model, broken-mutation, and Rust trace conformance checks
-./scripts/verify-specs.sh
-
 # Build deterministic, stripped release archive + SHA256SUMS + release-manifest.json
 ./scripts/build-reproducible-release.sh --version v1.0.0-RC7 --out dist/release
 ```
@@ -142,15 +133,15 @@ export SUPERNOVA_WALLET_PASSPHRASE="<strong-passphrase>"
 supernova/
 ├── supernova-core/       # Consensus types, SHA3-512 PoW, FIPS 203/204/205 crypto, v0-v3 vaults, HeaderMmr & FlyClient
 ├── node/                 # Full node, libp2p P2P & multi-batch IBD, sled atomic storage, mempool, JSON-RPC & REST API
-├── wallet/               # Post-Quantum BIP39 HD wallet CLI & encrypted quantum_wallet library + ReservationJournal
+├── wallet/               # Post-Quantum BIP39 HD wallet CLI & encrypted quantum_wallet library
 ├── cli/                  # Authenticated JSON-RPC CLI client (supernova-cli)
-├── miner/                # Native SHA3-512 CPU miner (supernova-miner) & experimental Stratum library
+├── miner/                # Native SHA3-512 CPU miner (supernova-miner)
 ├── green-verification/   # Bonded green-oracle & REC/GO renewable-energy attestation verification
 ├── quantum_validation/   # Standalone NIST FIPS 203/204/205 cryptographic test binary
-├── mcp/                  # @supernova/mcp-server (read-only AI & developer tooling + wire conformance tests)
-├── specs/                # 14 TLA+ formal specs, 82-SM registry.json, conformance_vectors.json, execution traces
-├── scripts/              # Formal verification runner, reproducible release builder, live testnet soak verifier
-└── docs/                 # Operator guides, ADRs, green-mining guide, audit reports, listing & integration plans
+├── mcp/                  # @supernova/mcp-server (read-only AI & developer tooling)
+├── deployments/          # Docker & exchange custody integration kits
+├── scripts/              # Reproducible release builder and network verification scripts
+└── docs/                 # Operator guides, API references, green-mining guide, and architecture docs
 ```
 
 ---
@@ -160,7 +151,6 @@ supernova/
 - **Node Operator Guide:** [docs/RUNNING_A_NODE.md](docs/RUNNING_A_NODE.md)
 - **Verifiable Green Mining & REC/GO Guide:** [docs/ENVIRONMENTAL_FEATURES.md](docs/ENVIRONMENTAL_FEATURES.md)
 - **Exchange & Custody Docker Kit:** [deployments/exchange-kit/README.md](deployments/exchange-kit/README.md)
-- **Engineering & Formal Verification Guide:** [AGENTS.md](AGENTS.md)
 - **Security Policy & Responsible Disclosure:** [SECURITY.md](SECURITY.md)
 - **Website & Explorer:** [supernovanetwork.xyz](https://supernovanetwork.xyz) · [Explorer](https://supernovanetwork.xyz/explorer) · [Testnet](https://supernovanetwork.xyz/testnet)
 - **Discord:** [discord.gg/4pyVBSGuk](https://discord.gg/4pyVBSGuk)

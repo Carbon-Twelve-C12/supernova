@@ -2274,8 +2274,9 @@ async fn get_new_address(
             data: None,
         })?;
     
-    // Generate new address using actual wallet manager
-    let address = wallet.generate_new_address(label)
+    // Generate new address with network-accurate Bech32m HRP (`nova1` / `tnova1` / `rnova1`)
+    let hrp = network_hrp(&node);
+    let address = wallet.generate_new_address_for_hrp(label, hrp)
         .map_err(|e| JsonRpcError {
             code: match e {
                 crate::wallet_manager::WalletManagerError::WalletLocked => -13,
@@ -2538,7 +2539,8 @@ fn send_to_address_internal(
         })?;
 
     // Generate change address
-    let change_address = wallet.generate_new_address(Some("change".to_string()))
+    let change_address = wallet
+        .generate_new_address_for_hrp(Some("change".to_string()), network_hrp(node))
         .map_err(|e| JsonRpcError {
             code: -13,
             message: format!("Failed to generate change address: {}", e),

@@ -165,9 +165,19 @@ impl KeyPair {
         scheme: KeyScheme,
         label: Option<String>,
     ) -> Result<Self, KeystoreError> {
+        Self::generate_with_scheme_and_hrp(scheme, label, "nova")
+    }
+
+    /// Generate a new quantum-resistant keypair with an explicit Bech32m network HRP
+    /// (`"nova"`, `"tnova"`, or `"rnova"`).
+    pub fn generate_with_scheme_and_hrp(
+        scheme: KeyScheme,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<Self, KeystoreError> {
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        let res = Self::from_seed(&seed, scheme, label, None);
+        let res = Self::from_seed_with_hrp(&seed, scheme, label, None, hrp);
         seed.zeroize();
         res
     }
@@ -662,21 +672,30 @@ impl Keystore {
         }
     }
     
-    /// Generate a new address
+    /// Generate a new address using the default mainnet HRP (`"nova"`).
     pub fn generate_address(&self, label: Option<String>) -> Result<Address, KeystoreError> {
+        self.generate_address_with_hrp(label, "nova")
+    }
+
+    /// Generate a new `v1` ML-DSA-87 address with an explicit Bech32m network HRP
+    /// (`"nova"`, `"tnova"`, or `"rnova"`).
+    pub fn generate_address_with_hrp(
+        &self,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<Address, KeystoreError> {
         if self.is_locked() {
             return Err(KeystoreError::Locked);
         }
-        
-        // Generate new keypair
-        let keypair = KeyPair::generate(label)?;
+
+        let keypair = KeyPair::generate_with_scheme_and_hrp(KeyScheme::default(), label, hrp)?;
         let address = keypair.address.clone();
-        
-        // Store keypair
-        self.keypairs.write().map_err(|_| 
-            KeystoreError::EncryptionError("Lock poisoned".to_string())
-        )?.insert(address.to_string(), keypair);
-        
+
+        self.keypairs
+            .write()
+            .map_err(|_| KeystoreError::EncryptionError("Lock poisoned".to_string()))?
+            .insert(address.to_string(), keypair);
+
         Ok(address)
     }
     

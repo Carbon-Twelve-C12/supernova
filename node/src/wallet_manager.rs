@@ -268,19 +268,30 @@ impl WalletManager {
         Ok(())
     }
     
-    /// Generate new address
+    /// Generate new address using default mainnet HRP (`"nova"`).
     pub fn generate_new_address(&self, label: Option<String>) -> Result<String, WalletManagerError> {
+        self.generate_new_address_for_hrp(label, "nova")
+    }
+
+    /// Generate new `v1` ML-DSA-87 address with an explicit network HRP (`"nova"`, `"tnova"`, `"rnova"`).
+    pub fn generate_new_address_for_hrp(
+        &self,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<String, WalletManagerError> {
+        use wallet::quantum_wallet::KeyScheme;
+
         if self.keystore.is_locked() {
             return Err(WalletManagerError::WalletLocked);
         }
 
         let address = if self.keystore.is_hd_enabled() {
             self.keystore
-                .derive_next_default_address(label)
+                .derive_next_address_for_hrp(KeyScheme::default(), label, hrp)
                 .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?
         } else {
             self.keystore
-                .generate_address(label)
+                .generate_address_with_hrp(label, hrp)
                 .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?
         };
 
