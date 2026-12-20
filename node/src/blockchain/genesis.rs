@@ -29,9 +29,9 @@ use supernova_core::types::{Block, BlockHeader, Transaction, TransactionInput, T
 /// closed in [`create_mainnet_genesis_block`] until the mainnet launch ceremony
 /// locks the real timestamp, headline message, nonce, merkle root, and hash.
 pub const MAINNET_GENESIS_TIMESTAMP: u64 = 0;
-pub const MAINNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1d00ffff;
+pub const MAINNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1e0fffff; // Matches RetargetParams::mainnet().pow_limit_bits
 pub const MAINNET_GENESIS_VERSION: u32 = 1;
-pub const MAINNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 NOVA in base units (unspendable genesis output)
+pub const MAINNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 SNV in base units (unspendable genesis output)
 pub const MAINNET_GENESIS_COINBASE_MESSAGE: &[u8] =
     b"Supernova Mainnet Fair Launch - Pending Genesis Ceremony";
 pub const MAINNET_GENESIS_NONCE: u32 = 0;

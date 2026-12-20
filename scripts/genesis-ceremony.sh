@@ -15,8 +15,9 @@
 #   ./scripts/genesis-ceremony.sh --fetch-btc-anchor
 #
 # Optional flags:
-#   --bits 0x1d00ffff     Override initial mainnet genesis difficulty bits
+#   --bits 0x1e0fffff     Override initial mainnet genesis difficulty bits
 #   --headline "..."      Append an optional same-day public news headline
+#   --skip-specs          Skip local everystate check (e.g. on Linux build hosts)
 #   --docker              Run cargo inside cached supernova-dev:rust1.90 Docker image
 
 set -euo pipefail
@@ -24,9 +25,10 @@ set -euo pipefail
 BTC_HEIGHT=""
 BTC_HASH=""
 TIMESTAMP=""
-BITS="0x1d00ffff"
+BITS="0x1e0fffff"
 HEADLINE=""
 FETCH_BTC=0
+SKIP_SPECS=0
 USE_DOCKER=0
 
 while [[ $# -gt 0 ]]; do
@@ -53,6 +55,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --fetch-btc-anchor)
       FETCH_BTC=1
+      shift
+      ;;
+    --skip-specs)
+      SKIP_SPECS=1
       shift
       ;;
     --docker)
@@ -127,11 +133,16 @@ echo "  Coinbase Message : ${MESSAGE}"
 echo "=================================================================="
 echo
 
-if [[ -x "./scripts/verify-specs.sh" ]]; then
-  echo "[1/2] Running 43/43 everystate TLA+ formal verification suite..."
-  ./scripts/verify-specs.sh >/dev/null
-  echo "✓ All 43/43 formal proofs passed."
-  echo
+if [[ "$SKIP_SPECS" -eq 0 && -x "./scripts/verify-specs.sh" ]]; then
+  if command -v everystate >/dev/null 2>&1; then
+    echo "[1/2] Running 43/43 everystate TLA+ formal verification suite..."
+    ./scripts/verify-specs.sh >/dev/null
+    echo "✓ All 43/43 formal proofs passed."
+    echo
+  else
+    echo "[1/2] Note: everystate CLI not installed on this host; skipping local TLA+ check (run ./scripts/verify-specs.sh on workstation/CI)."
+    echo
+  fi
 fi
 
 echo "[2/2] Mining deterministic mainnet genesis block..."
