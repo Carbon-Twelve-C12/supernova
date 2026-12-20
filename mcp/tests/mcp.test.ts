@@ -134,13 +134,16 @@ describe('Security guards & config generators', () => {
     const miner = generateMinerConfig({ network: 'mainnet', payoutAddress: mainnetAddr, threads: 4 });
     assert.match(miner.toml, /coinbase_address = "nova1q+/);
     assert.match(miner.toml, /threads = 4/);
-    assert.match(miner.launchCommand, /SUPERNOVA_RPC_URL='http:\/\/127\.0\.0\.1:8332'/);
+    assert.match(miner.launchCommand, /--rpc-url 'http:\/\/127\.0\.0\.1:8332'/);
+    assert.match(miner.launchCommand, /--threads 4/);
 
-    const node = generateNodeConfig({ network: 'mainnet', pruneWitnesses: true });
-    assert.match(node.toml, /enable_hybrid_pq_p2p = true/);
-    assert.match(node.toml, /prune_witnesses = true/);
+    const node = generateNodeConfig({ network: 'mainnet' });
+    assert.match(node.toml, /\[node\]/);
+    assert.match(node.toml, /enable_quantum_security = true/);
+    assert.match(node.toml, /db_path = "\.\/data"/);
     assert.match(node.toml, /\[api\]/);
     assert.match(node.toml, /enable_auth = true/);
+    assert.match(node.launchCommand, /--config node\.mainnet\.toml/);
 
     const hw = inspectLocalHardware();
     assert.ok(hw.logicalCores >= 1);

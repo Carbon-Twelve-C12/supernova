@@ -24,11 +24,11 @@ Before tagging `v1.0.0`, populate `[network].bootstrap_nodes` in [`config/mainne
 
 ```toml
 [network]
-listen_addr = "/ip4/0.0.0.0/tcp/8000"
+listen_addr = "/ip4/0.0.0.0/tcp/8333"
 bootstrap_nodes = [
-  "/dns4/seed1.supernovanetwork.xyz/tcp/8000/p2p/<SEED1_PEER_ID>",
-  "/dns4/seed2.supernovanetwork.xyz/tcp/8000/p2p/<SEED2_PEER_ID>",
-  "/dns4/seed3.supernovanetwork.xyz/tcp/8000/p2p/<SEED3_PEER_ID>",
+  "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb",
+  "/dns4/seed2.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o",
+  "/dns4/seed3.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz",
 ]
 ```
 

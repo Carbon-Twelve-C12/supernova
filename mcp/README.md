@@ -41,7 +41,7 @@ Add to your MCP server config (`mcp_config.json` / `claude_desktop_config.json` 
   "mcpServers": {
     "supernova": {
       "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/supernova/mcp/dist/index.js"],
+      "args": ["/ABSOLUTE/PATH/TO/supernova/mcp/dist/src/index.js"],
       "env": {
         "SUPERNOVA_RPC_URL": "http://127.0.0.1:8332",
         "SUPERNOVA_RPC_TOKEN": "YOUR_NODE_RPC_BEARER_TOKEN",

@@ -1,0 +1,115 @@
+# Supernova Public Testnet Node Configuration
+#
+# Field names strictly match `NodeConfig` & `ApiConfig` (`#[serde(deny_unknown_fields)]`).
+
+[node]
+chain_id = "supernova-testnet"
+environment = "Testnet"
+metrics_enabled = true
+metrics_port = 9000
+log_level = "info"
+network_name = "Supernova Testnet"
+enable_lightning = false
+enable_quantum_security = true
+
+[network]
+listen_addr = "/ip4/0.0.0.0/tcp/8333"
+max_peers = 100
+bootstrap_nodes = [
+  "/ip4/146.190.225.136/tcp/8333",
+  "/ip4/134.209.84.32/tcp/8333",
+  "/ip4/207.154.213.122/tcp/8333"
+]
+peer_ping_interval = 20
+max_outbound_connections = 16
+max_inbound_connections = 64
+ban_threshold = 100
+ban_duration = 3600
+network_id = "supernova-testnet"
+enable_mdns = false
+enable_upnp = false
+enable_peer_exchange = true
+enable_nat_traversal = true
+connection_timeout = 20
+reconnect_interval = 30
+status_broadcast_interval = 60
+trusted_peers = []
+min_outbound_connections = 3
+
+[network.peer_diversity]
+enabled = true
+min_diversity_score = 0.5
+connection_strategy = "BalancedDiversity"
+rotation_interval = 21600
+max_peers_per_subnet = 4
+max_peers_per_asn = 8
+max_peers_per_region = 12
+max_inbound_ratio = 3.0
+max_connection_attempts_per_min = 10
+
+[network.pubsub_config]
+history_length = 5
+history_gossip = 3
+duplicate_cache_size = 2000
+duplicate_cache_ttl = 120
+heartbeat_interval = 10
+validation_mode = "Strict"
+max_transmit_size = 16777216
+explicit_relays = 2
+
+[storage]
+db_path = "./data"
+enable_compression = true
+cache_size = 268435456
+max_open_files = 1000
+block_cache_size = 33554432
+
+[mempool]
+max_size = 10000
+transaction_timeout = 7200
+min_fee_rate = 1.0
+max_fee_rate = 100000.0
+max_per_address = 100
+max_orphan_transactions = 100
+enable_rbf = true
+min_rbf_fee_increase = 10.0
+
+[backup]
+backup_dir = "./backups"
+max_backups = 7
+backup_interval = 3600
+enable_automated_backups = true
+compress_backups = true
+verify_on_startup = true
+
+[checkpoint]
+checkpoints_enabled = true
+checkpoint_interval = 86400
+checkpoint_type = "Full"
+data_dir = "./checkpoints"
+max_checkpoints = 7
+
+[api]
+bind_address = "127.0.0.1"
+port = 8332
+cors_allowed_origins = []
+rate_limit = 300
+enable_auth = false
+api_keys = []
+enable_docs = true
+detailed_logging = false
+max_json_payload_size = 36
+request_timeout = 30
+
+[testnet]
+enabled = true
+network_id = "supernova-testnet"
+enable_faucet = false
+faucet_amount = 10000000000
+faucet_cooldown = 3600
+faucet_max_balance = 100000000000
+enable_test_mining = false
+test_mining_difficulty = 1
+enable_network_simulation = false
+simulated_latency_ms = 0
+simulated_packet_loss = 0.0

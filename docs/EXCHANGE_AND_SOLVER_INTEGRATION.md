@@ -19,9 +19,9 @@
 | **Difficulty Retarget** | Every **2,016 blocks** (integer `U512`, 4× clamp, strict 11-block MTP) | Same |
 | **Max Block Weight** | **16,000,000 WU** (SegWit 4:1 witness discount, 16 MiB max wire size) | Same |
 | **Address Format** | **Bech32m** starting with **`nova1`** (42–93 chars) | Bech32m **`tnova1`** |
-| **Default P2P Port** | TCP `8000` (`libp2p 0.56`, Hybrid `X25519 + ML-KEM-1024` Level 5) | TCP `18000` |
-| **Default JSON-RPC Port** | HTTP `8332` (loopback `127.0.0.1` + Bearer token required) | HTTP `18332` |
-| **Block Explorer / Indexer** | `https://supernovanetwork.xyz/explorer` (`supernova-indexer`) | `/testnet/explorer` |
+| **Default P2P Port** | TCP `8333` (`libp2p 0.57`, Hybrid `X25519 + ML-KEM-1024` Level 5) | TCP `8333` |
+| **Default JSON-RPC Port** | HTTP `8332` (loopback `127.0.0.1` + Bearer token required) | HTTP `8332` |
+| **Block Explorer / Indexer** | `https://supernovanetwork.xyz/testnet/explorer` (`supernova-indexer`) | `/testnet/explorer` |
 | **Source Repositories** | `github.com/Carbon-Twelve-C12/supernova` · `supernova-indexer` · `supernova-web` | Same |
 
 ---
@@ -81,7 +81,7 @@ All RPC requests use `POST http://127.0.0.1:8332/` with `Content-Type: applicati
 ### Multi-Node Indexer REST API (`supernova-indexer`, default port `3001`)
 - `GET /health` · `GET /ready` · `GET /live` — Kubernetes / uptime probes
 - `GET /api/stats` · `GET /api/stats/supply` · `GET /api/stats/protocol` — Live supply & protocol metadata
-- `GET /api/blocks/:heightOrHash` — Block lookup
+- `GET /api/blocks/:height` · `GET /api/blocks/hash/:hash` · `GET /api/blocks/latest` — Block lookup
 - `GET /api/transactions/:txid` — Full transaction with SegWit `wtxid`/`weight`/`vsize` & decoded `v0`–`v15` descriptors
 - `GET /api/transactions/vaults` — Active unspent `v3` Timelocked Recovery Vaults with live unlock countdowns
 - `GET /api/addresses/:address` · `GET /api/addresses/:address/utxos` — Address balance & UTXO set

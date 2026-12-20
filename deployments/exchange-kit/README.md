@@ -25,12 +25,12 @@ Turnkey Docker Compose stack, node configuration, and automated verification scr
 
 ---
 
-## Quick Start (Live Public Testnet Sync in `<15s`)
+## Quick Start — Mainnet (Genesis: Jan 3, 2027 · 18:15 UTC)
 
-1. **Generate strong secrets and copy the testnet config:**
+1. **Generate strong secrets and copy the mainnet config (`seed1`–`3` pre-wired):**
    ```bash
    cd deployments/exchange-kit
-   cp node.testnet.toml node.local.toml
+   cp node.mainnet.toml node.local.toml
 
    # Generate a 32-byte hex Bearer API key and patch node.local.toml
    API_KEY="sn_exch_$(openssl rand -hex 24)"
@@ -44,19 +44,24 @@ Turnkey Docker Compose stack, node configuration, and automated verification scr
    chmod 600 .env node.local.toml
    ```
 
-2. **Build & boot the hardened production container (default features only — zero faucet/testnet routes):**
+2. **Build & boot the hardened production container:**
    ```bash
    docker compose up -d --build
    docker compose logs -f
    ```
-   A fresh node IBD-syncs from height `0` to the live 3-node EU testnet tip (`4,750+` blocks) in ~10–15 seconds over libp2p TCP.
 
-3. **Run the automated 9-step exchange integration verifier:**
-   ```bash
-   chmod +x verify-exchange-integration.sh
-   source .env
-   ./verify-exchange-integration.sh http://127.0.0.1:8332
-   ```
+## Quick Start — Public Testnet Sync (Live Today in `<15s`)
+
+For pre-launch testing against the live 3-node EU testnet, copy `node.testnet.toml` instead of `node.mainnet.toml`:
+```bash
+cd deployments/exchange-kit
+cp node.testnet.toml node.local.toml
+# Patch REPLACE_WITH_STRONG_RANDOM_API_KEY and create .env as above, then:
+docker compose up -d --build
+chmod +x verify-exchange-integration.sh
+source .env
+./verify-exchange-integration.sh http://127.0.0.1:8332
+```
 
 ---
 
@@ -69,7 +74,7 @@ All requests use `POST http://127.0.0.1:8332/` with `Authorization: Bearer <API_
 | **Sync & Tip Monitoring** | `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock [hash, 2]` | Verbosity `2` decodes all inputs, outputs, and network-accurate Bech32m addresses |
 | **Deposit Detection** | `getblock [hash, 2]`, `getrawtransaction [txid, true]` | Track `confirmations >= 6` (or `>= 12` for large deposits) and handle reorgs cleanly by comparing block hash at height `H` |
 | **User Deposit Addresses** | `getnewaddress [label]` | Derives deterministic BIP39 PQ HD `v1` ML-DSA-87 address |
-| **Withdrawals & Sweeps** | `sendtoaddress [address, amount_nva]` | Automatically selects UTXOs across multiple deposit addresses (`SNIG` per-input PQ witnesses) and logs to crash-safe `ReservationJournal` before broadcast |
+| **Withdrawals & Sweeps** | `sendtoaddress [address, amount_snv]` | Automatically selects UTXOs across multiple deposit addresses (`SNIG` per-input PQ witnesses) and logs to crash-safe `ReservationJournal` before broadcast |
 | **Zero-Lattice Cold Vault** | `createcoldvault [label]` | Creates a `v2` SLH-DSA-SHAKE-256s cold storage address |
 | **Timelocked Hot Vault** | `createrecoveryvault [delay_blocks, label]` | Creates a `v3` Recovery Vault (e.g. `576` blocks ≈ 24h) with 0-delay SLH-DSA emergency sweep |
 | **Address Validation** | `decodeoutputdescriptor [bech32m_or_hex]` | Validates Bech32m checksum, HRP (`nova` / `tnova`), witness version (`v0`–`v3`), and rejects malformed/reserved soft-fork scripts |
@@ -79,7 +84,7 @@ All requests use `POST http://127.0.0.1:8332/` with `Authorization: Bearer <API_
 
 ## Live Public Testnet Endpoints
 
-- **Public Testnet Explorer:** https://supernovanetwork.xyz/explorer
+- **Public Testnet Explorer:** https://supernovanetwork.xyz/testnet/explorer
 - **Public Indexer REST API:** https://indexer.supernovanetwork.xyz
 - **Testnet Status & Faucet:** https://supernovanetwork.xyz/testnet
 - **Engineering Support (Discord):** https://discord.gg/4pyVBSGuk

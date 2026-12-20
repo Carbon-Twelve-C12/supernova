@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: deployments/exchange-kit/Dockerfile
-    image: supernova-exchange:v1.0.0-RC7
+    image: supernova-exchange:v1.0.0
     container_name: supernova-exchange-node
     restart: unless-stopped
     ports:
@@ -20,9 +20,10 @@ services:
       # Optional: passed through for supernova-cli exec commands inside container
       SUPERNOVA_API_KEY: "${SUPERNOVA_API_KEY:-}"
     volumes:
-      # Mount your customized node.toml (copy from node.testnet.toml and replace API key!)
+      # Mount your customized node.toml (copy from node.mainnet.toml or node.testnet.toml and replace API key!)
       - ./node.local.toml:/home/supernova/config/node.toml:ro
       - supernova_exchange_data:/home/supernova/data
+      - supernova_exchange_checkpoints:/home/supernova/checkpoints
       - supernova_exchange_backups:/home/supernova/backups
     security_opt:
       - no-new-privileges:true
@@ -35,4 +36,5 @@ services:
 
 volumes:
   supernova_exchange_data:
+  supernova_exchange_checkpoints:
   supernova_exchange_backups:

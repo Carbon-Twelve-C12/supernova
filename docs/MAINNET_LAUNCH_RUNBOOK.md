@@ -54,8 +54,8 @@ Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until
 2. On each host, copy `config/mainnet.toml` to `mainnet.local.toml` (never commit secrets):
    - Generate a high-entropy API key (`openssl rand -hex 32`) and set `[api].api_keys = ["..."]`.
    - Keep `[api].bind_address = "127.0.0.1"`, `[api].enable_auth = true`, `[api].enable_docs = false`, `[node].enable_lightning = false`, `[testnet].enabled = false`.
-   - Populate `[network].bootstrap_nodes` with the seed nodes' public `/ip4/<IP>/tcp/8000/p2p/<PEER_ID>` multiaddrs.
-3. Open **only** TCP `8000` (P2P) publicly on the firewall; keep `8332` (RPC) and `9000` (Prometheus) bound to `127.0.0.1` behind a TLS reverse proxy (Caddy/Nginx).
+   - Populate `[network].bootstrap_nodes` with the seed nodes' public `/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/<PEER_ID>` multiaddrs (already pre-populated in `config/mainnet.toml`).
+3. Open **only** TCP `8333` (P2P) publicly on the firewall; keep `8332` (RPC) and `9000`/`9090` (Prometheus) bound to `127.0.0.1` behind a TLS reverse proxy (Caddy/Nginx).
 4. Start each seed node with the hardened compose stack:
    ```bash
    docker compose -f docker-compose.mainnet.yml up -d
@@ -69,16 +69,19 @@ Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until
 
 1. Copy `.env.example` to `.env` on the indexer host and set:
    - `SUPERNOVA_NETWORK=mainnet`
+   - `POSTGRES_USER=supernova`
    - `POSTGRES_PASSWORD=<strong-password>`
-   - `PRIMARY_RPC_URL=http://127.0.0.1:8332` (or private-mesh/TLS RPC URL)
+   - `POSTGRES_DB=supernova_mainnet_indexer`
+   - `PRIMARY_RPC_URL=http://host.docker.internal:8332` (uses `host-gateway` in `docker-compose.mainnet.yml` to reach the local host node)
    - `PRIMARY_RPC_BEARER_TOKEN=<node-api-key>`
+   - `API_PORT=3002`
    - `ALLOWED_ORIGINS=https://supernovanetwork.xyz`
    - `PEER_DISCOVERY_ALLOWED_HOSTS=<trusted-seed-ips>` (keep empty if polling only explicit nodes)
-2. Launch PostgreSQL + Indexer:
+2. Launch PostgreSQL + Mainnet Indexer:
    ```bash
-   docker compose up -d --build
-   curl -fsS http://127.0.0.1:3001/live
-   curl -fsS http://127.0.0.1:3001/ready
+   docker compose -f docker-compose.mainnet.yml up -d --build
+   curl -fsS http://127.0.0.1:3002/live
+   curl -fsS http://127.0.0.1:3002/ready
    ```
 3. Confirm `/ready` returns `{"status":"healthy","network":"mainnet",...}` and `/api/stats` tracks height 0 → live blocks.
 
@@ -86,13 +89,14 @@ Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until
 
 ## Phase 5: Flip `supernova-web` to Mainnet
 
-1. Configure production environment variables (from `.env.example`):
+1. Configure production Netlify environment variables:
    - `NEXT_PUBLIC_NETWORK=mainnet`
    - `NEXT_PUBLIC_SITE_URL=https://supernovanetwork.xyz`
-   - `SUPERNOVA_API_URL=<TLS-or-private-mainnet-RPC-URL>`
-   - `SUPERNOVA_API_KEY=<read-only-RPC-key>`
-   - `NEXT_PUBLIC_INDEXER_URL=https://indexer.supernovanetwork.xyz`
-   - **`SUPERNOVA_FAUCET_ENABLED=false`** (enforces `403` on `/api/faucet/send`)
+   - `NEXT_PUBLIC_MAINNET_INDEXER_URL=https://mainnet-indexer.supernovanetwork.xyz`
+   - `MAINNET_INDEXER_API_URL=https://mainnet-indexer.supernovanetwork.xyz`
+   - `MAINNET_API_URL=<TLS-or-private-mainnet-RPC-URL>`
+   - `MAINNET_API_KEY=<read-only-RPC-key>`
+   - **`SUPERNOVA_FAUCET_ENABLED=false`** (enforces `403` on `/api/faucet/send`, fail-closed)
 2. Deploy and smoke-test:
    - `GET /` — renders cosmic hero + fair-launch 420k halving strip
    - `GET /docs/governance/stewardship` & `GET /docs/governance/tokenomics` & `GET /docs/foundation` (alias) — 200 OK
