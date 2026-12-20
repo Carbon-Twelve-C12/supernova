@@ -265,22 +265,39 @@ impl Node {
                 Some(config.network.pubsub_config.validation_mode.clone()), // Gossipsub validation mode
             ).await?;
         
-        // Add bootstrap nodes from config
-        info!("Checking bootstrap_nodes config: {} entries", config.network.bootstrap_nodes.len());
-        
-        if !config.network.bootstrap_nodes.is_empty() {
-            info!("Loading {} bootstrap nodes from config: {:?}", 
-                config.network.bootstrap_nodes.len(), 
-                config.network.bootstrap_nodes);
-            
-            for bootstrap_str in &config.network.bootstrap_nodes {
+        // Wire configured mDNS preference and built-in Mainnet DNS seed fallback
+        network.set_enable_mdns(config.network.enable_mdns);
+
+        let effective_bootstrap_nodes: Vec<String> = if !config.network.bootstrap_nodes.is_empty() {
+            config.network.bootstrap_nodes.clone()
+        } else if matches!(config.node.chain_id.as_str(), "mainnet" | "supernova-mainnet") {
+            info!("No bootstrap_nodes configured; falling back to built-in Mainnet DNS seeds");
+            vec![
+                "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb".to_string(),
+                "/dns4/seed2.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o".to_string(),
+                "/dns4/seed3.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        info!("Checking bootstrap_nodes config: {} entries", effective_bootstrap_nodes.len());
+
+        if !effective_bootstrap_nodes.is_empty() {
+            info!(
+                "Loading {} bootstrap nodes from config: {:?}",
+                effective_bootstrap_nodes.len(),
+                effective_bootstrap_nodes
+            );
+
+            for bootstrap_str in &effective_bootstrap_nodes {
                 info!("Parsing bootstrap node: {}", bootstrap_str);
-                
-                // Parse multiaddr (supports peer_id@ip:port and full multiaddr formats)
+
+                // Parse multiaddr (supports /dns4, /ip4, peer_id@host:port, and host:port)
                 match crate::network::parse_bootstrap_address(bootstrap_str) {
                     Ok(multiaddr) => {
-                        // Extract peer ID if present in multiaddr
-                        let peer_id = multiaddr.iter()
+                        let peer_id = multiaddr
+                            .iter()
                             .find_map(|proto| {
                                 if let libp2p::multiaddr::Protocol::P2p(id) = proto {
                                     Some(id)
@@ -289,7 +306,7 @@ impl Node {
                                 }
                             })
                             .unwrap_or_else(libp2p::PeerId::random);
-                        
+
                         network.add_bootstrap_node(peer_id, multiaddr.clone());
                         info!("✓ Bootstrap node added to network: {}", multiaddr);
                     }
@@ -298,28 +315,30 @@ impl Node {
                     }
                 }
             }
-            
-            info!("Bootstrap loading complete - {} nodes in network", 
-                network.bootstrap_count());
+
+            info!("Bootstrap loading complete - {} nodes in network", network.bootstrap_count());
         } else {
             info!("No bootstrap nodes in config");
         }
-        
-        // Create thread-safe network proxy for API access BEFORE wrapping in Arc
-        let (network_proxy, proxy_request_rx, _cached_stats) = NetworkProxy::new(
+
+        // Create thread-safe network proxy for API access BEFORE wrapping in Arc,
+        // and attach `cached_stats` so sync readiness/metrics queries reflect live peers.
+        let (network_proxy, proxy_request_rx, cached_stats) = NetworkProxy::new(
             network.local_peer_id(),
             network.network_id().to_string(),
             command_tx.clone(),
         );
+        network.set_proxy_cached_stats(cached_stats);
         let network_proxy = Arc::new(network_proxy);
 
         // Start network with proxy request processing integrated
         // This must be done BEFORE wrapping network in Arc since start() takes &self
         network.start(Some(proxy_request_rx)).await
             .map_err(|e| NodeError::NetworkError(e.to_string()))?;
-        
+
         info!("P2P network started with integrated proxy request processing");
-        
+
+        let peer_id = network.local_peer_id();
         let network = Arc::new(network);
 
         // Initialize testnet manager if enabled
@@ -346,8 +365,8 @@ impl Node {
             None
         };
 
-        // Generate peer ID for this node
-        let peer_id = PeerId::random();
+        // `peer_id` is captured from `network.local_peer_id()` above so
+        // `/api/v1/node/info` and `getlocalpeerid` report the exact same identity.
 
         // Initialize Lightning Network if enabled
         let lightning_manager = if config.node.enable_lightning {
@@ -666,6 +685,8 @@ impl Node {
         const SYNC_IN_FLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let mut sync_retry_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
         sync_retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut mempool_expiry_ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        mempool_expiry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             let event = tokio::select! {
@@ -674,6 +695,13 @@ impl Node {
                         Some(ev) => ev,
                         None => break,
                     }
+                }
+                _ = mempool_expiry_ticker.tick() => {
+                    let removed = mempool.clear_expired();
+                    if removed > 0 {
+                        tracing::info!("Evicted {} expired transaction(s) from mempool", removed);
+                    }
+                    continue;
                 }
                 _ = sync_retry_ticker.tick() => {
                     let timed_out_peer = match in_flight_sync {

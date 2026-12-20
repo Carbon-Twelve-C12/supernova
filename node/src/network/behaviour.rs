@@ -3,7 +3,7 @@ use libp2p::{
     identify::{Behaviour as Identify, Event as IdentifyEvent},
     kad::{store::MemoryStore, Behaviour as Kademlia, Event as KademliaEvent},
     mdns::{tokio::Behaviour as Mdns, Event as MdnsEvent},
-    swarm::NetworkBehaviour,
+    swarm::{behaviour::toggle::Toggle, NetworkBehaviour},
     PeerId,
 };
 
@@ -13,7 +13,7 @@ use libp2p::{
 pub struct SupernovaBehaviour {
     pub gossipsub: Gossipsub,
     pub kademlia: Kademlia<MemoryStore>,
-    pub mdns: Mdns,
+    pub mdns: Toggle<Mdns>,
     pub identify: Identify,
 }
 
@@ -56,13 +56,13 @@ impl SupernovaBehaviour {
         _local_peer_id: PeerId,
         gossipsub: Gossipsub,
         kademlia: Kademlia<MemoryStore>,
-        mdns: Mdns,
+        mdns: Option<Mdns>,
         identify: Identify,
     ) -> Self {
         Self {
             gossipsub,
             kademlia,
-            mdns,
+            mdns: Toggle::from(mdns),
             identify,
         }
     }

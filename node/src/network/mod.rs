@@ -125,54 +125,53 @@ pub async fn initialize_network(
     Ok((network, command_tx, event_rx))
 }
 
-/// Helper function to parse bootstrap address
-/// Supports: "peer_id@ip:port", "/ip4/ip/tcp/port/p2p/peer_id", or "ip:port"
+/// Helper function to parse bootstrap address.
+/// Supports:
+/// - "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/<peer_id>"
+/// - "/ip4/<ip>/tcp/<port>/p2p/<peer_id>"
+/// - "<peer_id>@<host_or_ip>:<port>"
+/// - "<host_or_ip>:<port>"
 pub fn parse_bootstrap_address(addr_str: &str) -> Result<libp2p::Multiaddr, String> {
     use libp2p::Multiaddr;
-    
-    // Try parsing as multiaddr first
+
+    // Try parsing as multiaddr first (handles /ip4, /ip6, /dns4, /dns6, /dnsaddr)
     if let Ok(addr) = addr_str.parse::<Multiaddr>() {
         return Ok(addr);
     }
-    
-    // Try parsing as peer_id@ip:port format
-    if addr_str.contains('@') {
-        let parts: Vec<&str> = addr_str.split('@').collect();
-        if parts.len() == 2 {
-            let peer_id_str = parts[0];
-            let socket_addr = parts[1];
-            
-            // Parse peer ID
-            let peer_id = peer_id_str.parse::<PeerId>()
-                .map_err(|e| format!("Invalid peer ID: {}", e))?;
-            
-            // Parse socket address
-            if let Some(colon_pos) = socket_addr.rfind(':') {
-                let ip = &socket_addr[..colon_pos];
-                let port = &socket_addr[colon_pos + 1..];
-                
-                // Build multiaddr
-                let multiaddr = format!("/ip4/{}/tcp/{}/p2p/{}", ip, port, peer_id)
-                    .parse::<Multiaddr>()
-                    .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
-                
-                return Ok(multiaddr);
-            }
+
+    let host_to_proto = |host: &str| -> String {
+        let clean = host.trim_matches(|c| c == '[' || c == ']');
+        if clean.parse::<std::net::Ipv4Addr>().is_ok() {
+            format!("/ip4/{}", clean)
+        } else if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("/ip6/{}", clean)
+        } else {
+            format!("/dns4/{}", clean)
+        }
+    };
+
+    // Try parsing as peer_id@host:port format
+    if let Some((peer_id_str, socket_addr)) = addr_str.split_once('@') {
+        let peer_id = peer_id_str
+            .parse::<PeerId>()
+            .map_err(|e| format!("Invalid peer ID: {}", e))?;
+
+        if let Some((host, port)) = socket_addr.rsplit_once(':') {
+            let multiaddr = format!("{}/tcp/{}/p2p/{}", host_to_proto(host), port, peer_id)
+                .parse::<Multiaddr>()
+                .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
+            return Ok(multiaddr);
         }
     }
-    
-    // Legacy format: ip:port without peer ID
-    if let Some(colon_pos) = addr_str.rfind(':') {
-        let ip = &addr_str[..colon_pos];
-        let port = &addr_str[colon_pos + 1..];
-        
-        let multiaddr = format!("/ip4/{}/tcp/{}", ip, port)
+
+    // Legacy format: host:port without peer ID
+    if let Some((host, port)) = addr_str.rsplit_once(':') {
+        let multiaddr = format!("{}/tcp/{}", host_to_proto(host), port)
             .parse::<Multiaddr>()
             .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
-        
         return Ok(multiaddr);
     }
-    
+
     Err(format!("Invalid bootstrap peer format: {}", addr_str))
 }
 
@@ -657,26 +656,60 @@ impl NetworkManager {
                 stats_guard.transactions_received += 1;
                 drop(stats_guard);
 
-                // Add transaction to mempool if available
-                if let Some(pool) = mempool {
+                // Add transaction to mempool if available — validate UTXO authorization and
+                // compute fee rate from authoritative UTXO state rather than trusting peer-claimed fee_rate.
+                if let (Some(pool), Some(cs)) = (mempool, chain_state) {
                     let tx_hash = transaction.hash();
-                    
-                    // Check if already in mempool
+
                     if pool.get_transaction(&tx_hash).is_some() {
                         debug!("Transaction {} already in mempool, ignoring", hex::encode(&tx_hash[..8]));
                         return;
                     }
-                    
-                    match pool.add_transaction(transaction, fee_rate) {
-                        Ok(_) => {
-                            info!("Added received transaction {} to mempool", hex::encode(&tx_hash[..8]));
+
+                    let validation_result = {
+                        match cs.read() {
+                            Ok(state) => {
+                                if state.spends_reserved_soft_fork(&transaction) {
+                                    Err("reserved soft-fork witness program".to_string())
+                                } else if let Err(e) = state.verify_transaction_authorization(&transaction) {
+                                    Err(format!("authorization failed: {}", e))
+                                } else {
+                                    state
+                                        .calculate_transaction_fee_rate(&transaction)
+                                        .ok_or_else(|| "unable to calculate UTXO-backed fee rate".to_string())
+                                }
+                            }
+                            Err(_) => Err("chain state lock poisoned".to_string()),
                         }
-                        Err(e) => {
-                            warn!("Failed to add received transaction to mempool: {}", e);
+                    };
+
+                    match validation_result {
+                        Ok(computed_fee_rate) => {
+                            let _ = fee_rate; // never trust peer-reported fee_rate
+                            match pool.add_transaction(transaction, computed_fee_rate) {
+                                Ok(_) => {
+                                    info!(
+                                        "Added received transaction {} to mempool (fee_rate={})",
+                                        hex::encode(&tx_hash[..8]),
+                                        computed_fee_rate
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!("Failed to add received transaction to mempool: {}", e);
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            warn!(
+                                "Rejected unverified transaction {} from peer {:?}: {}",
+                                hex::encode(&tx_hash[..8]),
+                                from_peer,
+                                reason
+                            );
                         }
                     }
                 } else {
-                    debug!("Mempool not available, cannot process received transaction");
+                    debug!("Mempool or chain state not available, cannot process received transaction");
                 }
             }
             NetworkEvent::BlockHeaders {

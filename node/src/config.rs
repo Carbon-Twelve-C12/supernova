@@ -967,28 +967,46 @@ impl NodeConfig {
             ));
         }
 
-        // Security: refuse to start with default API key in non-development environments.
-        // This prevents accidental deployment with insecure credentials.
+        // Security: refuse to start with empty, short, or placeholder API keys in
+        // non-development environments when authentication is enabled.
         let is_non_dev = matches!(
             self.node.environment,
             NetworkEnvironment::Production | NetworkEnvironment::Testnet
         );
-        let has_default_key = self
-            .api
-            .api_keys
-            .as_ref()
-            .map(|keys| keys.iter().any(|k| k.contains("CHANGE-ME")))
-            .unwrap_or(true);
+        const PLACEHOLDER_MARKERS: &[&str] = &[
+            "change-me",
+            "changeme",
+            "replace-me",
+            "replaceme",
+            "replace_with",
+            "replace",
+            "placeholder",
+            "example",
+            "default",
+            "test",
+            "secret",
+            "demo",
+        ];
+        let has_invalid_or_missing_keys = match self.api.api_keys.as_ref() {
+            None => true,
+            Some(keys) if keys.is_empty() => true,
+            Some(keys) => keys.iter().any(|k| {
+                let trimmed = k.trim();
+                let lowered = trimmed.to_ascii_lowercase();
+                trimmed.len() < 32
+                    || PLACEHOLDER_MARKERS.iter().any(|m| lowered.contains(m))
+            }),
+        };
 
-        if is_non_dev && self.api.enable_auth && has_default_key {
+        if is_non_dev && self.api.enable_auth && has_invalid_or_missing_keys {
             let env_name = match self.node.environment {
                 NetworkEnvironment::Production => "production",
                 NetworkEnvironment::Testnet => "testnet",
                 NetworkEnvironment::Development => "development",
             };
             return Err(NodeConfigValidationError::InvalidValue(format!(
-                "api.enable_auth is true in {}, but api.api_keys is missing or contains \
-                 the default 'CHANGE-ME' key. Generate a secure key with: \
+                "api.enable_auth is true in {}, but api.api_keys is empty, too short (<32 chars), \
+                 or contains a placeholder value. Generate a secure key with: \
                  supernova-node generate-api-key",
                 env_name
             )));

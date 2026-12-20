@@ -166,7 +166,15 @@ impl FromStr for NovaUnit {
     type Err = UnitError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        let trimmed = s.trim();
+        // Preserve SI case distinction between Mega (`M` = 10^6) and milli (`m` = 10^-3)
+        // before case-insensitive matching so `MSNV` round-trips cleanly with `symbol()`.
+        match trimmed {
+            "MSNV" | "MNVA" | "MNOVA" => return Ok(NovaUnit::MegaNova),
+            "mSNV" | "mNVA" | "mNOVA" => return Ok(NovaUnit::MilliNova),
+            _ => {}
+        }
+        match trimmed.to_lowercase().as_str() {
             "snv" | "nva" | "nova" => Ok(NovaUnit::Nova),
             "millinova" | "msnv" | "mnva" | "mnova" => Ok(NovaUnit::MilliNova),
             "micronova" | "μsnv" | "usnv" | "μnva" | "unva" | "μnova" | "unova" => {
@@ -177,7 +185,7 @@ impl FromStr for NovaUnit {
             "femtonova" | "fsnv" | "fnva" | "fnova" => Ok(NovaUnit::FemtoNova),
             "attonova" | "asnv" | "anva" | "anova" => Ok(NovaUnit::AttaNova),
             "kilonova" | "ksnv" | "knva" | "knova" => Ok(NovaUnit::KiloNova),
-            "meganova" => Ok(NovaUnit::MegaNova), // Use full name for mega to avoid confusion with milli
+            "meganova" => Ok(NovaUnit::MegaNova),
             _ => Err(UnitError::InvalidFormat(s.to_string())),
         }
     }
@@ -454,7 +462,7 @@ mod tests {
         assert_eq!(NovaUnit::from_str("mNVA").unwrap(), NovaUnit::MilliNova);
         assert_eq!(NovaUnit::from_str("mNOVA").unwrap(), NovaUnit::MilliNova);
         assert_eq!(NovaUnit::from_str("meganova").unwrap(), NovaUnit::MegaNova);
-        assert_eq!(NovaUnit::from_str("MSNV").unwrap(), NovaUnit::MilliNova); // M/m prefix means milli- in SI
+        assert_eq!(NovaUnit::from_str("MSNV").unwrap(), NovaUnit::MegaNova); // SI Mega (`M`) vs milli (`m`)
         assert_eq!(NovaUnit::from_str("attonova").unwrap(), NovaUnit::AttaNova);
         assert_eq!(NovaUnit::from_str("aSNV").unwrap(), NovaUnit::AttaNova);
         assert_eq!(NovaUnit::from_str("aNVA").unwrap(), NovaUnit::AttaNova);

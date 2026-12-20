@@ -21,9 +21,9 @@ listen_addr = "/ip4/0.0.0.0/tcp/8333"
 # max_peers >= max_inbound_connections (128) + max_outbound_connections (32)
 max_peers = 200
 bootstrap_nodes = [
-  "/ip4/178.62.236.18/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb",
-  "/ip4/164.90.230.227/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o",
-  "/ip4/142.93.68.185/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz"
+  "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb",
+  "/dns4/seed2.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o",
+  "/dns4/seed3.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz"
 ]
 peer_ping_interval = 20
 max_outbound_connections = 32
@@ -39,9 +39,9 @@ connection_timeout = 20
 reconnect_interval = 45
 status_broadcast_interval = 120
 trusted_peers = [
-  "/ip4/178.62.236.18/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb",
-  "/ip4/164.90.230.227/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o",
-  "/ip4/142.93.68.185/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz"
+  "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWQ19rctiE4wuh2Wud6XZ8iGnkHtUVB8WP9vGGDMhLFoSb",
+  "/dns4/seed2.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWS58oLeYumgbLKpwe8WL7NCiovMHYaH5piJAWDeCJnT3o",
+  "/dns4/seed3.supernovanetwork.xyz/tcp/8333/p2p/12D3KooWBx5Q4j3abFdGcyJCKMoYxCEatipmJYoKwZCfCMmMrdaz"
 ]
 min_outbound_connections = 8
 
@@ -116,7 +116,7 @@ request_timeout = 30
 
 [testnet]
 enabled = false
-network_id = "mainnet"
+network_id = "supernova-mainnet"
 enable_faucet = false
 faucet_amount = 0
 faucet_cooldown = 3600

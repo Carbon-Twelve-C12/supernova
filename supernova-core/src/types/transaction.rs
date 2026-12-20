@@ -323,7 +323,7 @@ pub fn decode_input_sig_witness(raw: &[u8]) -> Result<TransactionSignatureData, 
     }
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(crate::types::witness_program::MAX_VAULT_WITNESS_BYTES)
         .deserialize(&raw[4..])
         .map_err(|e| TransactionError::InvalidSignature(format!("malformed per-input witness: {}", e)))
@@ -358,17 +358,12 @@ fn verify_sig_data_crypto(
             crate::crypto::quantum::SlhDsaVaultKeyPair::verify(&sig.public_key, message, &sig.data)
                 .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
         }
-        SignatureSchemeType::Legacy => SignatureVerifier::new()
-            .verify(
-                SignatureType::Secp256k1,
-                &sig.public_key,
-                message,
-                &sig.data,
-            )
-            .map_err(TransactionError::from)?,
-        SignatureSchemeType::Ed25519 => SignatureVerifier::new()
-            .verify(SignatureType::Ed25519, &sig.public_key, message, &sig.data)
-            .map_err(TransactionError::from)?,
+        SignatureSchemeType::Legacy | SignatureSchemeType::Ed25519 => {
+            return Err(TransactionError::InvalidSignature(
+                "classical elliptic-curve signatures (Secp256k1/Ed25519) are disabled on Supernova; use NIST ML-DSA or SLH-DSA"
+                    .to_string(),
+            ));
+        }
         SignatureSchemeType::Hybrid => {
             return Err(TransactionError::InvalidSignature(
                 "hybrid signature scheme is not yet supported".to_string(),
@@ -682,6 +677,13 @@ impl Transaction {
         //  - Otherwise -> falls back to transaction-level `self.signature_data` (compact single-key txs).
         let mut tx_level_prevouts: Vec<(usize, TransactionOutput)> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
+            if input.witness.len() > 1 {
+                return Err(TransactionError::InvalidSignature(format!(
+                    "input {} carries {} witness stack items (at most 1 allowed)",
+                    i,
+                    input.witness.len()
+                )));
+            }
             let (prevout, authoritative_confirm_height) =
                 get_prevout(&input.prev_tx_hash, input.prev_output_index).ok_or_else(|| {
                     TransactionError::InvalidInput(format!(
@@ -822,6 +824,13 @@ impl Transaction {
 
         let mut needs_tx_level_sig = false;
         for (i, input) in self.inputs.iter().enumerate() {
+            if input.witness.len() > 1 {
+                return Err(TransactionError::InvalidSignature(format!(
+                    "input {} carries {} witness stack items (at most 1 allowed)",
+                    i,
+                    input.witness.len()
+                )));
+            }
             if let Some(raw_witness) = input.witness.first() {
                 if raw_witness.len() >= 4 && raw_witness[..4] == INPUT_SIG_WITNESS_MAGIC {
                     let input_sig = decode_input_sig_witness(raw_witness)?;
@@ -1879,10 +1888,11 @@ mod tests {
 
     #[test]
     fn test_sign_matches_signature_hash_even_with_nonempty_sig_script() {
+        use crate::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
         use ed25519_dalek::SigningKey;
 
         // Legacy v1 tx: non-empty signature_script makes self.hash() != self.signature_hash().
-        // Transaction::sign must sign signature_hash() so verify_authorization succeeds.
+        // Transaction::sign must sign signature_hash() so verify_authorization succeeds (ML-DSA-87).
         let inputs = vec![TransactionInput::new(
             [1u8; 32],
             0,
@@ -1892,33 +1902,56 @@ mod tests {
         let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
         let mut v1_tx = Transaction::new(1, inputs.clone(), outputs.clone(), 0);
 
+        let pq_kp = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 5,
+        })
+        .expect("ML-DSA-87 keypair generation should succeed");
+
+        v1_tx
+            .sign(
+                &pq_kp.secret_key,
+                &pq_kp.public_key,
+                SignatureSchemeType::Dilithium,
+                5,
+            )
+            .expect("ML-DSA-87 signing should succeed");
+
+        let owner_script = pubkey_commitment(&pq_kp.public_key);
+        let prevout = TransactionOutput::new(60_000_000, owner_script.clone());
+        assert!(v1_tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
+        assert!(v1_tx.verify_extended_signature(&[], &owner_script, 0));
+
+        // Pure post-quantum consensus: classical Ed25519 signatures MUST be rejected.
+        let mut classical_tx = Transaction::new(1, inputs.clone(), outputs.clone(), 0);
         let signing_key = SigningKey::from_bytes(&[11u8; 32]);
         let verifying_key = signing_key.verifying_key();
-        v1_tx
+        classical_tx
             .sign(
                 &signing_key.to_bytes(),
                 verifying_key.as_bytes(),
                 SignatureSchemeType::Ed25519,
                 0,
             )
-            .expect("ed25519 signing should succeed");
-
-        let owner_script = pubkey_commitment(verifying_key.as_bytes());
-        let prevout = TransactionOutput::new(60_000_000, owner_script.clone());
-        assert!(v1_tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
-        assert!(v1_tx.verify_extended_signature(&[], &owner_script, 0));
+            .expect("ed25519 test vector signing");
+        let classical_prevout =
+            TransactionOutput::new(60_000_000, pubkey_commitment(verifying_key.as_bytes()));
+        assert!(classical_tx
+            .verify_authorization(|_, _| Some(classical_prevout.clone()))
+            .is_err());
+        assert!(classical_tx.verify_signature_only().is_err());
 
         // SegWit v2+ tx (W1-07): non-empty signature_script MUST be rejected to prevent
         // third-party txid malleability.
         let mut v2_malleated = Transaction::new(2, inputs, outputs, 0);
         v2_malleated
             .sign(
-                &signing_key.to_bytes(),
-                verifying_key.as_bytes(),
-                SignatureSchemeType::Ed25519,
-                0,
+                &pq_kp.secret_key,
+                &pq_kp.public_key,
+                SignatureSchemeType::Dilithium,
+                5,
             )
-            .expect("ed25519 signing should succeed");
+            .expect("ML-DSA-87 signing should succeed");
         assert!(v2_malleated.verify_authorization(|_, _| Some(prevout.clone())).is_err());
         assert!(v2_malleated.verify_signature_only().is_err());
         assert!(!v2_malleated.validate_basic());

@@ -180,71 +180,99 @@ impl TransactionPool {
             });
         }
 
+        // Standardness dust floor: reject non-OP_RETURN outputs below 546 base units
+        // to prevent cheap UTXO-set bloat via 1-base-unit spam.
+        const MIN_RELAY_DUST_THRESHOLD: u64 = 546;
+        for out in transaction.outputs() {
+            let is_op_return = out.script_pubkey().first().copied() == Some(0x6a);
+            if !is_op_return && out.amount() < MIN_RELAY_DUST_THRESHOLD {
+                return Err(MempoolError::InvalidTransaction(format!(
+                    "output value {} is below dust threshold ({})",
+                    out.amount(),
+                    MIN_RELAY_DUST_THRESHOLD
+                )));
+            }
+        }
+
         // SECURITY (R3-12): Verify the transaction's cryptographic (post-quantum)
         // signature BEFORE accepting it into the pool or re-gossiping it.
-        //
-        // Without this, the relay boundary accepted transactions carrying a
-        // missing / malformed / forged PQC signature and re-broadcast them
-        // network-wide; they were only rejected at block-inclusion time. That
-        // both violated full-stack PQC verification at the relay boundary and
-        // enabled a cheap DoS / mempool-pollution vector.
-        //
-        // This is a strict subset of consensus authorization: it checks the
-        // signature over the canonical sighash (fail-closed) but NOT the
-        // key-to-output binding, which requires UTXO/prevout access unavailable
-        // here. Full authorization is still enforced by block validation. This
-        // is relay/mempool policy only and changes no consensus rule, block
-        // validity, or wire/disk format. Ordered after the cheap rate-limit and
-        // fee checks so an attacker is throttled before we spend CPU on crypto.
         transaction
             .verify_signature_only()
             .map_err(|e| MempoolError::InvalidTransaction(e.to_string()))?;
 
         // SECURITY (R3-53 & P0-4): Atomic double-spend rejection with emergency
         // 0-delay `v3` Recovery Vault `RecoverySweep` priority override.
-        // Because `verify_signature_only()` ALREADY succeeded above, a `RecoverySweep`
-        // carries a cryptographically verified offline SLH-DSA recovery signature and
-        // MUST displace any conflicting hot-key spend sitting in the mempool!
+        // Rules:
+        // 1. Only an input that itself carries a verified `RecoverySweep` witness may
+        //    displace a conflicting mempool transaction (never unrelated non-vault inputs).
+        // 2. A `RecoverySweep` cannot displace another `RecoverySweep` without a strict
+        //    fee-rate bump (prevents zero-fee oscillation/eviction DoS).
+        // 3. Capacity checks run BEFORE removing displaced transactions so a failed
+        //    admission never silently drops existing valid transactions.
         let input_refs = Self::input_refs(&transaction);
-        let is_recovery_sweep = transaction.has_v3_recovery_sweep_witness();
-        let mut displaced_txs: Vec<[u8; 32]> = Vec::new();
-        for input_ref in &input_refs {
+        let mut displaced_hashes: Vec<[u8; 32]> = Vec::new();
+        for (idx, input_ref) in input_refs.iter().enumerate() {
             if let Some(existing) = self.spent_outputs.get(input_ref) {
                 let existing_hash = *existing.value();
-                if is_recovery_sweep {
-                    if !displaced_txs.contains(&existing_hash) {
-                        displaced_txs.push(existing_hash);
-                    }
-                } else {
+                let this_input_is_sweep = transaction
+                    .inputs()
+                    .get(idx)
+                    .and_then(|inp| inp.witness().first())
+                    .filter(|raw| !(raw.len() >= 4 && raw[..4] == *b"SNIG"))
+                    .and_then(|raw| {
+                        supernova_core::types::witness_program::VaultSpendWitness::decode(raw).ok()
+                    })
+                    .map(|w| {
+                        matches!(
+                            w.path,
+                            supernova_core::types::witness_program::VaultSpendPath::RecoverySweep
+                        )
+                    })
+                    .unwrap_or(false);
+
+                if !this_input_is_sweep {
                     return Err(MempoolError::DoubleSpend(hex::encode(existing_hash)));
                 }
-            }
-        }
-        for displaced_hash in displaced_txs {
-            if let Some((_, old_entry)) = self.transactions.remove(&displaced_hash) {
-                for old_ref in Self::input_refs(&old_entry.transaction) {
-                    self.spent_outputs.remove(&old_ref);
+
+                // Disallow lower-or-equal-fee sweep from displacing an existing RecoverySweep
+                if let Some(existing_entry) = self.transactions.get(&existing_hash) {
+                    if existing_entry.transaction.has_v3_recovery_sweep_witness()
+                        && fee_rate <= existing_entry.fee_rate
+                    {
+                        return Err(MempoolError::DoubleSpend(hex::encode(existing_hash)));
+                    }
                 }
-                self.rate_limiter.record_removal(old_entry.size);
-                tracing::warn!(
-                    "v3 RecoverySweep {} displaced conflicting mempool tx {}",
-                    hex::encode(&tx_hash[..8]),
-                    hex::encode(&displaced_hash[..8])
-                );
+
+                if !displaced_hashes.contains(&existing_hash) {
+                    displaced_hashes.push(existing_hash);
+                }
             }
         }
 
-        // Check BOTH transaction-count cap AND 300 MiB global byte cap (W2-04):
-        // loop fee-rate eviction until both caps can accommodate `tx_size`.
-        while self.transactions.len() >= self.config.max_size
+        // Compute net bytes & count freed by any planned displacements before checking capacity
+        let mut displaced_bytes: usize = 0;
+        let displaced_count = displaced_hashes.len();
+        for h in &displaced_hashes {
+            if let Some(entry) = self.transactions.get(h) {
+                displaced_bytes = displaced_bytes.saturating_add(entry.size);
+            }
+        }
+
+        // Check BOTH transaction-count cap AND 300 MiB global byte cap (W2-04) BEFORE
+        // removing any displaced transactions so admission failure is rollback-safe.
+        while self.transactions.len().saturating_sub(displaced_count) >= self.config.max_size
             || self
                 .rate_limiter
                 .current_memory_usage()
+                .saturating_sub(displaced_bytes)
                 .saturating_add(tx_size)
                 > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
         {
             if !self.try_evict_for_better_fee(fee_rate, tx_size)? {
-                let current_bytes = self.rate_limiter.current_memory_usage();
+                let current_bytes = self
+                    .rate_limiter
+                    .current_memory_usage()
+                    .saturating_sub(displaced_bytes);
                 if current_bytes.saturating_add(tx_size)
                     > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
                 {
@@ -255,9 +283,24 @@ impl TransactionPool {
                     });
                 }
                 return Err(MempoolError::MempoolFull {
-                    current: self.transactions.len(),
+                    current: self.transactions.len().saturating_sub(displaced_count),
                     max: self.config.max_size,
                 });
+            }
+        }
+
+        // Admission is guaranteed to succeed — commit displacement removals atomically.
+        for displaced_hash in displaced_hashes {
+            if let Some((_, old_entry)) = self.transactions.remove(&displaced_hash) {
+                for old_ref in Self::input_refs(&old_entry.transaction) {
+                    self.spent_outputs.remove(&old_ref);
+                }
+                self.rate_limiter.record_removal(old_entry.size);
+                tracing::warn!(
+                    "v3 RecoverySweep {} displaced conflicting mempool tx {}",
+                    hex::encode(&tx_hash[..8]),
+                    hex::encode(&displaced_hash[..8])
+                );
             }
         }
 

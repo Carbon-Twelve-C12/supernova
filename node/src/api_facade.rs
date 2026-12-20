@@ -34,8 +34,8 @@ pub struct ApiFacade {
     start_time: std::time::Instant,
     /// Lightning manager (if enabled)
     lightning_manager: Option<Arc<StdRwLock<supernova_core::lightning::LightningManager>>>,
-    /// Wallet manager (quantum-resistant wallet)
-    wallet_manager: Arc<StdRwLock<WalletManager>>,
+    /// Wallet manager (optional — disabled on walletless Production seed/RPC nodes)
+    wallet_manager: Option<Arc<StdRwLock<WalletManager>>>,
     /// Environmental monitor providing real energy/carbon telemetry
     environmental: Arc<EnvironmentalMonitor>,
     /// Persistent Level-2 green-verification attestation store (ADR-0002)
@@ -57,41 +57,12 @@ impl ApiFacade {
     /// typically `ApiServer::new` → the node bootstrap path in `main.rs` —
     /// are responsible for translating this into a non-zero exit code.
     pub fn new(node: &Node) -> Result<Self, NodeError> {
-        let wallet_manager = match node.get_wallet_manager() {
-            Some(wm) => wm,
-            None => {
-                tracing::warn!(
-                    "Node has no wallet manager — initializing fallback at ./wallet_fallback"
-                );
-                let wallet_path = std::path::PathBuf::from("./wallet_fallback");
-                // Use the same passphrase-resolution policy as the primary
-                // wallet bootstrap in `Node::new`. On Production this errors
-                // out unless `SUPERNOVA_WALLET_PASSPHRASE` is set — refusing
-                // the fallback is correct: silently initialising it with a
-                // published default would defeat the keystore encryption.
-                let cfg = node.config();
-                let cfg_guard = cfg.read().map_err(|_| {
-                    NodeError::General("config lock poisoned".to_string())
-                })?;
-                let passphrase = crate::wallet_manager::resolve_wallet_passphrase(&cfg_guard)
-                    .map_err(|e| {
-                        NodeError::General(format!("fallback wallet passphrase: {e}"))
-                    })?;
-                drop(cfg_guard);
-                let wm = WalletManager::new(
-                    wallet_path,
-                    &passphrase,
-                    node.db(),
-                    node.chain_state(),
-                    node.mempool(),
-                    node.network_proxy(),
-                )
-                .map_err(|e| {
-                    NodeError::General(format!("fallback wallet manager init failed: {e}"))
-                })?;
-                Arc::new(StdRwLock::new(wm))
-            }
-        };
+        let wallet_manager = node.get_wallet_manager();
+        if wallet_manager.is_none() {
+            tracing::info!(
+                "API facade initialized in walletless mode (wallet RPC/REST endpoints disabled)"
+            );
+        }
 
         let green_store_path = node
             .config()
@@ -140,9 +111,9 @@ impl ApiFacade {
         Arc::clone(&self.network)
     }
 
-    /// Get wallet manager
-    pub fn wallet_manager(&self) -> Arc<StdRwLock<WalletManager>> {
-        Arc::clone(&self.wallet_manager)
+    /// Get wallet manager if embedded wallet is enabled on this node
+    pub fn wallet_manager(&self) -> Option<Arc<StdRwLock<WalletManager>>> {
+        self.wallet_manager.clone()
     }
 
     /// Get environmental monitor (real energy/carbon telemetry)
@@ -596,10 +567,33 @@ impl ApiFacade {
         })
     }
 
-    /// Broadcast transaction (stub - needs network access)
+    /// Validate authorization & UTXO-backed fee rate, insert into mempool, and broadcast.
     pub fn broadcast_transaction(&self, tx: &Transaction) {
-        // Add to mempool
-        if let Err(e) = self.mempool.add_transaction(tx.clone(), 1) {
+        let fee_rate = match self.chain_state.read() {
+            Ok(state) => {
+                if state.spends_reserved_soft_fork(tx) {
+                    tracing::warn!("Rejected reserved soft-fork transaction");
+                    return;
+                }
+                if let Err(e) = state.verify_transaction_authorization(tx) {
+                    tracing::warn!("Rejected unauthorized transaction: {}", e);
+                    return;
+                }
+                match state.calculate_transaction_fee_rate(tx) {
+                    Some(rate) => rate,
+                    None => {
+                        tracing::warn!("Rejected transaction with missing UTXOs / invalid fee");
+                        return;
+                    }
+                }
+            }
+            Err(_) => {
+                tracing::error!("Chain state lock poisoned during broadcast_transaction");
+                return;
+            }
+        };
+
+        if let Err(e) = self.mempool.add_transaction(tx.clone(), fee_rate) {
             tracing::warn!("Failed to add transaction to mempool: {}", e);
             return;
         }

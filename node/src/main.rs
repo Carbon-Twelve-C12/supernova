@@ -169,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Chain ID: {}", config.node.chain_id);
         if config.testnet.enable_faucet {
             info!(
-                "Faucet: Enabled (amount: {} NOVA)",
+                "Faucet: Enabled (amount: {} SNV)",
                 config.testnet.faucet_amount as f64 / 100_000_000.0
             );
         }
@@ -199,30 +199,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         // Pass the operator's full ApiConfig through so auth keys, CORS
         // origins, and the bind interface actually reach the server.
-        let api_server = match node::api::create_api_server(
+        let api_server = node::api::create_api_server(
             Arc::clone(&node),
             config.api.clone(),
-        ) {
-            Ok(server) => server,
-            Err(e) => {
-                error!("Failed to build API server: {}", e);
-                return Ok(());
-            }
-        };
+        )
+        .map_err(|e| {
+            error!("Failed to build API server: {}", e);
+            e
+        })?;
 
-        // Start the API server and get the server handle
-        match api_server.start().await {
-            Ok(server) => {
-                info!("API server started on port {}", config.api.port);
-                // Spawn the server to run in the background
-                let handle = tokio::spawn(server);
-                Some(handle)
-            }
-            Err(e) => {
-                error!("Failed to start API server: {}", e);
-                None
-            }
-        }
+        // Start the API server and fail fast if binding/auth validation fails
+        let server = api_server.start().await.map_err(|e| {
+            error!("Failed to start API server: {}", e);
+            e
+        })?;
+        info!("API server started on port {}", config.api.port);
+        let handle = tokio::spawn(server);
+        Some(handle)
     } else {
         info!("API server disabled or not configured");
         None

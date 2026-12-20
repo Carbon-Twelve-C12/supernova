@@ -41,22 +41,14 @@ pub async fn get_blockchain_info(node: NodeData) -> ApiResult<BlockchainInfo> {
         .get_height()
         .map_err(|e| ApiError::internal_error(format!("Failed to get height: {}", e)))?;
 
-    let best_block_hash = if height > 0 {
-        storage
-            .get_block_hash_by_height(height)
-            .map_err(|e| ApiError::internal_error(format!("Failed to get best block hash: {}", e)))?
-            .unwrap_or([0u8; 32])
-    } else {
-        [0u8; 32]
-    };
+    let best_block_hash = storage
+        .get_block_hash_by_height(height)
+        .map_err(|e| ApiError::internal_error(format!("Failed to get best block hash: {}", e)))?
+        .unwrap_or([0u8; 32]);
 
-    // Get the best block to extract difficulty
-    let difficulty = if height > 0 {
-        if let Ok(Some(block)) = storage.get_block(&best_block_hash) {
-            calculate_difficulty_from_bits(block.header().bits())
-        } else {
-            1.0
-        }
+    // Get the best block to extract difficulty (works cleanly at genesis height == 0 too)
+    let difficulty = if let Ok(Some(block)) = storage.get_block(&best_block_hash) {
+        calculate_difficulty_from_bits(block.header().bits())
     } else {
         1.0
     };

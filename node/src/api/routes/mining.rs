@@ -3,9 +3,10 @@ use crate::api::types::{
     MiningConfiguration, MiningInfo, MiningStats, MiningStatus, MiningTemplate, SubmitBlockRequest,
     SubmitBlockResponse,
 };
+use crate::api_facade::ApiFacade;
 use actix_web::{web, HttpResponse};
-use supernova_core::mining::manager::MiningManager;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 
@@ -22,9 +23,50 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .route("/config", web::put().to(update_mining_config));
 }
 
+fn bits_to_difficulty(bits: u32) -> f64 {
+    let shift = (bits >> 24) & 0xff;
+    let mantissa = (bits & 0x00ff_ffff) as f64;
+    if mantissa <= 0.0 {
+        return 1.0;
+    }
+    let mut diff = (0x0000_ffff_u32 as f64) / mantissa;
+    if shift < 29 {
+        for _ in shift..29 {
+            diff *= 256.0;
+        }
+    } else {
+        for _ in 29..shift {
+            diff /= 256.0;
+        }
+    }
+    if diff.is_finite() && diff > 0.0 {
+        diff
+    } else {
+        1.0
+    }
+}
+
+fn current_chain_snapshot(node: &ApiFacade) -> ApiResult<(u64, u32, f64, u64)> {
+    let storage = node.storage();
+    let height = storage
+        .get_height()
+        .map_err(|e| ApiError::internal_error(format!("Failed to get height: {}", e)))?;
+    let (bits, seconds_since_last) = match storage.get_block_hash_by_height(height) {
+        Ok(Some(hash)) => match storage.get_block(&hash) {
+            Ok(Some(block)) => {
+                let now = chrono::Utc::now().timestamp().max(0) as u64;
+                let elapsed = now.saturating_sub(block.header().timestamp());
+                (block.header().bits(), elapsed)
+            }
+            _ => (0x1e0f_ffff, 150),
+        },
+        _ => (0x1e0f_ffff, 150),
+    };
+    let difficulty = bits_to_difficulty(bits);
+    Ok((height, bits, difficulty, seconds_since_last))
+}
+
 /// Get mining information
-///
-/// Returns current mining-related information.
 #[utoipa::path(
     get,
     path = "/api/v1/mining/info",
@@ -33,93 +75,41 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         (status = 500, description = "Internal server error", body = ApiError)
     )
 )]
-pub async fn get_mining_info(mining: web::Data<Arc<MiningManager>>) -> ApiResult<MiningInfo> {
-    match mining.get_mining_info() {
-        Ok(btclib_info) => {
-            // Convert supernova_core::mining::MiningInfo to api::types::MiningInfo
-            let api_info = MiningInfo {
-                is_mining: btclib_info.is_mining,
-                mining_threads: btclib_info.mining_threads,
-                hashrate: btclib_info.hashrate,
-                difficulty: btclib_info.difficulty,
-                network_hashrate: btclib_info.network_hashrate,
-                current_height: btclib_info.current_height,
-                seconds_since_last_block: btclib_info.seconds_since_last_block,
-                fee_rates: crate::api::types::FeeTiers {
-                    high_priority: btclib_info.fee_rates.high_priority,
-                    medium_priority: btclib_info.fee_rates.medium_priority,
-                    low_priority: btclib_info.fee_rates.low_priority,
-                    minimum: btclib_info.fee_rates.minimum,
-                },
-                environmental_impact: btclib_info.environmental_impact.map(|ei| {
-                    // Calculate carbon intensity properly
-                    let power_kwh = ei.power_consumption_watts / 1000.0;
-                    let carbon_intensity = if power_kwh > 0.0 {
-                        ei.carbon_emissions_per_hour / power_kwh
-                    } else {
-                        0.0
-                    };
+pub async fn get_mining_info(node: web::Data<Arc<ApiFacade>>) -> ApiResult<MiningInfo> {
+    let (height, _bits, difficulty, seconds_since_last_block) = current_chain_snapshot(&node)?;
+    let min_fee = node
+        .config()
+        .read()
+        .map(|c| c.mempool.min_fee_rate.max(1.0))
+        .unwrap_or(1.0);
+    let estimated_network_hashrate = ((difficulty * 4_294_967_296.0) / 150.0).max(0.0) as u64;
 
-                    // Calculate carbon offsets (assuming 50% offset for high renewable usage)
-                    let carbon_offsets_tons = if ei.renewable_percentage > 50.0 {
-                        (ei.carbon_emissions_per_hour * 0.5) / 1_000_000.0 // Convert grams to tons
-                    } else {
-                        0.0
-                    };
-
-                    // Calculate net emissions after offsets
-                    let net_emissions_g_per_hour =
-                        ei.carbon_emissions_per_hour - (carbon_offsets_tons * 1_000_000.0);
-
-                    // Check if carbon negative
-                    let is_carbon_negative = net_emissions_g_per_hour < 0.0;
-
-                    // Calculate environmental score (0-100)
-                    let renewable_score = ei.renewable_percentage;
-                    let emission_score = 100.0 - (ei.carbon_emissions_per_hour / 1000.0).min(100.0);
-                    let environmental_score = (renewable_score + emission_score) / 2.0;
-
-                    // Calculate green mining bonus based on renewable percentage
-                    let green_mining_bonus = if ei.renewable_percentage >= 75.0 {
-                        10.0 // 10% bonus for >75% renewable
-                    } else if ei.renewable_percentage >= 50.0 {
-                        5.0 // 5% bonus for >50% renewable
-                    } else {
-                        0.0
-                    };
-
-                    crate::api::types::environmental::EnvironmentalImpact {
-                        carbon_emissions_g_per_hour: ei.carbon_emissions_per_hour,
-                        renewable_percentage: ei.renewable_percentage,
-                        carbon_intensity,
-                        carbon_offsets_tons,
-                        net_emissions_g_per_hour,
-                        is_carbon_negative,
-                        environmental_score,
-                        green_mining_bonus,
-                        data_sources: vec!["btclib".to_string()],
-                        calculated_at: chrono::Utc::now().timestamp() as u64,
-                    }
-                }),
-            };
-            Ok(api_info)
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to get mining info: {}",
-            e
-        ))),
-    }
+    Ok(MiningInfo {
+        is_mining: false,
+        mining_threads: 0,
+        hashrate: 0,
+        difficulty,
+        network_hashrate: estimated_network_hashrate,
+        current_height: height,
+        seconds_since_last_block,
+        fee_rates: crate::api::types::FeeTiers {
+            high_priority: min_fee * 4.0,
+            medium_priority: min_fee * 2.0,
+            low_priority: min_fee,
+            minimum: min_fee,
+        },
+        environmental_impact: None,
+    })
 }
 
 /// Get mining template for block creation
-///
-/// Returns data needed to construct a block for mining.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct GetMiningTemplateParams {
+    /// Payout address (Bech32m nova1/tnova1/rnova1; optional when node wallet is enabled)
+    reward_address: Option<String>,
     /// Comma-separated list of capabilities (default: "standard")
     #[param(default = "standard")]
     capabilities: Option<String>,
-
     /// Maximum number of transactions to include (default: all available)
     max_transactions: Option<u32>,
 }
@@ -127,9 +117,7 @@ pub struct GetMiningTemplateParams {
 #[utoipa::path(
     get,
     path = "/api/v1/mining/template",
-    params(
-        GetMiningTemplateParams
-    ),
+    params(GetMiningTemplateParams),
     responses(
         (status = 200, description = "Mining template retrieved successfully", body = MiningTemplate),
         (status = 400, description = "Invalid request parameters", body = ApiError),
@@ -138,57 +126,88 @@ pub struct GetMiningTemplateParams {
 )]
 pub async fn get_mining_template(
     params: web::Query<GetMiningTemplateParams>,
-    mining: web::Data<Arc<MiningManager>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<MiningTemplate> {
-    let capabilities = params.capabilities.as_deref().unwrap_or("standard");
-    let max_transactions = params.max_transactions;
+    let _capabilities = params.capabilities.as_deref().unwrap_or("standard");
+    let reward_address = if let Some(ref addr) = params.reward_address {
+        addr.trim().to_string()
+    } else {
+        let wm = node.wallet_manager().ok_or_else(|| {
+            ApiError::bad_request(
+                "reward_address query parameter is required on walletless nodes",
+            )
+        })?;
+        let wallet = wm
+            .read()
+            .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
+        let hrp = match node.config().read() {
+            Ok(cfg) if matches!(cfg.node.chain_id.as_str(), "mainnet" | "supernova-mainnet") => {
+                "nova"
+            }
+            Ok(cfg) if cfg.node.chain_id.contains("regtest") => "rnova",
+            _ => "tnova",
+        };
+        wallet
+            .generate_new_address_for_hrp(Some("mining_reward".to_string()), hrp)
+            .map_err(|e| ApiError::internal_error(format!("Failed to generate address: {}", e)))?
+    };
 
-    match mining.get_mining_template(capabilities, max_transactions) {
-        Ok(btclib_template) => {
-            // Convert btclib template to API template
-            let api_template = MiningTemplate {
-                version: btclib_template.version,
-                prev_hash: btclib_template.prev_hash,
-                timestamp: btclib_template.timestamp,
-                height: btclib_template.height,
-                target: btclib_template.target,
-                merkle_root: btclib_template.merkle_root,
-                transactions: btclib_template
-                    .transactions
-                    .into_iter()
-                    .map(|tx| crate::api::types::TemplateTransaction {
-                        txid: tx.txid,
-                        data: tx.data,
-                        fee: tx.fee,
-                        weight: tx.weight,
-                        ancestor_fee: tx.ancestor_fee,
-                        ancestor_weight: tx.ancestor_weight,
-                    })
-                    .collect(),
-                total_fees: btclib_template.total_fees,
-                size: btclib_template.size,
-                weight: btclib_template.weight,
-                estimated_time_to_mine: btclib_template.estimated_time_to_mine,
-                environmental_data: btclib_template.environmental_data.map(|ed| {
-                    crate::api::types::TemplateEnvironmentalData {
-                        estimated_energy_kwh: ed.estimated_energy_kwh,
-                        estimated_carbon_grams: ed.estimated_carbon_grams,
-                        green_mining_bonus: ed.green_mining_bonus,
-                    }
-                }),
-            };
-            Ok(api_template)
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to get mining template: {}",
-            e
-        ))),
+    let reward_addr = wallet::quantum_wallet::Address::from_str(&reward_address)
+        .map_err(|e| ApiError::bad_request(format!("Invalid reward address: {}", e)))?;
+
+    let template = crate::mining::template::BlockTemplate::generate(
+        node.chain_state(),
+        node.mempool(),
+        &reward_addr,
+        &reward_addr,
+    )
+    .map_err(|e| ApiError::internal_error(format!("Failed to generate block template: {}", e)))?;
+
+    let mut txs: Vec<crate::api::types::TemplateTransaction> = template
+        .transactions
+        .iter()
+        .map(|tx| {
+            let serialized = bincode::serialize(tx).unwrap_or_default();
+            let weight = tx.weight().value() as usize;
+            crate::api::types::TemplateTransaction {
+                txid: hex::encode(tx.hash()),
+                data: hex::encode(serialized),
+                fee: 0,
+                weight,
+                ancestor_fee: 0,
+                ancestor_weight: weight,
+            }
+        })
+        .collect();
+    if let Some(limit) = params.max_transactions {
+        txs.truncate(limit as usize);
     }
+
+    let preview_block = template.to_block(0);
+    let block_size = bincode::serialize(&preview_block).map(|b| b.len()).unwrap_or(0);
+    let block_weight: usize = preview_block
+        .transactions()
+        .iter()
+        .map(|t| t.weight().value() as usize)
+        .sum();
+
+    Ok(MiningTemplate {
+        version: template.version,
+        prev_hash: hex::encode(template.previous_block_hash),
+        timestamp: template.timestamp,
+        height: template.height,
+        target: template.bits,
+        merkle_root: hex::encode(template.merkle_root),
+        transactions: txs,
+        total_fees: template.total_fees,
+        size: block_size,
+        weight: block_weight,
+        estimated_time_to_mine: 150.0,
+        environmental_data: None,
+    })
 }
 
 /// Submit a mined block
-///
-/// Submits a solved block to the network.
 #[utoipa::path(
     post,
     path = "/api/v1/mining/submit",
@@ -201,32 +220,69 @@ pub async fn get_mining_template(
 )]
 pub async fn submit_block(
     request: web::Json<SubmitBlockRequest>,
-    mining: web::Data<Arc<MiningManager>>,
+    node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<SubmitBlockResponse> {
-    // Convert hex string to bytes
     let block_bytes = hex::decode(&request.block_data)
-        .map_err(|_| ApiError::bad_request("Invalid block data format"))?;
+        .map_err(|_| ApiError::bad_request("Invalid hex block_data"))?;
+    let block: supernova_core::types::block::Block = bincode::deserialize(&block_bytes)
+        .map_err(|e| ApiError::bad_request(format!("Invalid block encoding: {}", e)))?;
 
-    match mining.submit_block(&block_bytes) {
-        Ok(btclib_response) => {
-            // Convert btclib response to API response
+    let block_hash = hex::encode(block.hash());
+    if !block.header().meets_target() {
+        return Ok(SubmitBlockResponse {
+            accepted: false,
+            block_hash,
+            reject_reason: Some("Block does not meet Proof-of-Work target".to_string()),
+        });
+    }
+
+    let chain_state = node.chain_state();
+    let block_clone = block.clone();
+    let add_result = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async move {
+            match chain_state.write() {
+                Ok(mut chain) => chain.add_block_checked(&block_clone).await,
+                Err(_) => Err(crate::storage::StorageError::DatabaseError(
+                    "Chain state lock poisoned".to_string(),
+                )),
+            }
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal_error(format!("Block processing task failed: {}", e)))?;
+
+    match add_result {
+        Ok(became_active) => {
+            if became_active {
+                let mempool = node.mempool();
+                for tx in block.transactions() {
+                    mempool.remove_transaction(&tx.hash());
+                }
+                if let Some(wm) = node.wallet_manager() {
+                    if let Ok(wallet) = wm.write() {
+                        let _ = wallet.scan_block(&block);
+                    }
+                }
+            }
+            let _ = node.storage().insert_block(&block);
+            node.network().broadcast_block(&block);
             Ok(SubmitBlockResponse {
-                accepted: btclib_response.accepted,
-                block_hash: btclib_response.block_hash,
-                reject_reason: btclib_response.reject_reason,
+                accepted: true,
+                block_hash,
+                reject_reason: None,
             })
         }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to submit block: {}",
-            e
-        ))),
+        Err(e) => Ok(SubmitBlockResponse {
+            accepted: false,
+            block_hash,
+            reject_reason: Some(e.to_string()),
+        }),
     }
 }
 
 /// Get mining statistics
-///
-/// Returns statistics about mining operations.
 #[derive(Debug, Deserialize, IntoParams)]
+#[allow(dead_code)]
 struct GetMiningStatsParams {
     /// Time period in seconds (default: 3600)
     #[param(default = "3600")]
@@ -236,45 +292,29 @@ struct GetMiningStatsParams {
 #[utoipa::path(
     get,
     path = "/api/v1/mining/stats",
-    params(
-        GetMiningStatsParams
-    ),
+    params(GetMiningStatsParams),
     responses(
         (status = 200, description = "Mining statistics retrieved successfully", body = MiningStats),
-        (status = 400, description = "Invalid request parameters", body = ApiError),
         (status = 500, description = "Internal server error", body = ApiError)
     )
 )]
-pub async fn get_mining_stats(mining: web::Data<Arc<MiningManager>>) -> ApiResult<MiningStats> {
-    // Default to 1 hour period
-    let period = 3600u64;
-
-    match mining.get_mining_stats(period) {
-        Ok(btclib_stats) => {
-            // Convert btclib stats to API stats
-            Ok(MiningStats {
-                total_hashes: btclib_stats.total_hashes,
-                blocks_found: btclib_stats.blocks_found,
-                uptime_seconds: btclib_stats.uptime_seconds,
-                avg_hashrate_1h: btclib_stats.avg_hashrate_1h,
-                current_difficulty: btclib_stats.current_difficulty,
-                estimated_time_to_block: btclib_stats.estimated_time_to_block,
-                power_consumption_watts: btclib_stats.power_consumption_watts,
-                energy_efficiency: btclib_stats.energy_efficiency,
-                carbon_emissions_per_hash: btclib_stats.carbon_emissions_per_hash,
-                renewable_percentage: btclib_stats.renewable_percentage,
-            })
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to get mining stats: {}",
-            e
-        ))),
-    }
+pub async fn get_mining_stats(node: web::Data<Arc<ApiFacade>>) -> ApiResult<MiningStats> {
+    let (_height, _bits, difficulty, _elapsed) = current_chain_snapshot(&node)?;
+    Ok(MiningStats {
+        total_hashes: 0,
+        blocks_found: 0,
+        uptime_seconds: node.get_node_info().map(|i| i.uptime).unwrap_or(0),
+        avg_hashrate_1h: 0.0,
+        current_difficulty: difficulty,
+        estimated_time_to_block: 150.0,
+        power_consumption_watts: 0.0,
+        energy_efficiency: 0.0,
+        carbon_emissions_per_hash: 0.0,
+        renewable_percentage: 0.0,
+    })
 }
 
 /// Get mining status
-///
-/// Returns the current status of the mining operation.
 #[utoipa::path(
     get,
     path = "/api/v1/mining/status",
@@ -283,34 +323,23 @@ pub async fn get_mining_stats(mining: web::Data<Arc<MiningManager>>) -> ApiResul
         (status = 500, description = "Internal server error", body = ApiError)
     )
 )]
-pub async fn get_mining_status(mining: web::Data<Arc<MiningManager>>) -> ApiResult<MiningStatus> {
-    match mining.get_mining_status() {
-        Ok(btclib_status) => {
-            // Convert btclib status to API status
-            Ok(MiningStatus {
-                state: btclib_status.state,
-                active_workers: btclib_status.active_workers,
-                template_age_seconds: btclib_status.template_age_seconds,
-                hashrate_1m: btclib_status.hashrate_1m,
-                hashrate_5m: btclib_status.hashrate_5m,
-                hashrate_15m: btclib_status.hashrate_15m,
-                hardware_temperature: btclib_status.hardware_temperature,
-                fan_speed_percentage: btclib_status.fan_speed_percentage,
-            })
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to get mining status: {}",
-            e
-        ))),
-    }
+pub async fn get_mining_status(_node: web::Data<Arc<ApiFacade>>) -> ApiResult<MiningStatus> {
+    Ok(MiningStatus {
+        state: "external_miner".to_string(),
+        active_workers: 0,
+        template_age_seconds: 0,
+        hashrate_1m: 0,
+        hashrate_5m: 0,
+        hashrate_15m: 0,
+        hardware_temperature: None,
+        fan_speed_percentage: None,
+    })
 }
 
-/// Start mining
-///
-/// Starts the mining operation.
+/// Start mining request
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct StartMiningRequest {
-    /// Number of threads to use for mining (default: use system-determined optimal value)
+    /// Number of threads to use for mining
     threads: Option<u32>,
 }
 
@@ -319,123 +348,63 @@ pub struct StartMiningRequest {
     path = "/api/v1/mining/start",
     request_body = StartMiningRequest,
     responses(
-        (status = 200, description = "Mining operation started successfully"),
-        (status = 400, description = "Invalid request parameters", body = ApiError),
-        (status = 500, description = "Internal server error", body = ApiError)
+        (status = 400, description = "Use standalone supernova-miner binary", body = ApiError)
     )
 )]
 pub async fn start_mining(
-    request: web::Json<StartMiningRequest>,
-    mining: web::Data<Arc<MiningManager>>,
+    _request: web::Json<StartMiningRequest>,
+    _node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<HttpResponse> {
-    let threads = request.threads;
-
-    match mining.start_mining(threads) {
-        Ok(_) => Ok(HttpResponse::Ok().finish()),
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to start mining: {}",
-            e
-        ))),
-    }
+    Err(ApiError::bad_request(
+        "In-process node mining is disabled in production; run the standalone supernova-miner binary against JSON-RPC getblocktemplate/submitblock",
+    ))
 }
 
 /// Stop mining
-///
-/// Stops the mining operation.
 #[utoipa::path(
     post,
     path = "/api/v1/mining/stop",
     responses(
-        (status = 200, description = "Mining operation stopped successfully"),
-        (status = 500, description = "Internal server error", body = ApiError)
+        (status = 200, description = "No in-process miner active")
     )
 )]
-pub async fn stop_mining(mining: web::Data<Arc<MiningManager>>) -> ApiResult<HttpResponse> {
-    match mining.stop_mining() {
-        Ok(_) => Ok(HttpResponse::Ok().finish()),
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to stop mining: {}",
-            e
-        ))),
-    }
+pub async fn stop_mining(_node: web::Data<Arc<ApiFacade>>) -> ApiResult<HttpResponse> {
+    Ok(HttpResponse::Ok().finish())
 }
 
 /// Get mining configuration
-///
-/// Returns the current mining configuration.
 #[utoipa::path(
     get,
     path = "/api/v1/mining/config",
     responses(
-        (status = 200, description = "Mining configuration retrieved successfully", body = MiningConfiguration),
-        (status = 500, description = "Internal server error", body = ApiError)
+        (status = 200, description = "Mining configuration retrieved successfully", body = MiningConfiguration)
     )
 )]
-pub async fn get_mining_config(
-    mining: web::Data<Arc<MiningManager>>,
-) -> ApiResult<MiningConfiguration> {
-    match mining.get_mining_config() {
-        Ok(btclib_config) => {
-            // Convert btclib config to API config
-            Ok(MiningConfiguration {
-                threads: btclib_config.threads,
-                intensity: btclib_config.intensity,
-                target_temperature: btclib_config.target_temperature,
-                green_mining_enabled: btclib_config.green_mining_enabled,
-                quantum_resistant: btclib_config.quantum_resistant,
-                algorithm_params: btclib_config.algorithm_params,
-            })
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to get mining config: {}",
-            e
-        ))),
-    }
+pub async fn get_mining_config(_node: web::Data<Arc<ApiFacade>>) -> ApiResult<MiningConfiguration> {
+    Ok(MiningConfiguration {
+        threads: Some(0),
+        intensity: Some(1.0),
+        target_temperature: None,
+        green_mining_enabled: Some(true),
+        quantum_resistant: Some(true),
+        algorithm_params: None,
+    })
 }
 
 /// Update mining configuration
-///
-/// Updates the mining configuration.
 #[utoipa::path(
     put,
     path = "/api/v1/mining/config",
     request_body = MiningConfiguration,
     responses(
-        (status = 200, description = "Mining configuration updated successfully", body = MiningConfiguration),
-        (status = 400, description = "Invalid configuration", body = ApiError),
-        (status = 500, description = "Internal server error", body = ApiError)
+        (status = 400, description = "Configure standalone supernova-miner CLI flags", body = ApiError)
     )
 )]
 pub async fn update_mining_config(
-    request: web::Json<MiningConfiguration>,
-    mining: web::Data<Arc<MiningManager>>,
+    _request: web::Json<MiningConfiguration>,
+    _node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<MiningConfiguration> {
-    // Convert API MiningConfiguration to btclib MiningConfiguration
-    let btclib_config = supernova_core::mining::manager::MiningConfiguration {
-        threads: request.threads,
-        intensity: request.intensity,
-        target_temperature: request.target_temperature,
-        green_mining_enabled: request.green_mining_enabled,
-        quantum_resistant: request.quantum_resistant,
-        algorithm_params: request.algorithm_params.clone(),
-    };
-
-    match mining.update_mining_config(btclib_config) {
-        Ok(updated_btclib_config) => {
-            // Convert back to API MiningConfiguration
-            let api_config = MiningConfiguration {
-                threads: updated_btclib_config.threads,
-                intensity: updated_btclib_config.intensity,
-                target_temperature: updated_btclib_config.target_temperature,
-                green_mining_enabled: updated_btclib_config.green_mining_enabled,
-                quantum_resistant: updated_btclib_config.quantum_resistant,
-                algorithm_params: updated_btclib_config.algorithm_params,
-            };
-            Ok(api_config)
-        }
-        Err(e) => Err(ApiError::internal_error(format!(
-            "Failed to update mining config: {}",
-            e
-        ))),
-    }
+    Err(ApiError::bad_request(
+        "Configure mining threads and payout address on the standalone supernova-miner binary",
+    ))
 }

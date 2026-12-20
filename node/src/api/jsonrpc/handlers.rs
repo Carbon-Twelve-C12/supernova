@@ -95,22 +95,17 @@ async fn get_info(
         data: None,
     })?;
 
-    let best_block_hash = if height > 0 {
-        storage.get_block_hash_by_height(height).map_err(|e| JsonRpcError {
+    let best_block_hash = storage
+        .get_block_hash_by_height(height)
+        .map_err(|e| JsonRpcError {
             code: ErrorCode::BlockchainError as i32,
             message: format!("Failed to get best block hash: {}", e),
-        data: None,
-        })?.unwrap_or([0u8; 32])
-    } else {
-        [0u8; 32]
-    };
+            data: None,
+        })?
+        .unwrap_or([0u8; 32]);
 
-    let difficulty = if height > 0 {
-        if let Ok(Some(block)) = storage.get_block(&best_block_hash) {
-            calculate_difficulty_from_bits(block.header().bits())
-        } else {
-            1.0
-        }
+    let difficulty = if let Ok(Some(block)) = storage.get_block(&best_block_hash) {
+        calculate_difficulty_from_bits(block.header().bits())
     } else {
         1.0
     };
@@ -514,15 +509,8 @@ async fn get_best_block_hash(
         data: None,
     })?;
 
-    if height == 0 {
-        return Err(JsonRpcError {
-            code: ErrorCode::BlockchainError as i32,
-            message: "No blocks in blockchain yet".to_string(),
-            data: None,
-        });
-    }
-
-    let best_block_hash = storage.get_block_hash_by_height(height)
+    let best_block_hash = storage
+        .get_block_hash_by_height(height)
         .map_err(|e| JsonRpcError {
             code: ErrorCode::BlockchainError as i32,
             message: format!("Failed to get best block hash: {}", e),
@@ -625,27 +613,23 @@ async fn get_transaction_rpc(
     let mut txid = [0u8; 32];
     txid.copy_from_slice(&txid_bytes);
     
-    // Get wallet manager
-    let wallet_manager = node.wallet_manager();
-    let wallet = wallet_manager.read()
-        .map_err(|_| JsonRpcError {
-            code: -1,
-            message: "Wallet lock poisoned".to_string(),
-            data: None,
-        })?;
-    
-    // Get transaction
-    let transaction = wallet.get_transaction(&txid)
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Failed to get transaction: {}", e),
-            data: None,
-        })?
-        .ok_or_else(|| JsonRpcError {
-            code: -5,
-            message: format!("Transaction {} not found", txid_str),
-            data: None,
-        })?;
+    // Query mempool and blockchain storage directly so walletless seed/RPC nodes serve tx lookups.
+    let transaction = if let Some(tx) = node.mempool().get_transaction(&txid) {
+        tx
+    } else {
+        node.storage()
+            .get_transaction(&txid)
+            .map_err(|e| JsonRpcError {
+                code: -1,
+                message: format!("Failed to get transaction: {}", e),
+                data: None,
+            })?
+            .ok_or_else(|| JsonRpcError {
+                code: -5,
+                message: format!("Transaction {} not found", txid_str),
+                data: None,
+            })?
+    };
     
     // Calculate confirmations from blockchain
     let confirmations = {
@@ -740,27 +724,23 @@ async fn get_raw_transaction_rpc(
     let mut txid = [0u8; 32];
     txid.copy_from_slice(&txid_bytes);
     
-    // Get wallet manager
-    let wallet_manager = node.wallet_manager();
-    let wallet = wallet_manager.read()
-        .map_err(|_| JsonRpcError {
-            code: -1,
-            message: "Wallet lock poisoned".to_string(),
-            data: None,
-        })?;
-    
-    // Get transaction
-    let transaction = wallet.get_transaction(&txid)
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Failed to get transaction: {}", e),
-            data: None,
-        })?
-        .ok_or_else(|| JsonRpcError {
-            code: -5,
-            message: format!("Transaction {} not found", txid_str),
-            data: None,
-        })?;
+    // Query mempool and blockchain storage directly so walletless seed/RPC nodes serve tx lookups.
+    let transaction = if let Some(tx) = node.mempool().get_transaction(&txid) {
+        tx
+    } else {
+        node.storage()
+            .get_transaction(&txid)
+            .map_err(|e| JsonRpcError {
+                code: -1,
+                message: format!("Failed to get transaction: {}", e),
+                data: None,
+            })?
+            .ok_or_else(|| JsonRpcError {
+                code: -5,
+                message: format!("Transaction {} not found", txid_str),
+                data: None,
+            })?
+    };
     
     // Serialize transaction to hex
     let tx_bytes = bincode::serialize(&transaction)
@@ -1174,20 +1154,35 @@ async fn get_block_template(
     let reward_address = if let Some(addr) = explicit_address {
         addr
     } else {
-        let wallet_manager = node.wallet_manager();
+        let wallet_manager = require_wallet_manager(&node)?;
         let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
             code: -1,
             message: "Wallet lock poisoned".to_string(),
             data: None,
         })?;
+        let hrp = network_hrp(&node);
         wallet
-            .generate_new_address(Some("mining_reward".to_string()))
+            .generate_new_address_for_hrp(Some("mining_reward".to_string()), hrp)
             .map_err(|e| JsonRpcError {
                 code: -1,
                 message: format!("Failed to generate reward address: {}", e),
                 data: None,
             })?
     };
+
+    // Enforce network-matching Bech32m HRP so mainnet miners cannot accidentally mine to `tnova1`
+    let expected_hrp = network_hrp(&node);
+    let expected_prefix = format!("{}1", expected_hrp);
+    if !reward_address.to_ascii_lowercase().starts_with(&expected_prefix) {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: format!(
+                "Reward address '{}' does not match this network's HRP ('{}1...')",
+                reward_address, expected_hrp
+            ),
+            data: None,
+        });
+    }
 
     let reward_addr = wallet::quantum_wallet::Address::from_str(&reward_address).map_err(|e| {
         JsonRpcError {
@@ -1391,11 +1386,12 @@ async fn submit_block(
         mempool.remove_transaction(&tx.hash());
     }
 
-    // Scan block for wallet transactions
-    let wallet_manager = node.wallet_manager();
-    if let Ok(wallet) = wallet_manager.write() {
-        if let Err(e) = wallet.scan_block(&block) {
-            tracing::warn!("Failed to scan block for wallet: {}", e);
+    // Scan block for wallet transactions if embedded wallet is enabled
+    if let Some(wallet_manager) = node.wallet_manager() {
+        if let Ok(wallet) = wallet_manager.write() {
+            if let Err(e) = wallet.scan_block(&block) {
+                tracing::warn!("Failed to scan block for wallet: {}", e);
+            }
         }
     }
     
@@ -1482,7 +1478,7 @@ async fn generate_blocks(
         // `wallet` is explicitly dropped (see drop(wallet) below) before the
         // later spawn_blocking await (fn-level allow covers the clippy false
         // positive from await_holding_lock ignoring the explicit drop).
-        let wallet_manager = node.wallet_manager();
+        let wallet_manager = require_wallet_manager(&node)?;
         let wallet = wallet_manager.read()
             .map_err(|_| JsonRpcError {
                 code: -1,
@@ -1603,13 +1599,14 @@ async fn generate_blocks(
                 mempool.remove_transaction(&tx.hash());
             }
 
-            // Scan block for wallet transactions
-            let wallet_manager = node.wallet_manager();
-            if let Ok(wallet) = wallet_manager.write() {
-                if let Err(e) = wallet.scan_block(&mined_block) {
-                    tracing::warn!("Failed to scan block for wallet: {}", e);
+            // Scan block for wallet transactions if embedded wallet is enabled
+            if let Some(wallet_manager) = node.wallet_manager() {
+                if let Ok(wallet) = wallet_manager.write() {
+                    if let Err(e) = wallet.scan_block(&mined_block) {
+                        tracing::warn!("Failed to scan block for wallet: {}", e);
+                    }
                 }
-            };
+            }
         }
 
         // Store block in database
@@ -2266,7 +2263,7 @@ async fn get_new_address(
     };
     
     // Get wallet manager
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read()
         .map_err(|_| JsonRpcError {
             code: -13,
@@ -2289,6 +2286,18 @@ async fn get_new_address(
     Ok(Value::String(address))
 }
 
+/// Require the embedded wallet manager, returning a structured RPC error on walletless nodes.
+fn require_wallet_manager(
+    node: &ApiFacade,
+) -> Result<Arc<std::sync::RwLock<crate::wallet_manager::WalletManager>>, JsonRpcError> {
+    node.wallet_manager().ok_or_else(|| JsonRpcError {
+        code: -13,
+        message: "Wallet is not enabled on this node (set SUPERNOVA_WALLET_PASSPHRASE to enable)"
+            .to_string(),
+        data: None,
+    })
+}
+
 /// Get wallet balance
 async fn get_balance(
     params: Value,
@@ -2305,7 +2314,7 @@ async fn get_balance(
     };
     
     // Get wallet manager
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read()
         .map_err(|_| JsonRpcError {
             code: -13,
@@ -2348,7 +2357,7 @@ async fn list_unspent(
     };
     
     // Get wallet manager
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read()
         .map_err(|_| JsonRpcError {
             code: -13,
@@ -2461,7 +2470,7 @@ fn send_to_address_internal(
 
     // Acquire write lock across coin selection -> broadcast to serialize concurrent
     // sends and prevent double-spending identical UTXOs (W3-01).
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.write()
         .map_err(|_| JsonRpcError {
             code: -13,
@@ -2620,7 +2629,7 @@ async fn create_cold_vault(
     };
 
     let hrp = network_hrp(&node);
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
         code: -13,
         message: "Wallet lock poisoned".to_string(),
@@ -2679,7 +2688,7 @@ async fn create_recovery_vault(
     }
 
     let hrp = network_hrp(&node);
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
         code: -13,
         message: "Wallet lock poisoned".to_string(),
@@ -2794,7 +2803,7 @@ async fn rescan_wallet(
     _params: Value,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.write().map_err(|_| JsonRpcError {
         code: -13,
         message: "Wallet lock poisoned".to_string(),
@@ -2888,7 +2897,7 @@ async fn request_faucet(
         * 1000;
     let total_needed = amount_attonovas.saturating_add(estimated_fee);
     {
-        let wallet_manager = node.wallet_manager();
+        let wallet_manager = require_wallet_manager(&node)?;
         let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
             code: -13,
             message: "Wallet lock poisoned".to_string(),
@@ -2996,7 +3005,7 @@ async fn add_test_utxo(
     rand::thread_rng().fill_bytes(&mut fake_txid);
     
     // Get wallet manager
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = require_wallet_manager(&node)?;
     let wallet = wallet_manager.read()
         .map_err(|_| JsonRpcError {
             code: -13,

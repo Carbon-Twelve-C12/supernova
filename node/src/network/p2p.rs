@@ -275,11 +275,20 @@ enum SwarmCommand {
 /// and immediately reject actively banned peers.
 struct PqAndSecurityCtx {
     local_peer_id: PeerId,
+    topic_prefix: String,
     quantum_p2p: Arc<supernova_core::network::quantum_p2p::QuantumP2PConfig>,
     pq_sessions: Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridPqSession>>>,
     pending_pq_handshakes:
         Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>>>,
     banned_peers: Arc<RwLock<HashMap<PeerId, Instant>>>,
+}
+
+fn scoped_topic_name(prefix: &str, name: &str) -> String {
+    format!("{}/{}", prefix, name)
+}
+
+fn scoped_topic_hash(prefix: &str, name: &str) -> TopicHash {
+    TopicHash::from_raw(scoped_topic_name(prefix, name))
 }
 
 #[derive(Debug)]
@@ -343,7 +352,8 @@ impl SwarmEventWrapper {
                             data: message.data,
                         }),
                         gossipsub::Event::Subscribed { peer_id, topic }
-                            if topic == TopicHash::from_raw("pq-handshake") =>
+                            if topic.as_str() == "pq-handshake"
+                                || topic.as_str().ends_with("/pq-handshake") =>
                         {
                             Ok(SwarmEventWrapper::PqTopicSubscribed { peer_id })
                         }
@@ -403,6 +413,12 @@ pub struct P2PNetwork {
     trusted_peers: Arc<RwLock<HashSet<PeerId>>>,
     /// Network ID
     network_id: String,
+    /// Chain genesis hash (used to namespace gossipsub topics and prevent cross-network talk)
+    genesis_hash: [u8; 32],
+    /// Whether mDNS local peer discovery is enabled
+    enable_mdns: bool,
+    /// Optional shared cached stats mirrored for NetworkProxy synchronous queries
+    proxy_cached_stats: Option<Arc<RwLock<NetworkStats>>>,
     /// Gossipsub validation mode (Strict, Permissive, Anonymous)
     gossipsub_validation_mode: gossipsub::ValidationMode,
     /// Peer manager
@@ -500,7 +516,7 @@ impl P2PNetwork {
     /// Create a new P2P network instance
     pub async fn new(
         keypair: Option<identity::Keypair>,
-        _genesis_hash: [u8; 32],
+        genesis_hash: [u8; 32],
         network_id: &str,
         listen_addr: Option<String>,
         gossipsub_validation_mode: Option<String>,
@@ -575,6 +591,9 @@ impl P2PNetwork {
                 banned_peers: Arc::new(RwLock::new(HashMap::new())),
                 trusted_peers: Arc::new(RwLock::new(HashSet::new())),
                 network_id: network_id.to_string(),
+                genesis_hash,
+                enable_mdns: false,
+                proxy_cached_stats: None,
                 gossipsub_validation_mode: validation_mode,
                 peer_manager: Arc::new(PeerManager::new(
                     storage.clone(),
@@ -635,6 +654,52 @@ impl P2PNetwork {
         session.decrypt_frame(frame)
     }
     
+    /// Configure whether local mDNS peer discovery is active (call before `start()`).
+    pub fn set_enable_mdns(&mut self, enable: bool) {
+        self.enable_mdns = enable;
+    }
+
+    /// Attach a `NetworkProxy` shared `cached_stats` buffer so sync metrics/readiness
+    /// queries stay live without blocking on async proxy channels (call before `start()`).
+    pub fn set_proxy_cached_stats(&mut self, cached_stats: Arc<RwLock<NetworkStats>>) {
+        self.proxy_cached_stats = Some(cached_stats);
+    }
+
+    /// Deterministic genesis-scoped gossipsub topic prefix (`supernova/<8-byte-genesis-hex>`).
+    fn topic_prefix(&self) -> String {
+        format!("supernova/{}", hex::encode(&self.genesis_hash[..8]))
+    }
+
+    /// Build the libp2p listen Multiaddr honoring both configured IP and port.
+    fn resolve_listen_multiaddr(&self) -> Result<Multiaddr, String> {
+        let trimmed = self.listen_address.trim();
+        if trimmed.starts_with('/') {
+            return trimmed
+                .parse::<Multiaddr>()
+                .map_err(|e| format!("Failed to parse listen multiaddr '{}': {}", trimmed, e));
+        }
+        if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|e| format!("Invalid listen port '{}': {}", port_str, e))?;
+            let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+            if let Ok(v4) = clean_host.parse::<std::net::Ipv4Addr>() {
+                return format!("/ip4/{}/tcp/{}", v4, port)
+                    .parse::<Multiaddr>()
+                    .map_err(|e| format!("Failed to build IPv4 listen multiaddr: {}", e));
+            }
+            if let Ok(v6) = clean_host.parse::<std::net::Ipv6Addr>() {
+                return format!("/ip6/{}/tcp/{}", v6, port)
+                    .parse::<Multiaddr>()
+                    .map_err(|e| format!("Failed to build IPv6 listen multiaddr: {}", e));
+            }
+        }
+        let listen_port = self.extract_port_from_config().unwrap_or(8333);
+        format!("/ip4/0.0.0.0/tcp/{}", listen_port)
+            .parse::<Multiaddr>()
+            .map_err(|e| format!("Failed to parse fallback listen address: {}", e))
+    }
+
     /// Extract port number from listen address configuration
     fn extract_port_from_config(&self) -> Option<u16> {
         // Handle formats: "/ip4/0.0.0.0/tcp/8333", "0.0.0.0:8333", "8333"
@@ -648,58 +713,57 @@ impl P2PNetwork {
         }
     }
     
-    /// Parse bootstrap peer string to multiaddr
-    /// 
+    /// Parse bootstrap peer string to multiaddr.
+    ///
     /// Supports formats:
-    /// - "12D3KooW...@207.154.213.122:8333" (peer_id@ip:port)
-    /// - "/ip4/207.154.213.122/tcp/8333/p2p/12D3KooW..." (full multiaddr)
-    /// - "207.154.213.122:8333" (legacy format - will use peer discovery)
+    /// - "/dns4/seed1.supernovanetwork.xyz/tcp/8333/p2p/12D3KooW..."
+    /// - "/ip4/178.62.236.18/tcp/8333/p2p/12D3KooW..."
+    /// - "12D3KooW...@seed1.supernovanetwork.xyz:8333" or "12D3KooW...@178.62.236.18:8333"
+    /// - "seed1.supernovanetwork.xyz:8333" or "178.62.236.18:8333"
     fn parse_bootstrap_peer(peer_str: &str) -> Result<Multiaddr, String> {
-        // Try parsing as multiaddr first
+        // Try parsing as multiaddr first (handles /ip4, /ip6, /dns4, /dns6, /dnsaddr)
         if let Ok(addr) = peer_str.parse::<Multiaddr>() {
             return Ok(addr);
         }
-        
-        // Try parsing as peer_id@ip:port format
-        if peer_str.contains('@') {
-            let parts: Vec<&str> = peer_str.split('@').collect();
-            if parts.len() == 2 {
-                let peer_id_str = parts[0];
-                let socket_addr = parts[1];
-                
-                // Parse peer ID
-                let peer_id = peer_id_str.parse::<PeerId>()
-                    .map_err(|e| format!("Invalid peer ID: {}", e))?;
-                
-                // Parse socket address
-                if let Some(colon_pos) = socket_addr.rfind(':') {
-                    let ip = &socket_addr[..colon_pos];
-                    let port = &socket_addr[colon_pos + 1..];
-                    
-                    // Build multiaddr
-                    let multiaddr = format!("/ip4/{}/tcp/{}/p2p/{}", ip, port, peer_id)
-                        .parse::<Multiaddr>()
-                        .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
-                    
-                    return Ok(multiaddr);
-                }
+
+        let host_to_proto = |host: &str| -> String {
+            let clean = host.trim_matches(|c| c == '[' || c == ']');
+            if clean.parse::<std::net::Ipv4Addr>().is_ok() {
+                format!("/ip4/{}", clean)
+            } else if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("/ip6/{}", clean)
+            } else {
+                format!("/dns4/{}", clean)
+            }
+        };
+
+        // Try parsing as peer_id@host:port format
+        if let Some((peer_id_str, socket_addr)) = peer_str.split_once('@') {
+            let peer_id = peer_id_str
+                .parse::<PeerId>()
+                .map_err(|e| format!("Invalid peer ID: {}", e))?;
+
+            if let Some((host, port)) = socket_addr.rsplit_once(':') {
+                let multiaddr = format!("{}/tcp/{}/p2p/{}", host_to_proto(host), port, peer_id)
+                    .parse::<Multiaddr>()
+                    .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
+                return Ok(multiaddr);
             }
         }
-        
-        // Legacy format: ip:port without peer ID
-        // Build multiaddr without peer ID (will rely on identify protocol)
-        if let Some(colon_pos) = peer_str.rfind(':') {
-            let ip = &peer_str[..colon_pos];
-            let port = &peer_str[colon_pos + 1..];
-            
-            let multiaddr = format!("/ip4/{}/tcp/{}", ip, port)
+
+        // Legacy format: host:port without peer ID
+        if let Some((host, port)) = peer_str.rsplit_once(':') {
+            let multiaddr = format!("{}/tcp/{}", host_to_proto(host), port)
                 .parse::<Multiaddr>()
                 .map_err(|e| format!("Failed to build multiaddr: {}", e))?;
-            
-            warn!("Bootstrap peer {} has no peer ID - connection may be unreliable", peer_str);
+
+            warn!(
+                "Bootstrap peer {} has no peer ID - connection may be unreliable",
+                peer_str
+            );
             return Ok(multiaddr);
         }
-        
+
         Err(format!("Invalid bootstrap peer format: {}", peer_str))
     }
 
@@ -737,11 +801,13 @@ impl P2PNetwork {
 
     /// Disconnect from a peer
     pub async fn disconnect_from_peer(&self, peer_id: &PeerId) -> Result<(), String> {
-        // Send disconnect command
         if let Some(tx) = self.swarm_cmd_tx.read().await.as_ref() {
-            // For now, we don't have a specific disconnect command in SwarmCommand
-            // In a real implementation, we would add a Disconnect variant
             debug!("Disconnecting from peer: {}", peer_id);
+
+            // Actually close the underlying libp2p connection on the swarm thread
+            if let Err(e) = tx.try_send(SwarmCommand::Disconnect(*peer_id)) {
+                warn!("Failed to queue SwarmCommand::Disconnect for {}: {}", peer_id, e);
+            }
 
             // Remove from connected peers
             self.connected_peers.write().await.remove(peer_id);
@@ -808,37 +874,47 @@ impl P2PNetwork {
             let store = MemoryStore::new(self.local_peer_id);
             let kademlia = Kademlia::new(self.local_peer_id, store);
 
-            let mdns = Mdns::new(mdns::Config::default(), self.local_peer_id)?;
+            let mdns = if self.enable_mdns {
+                info!("mDNS local peer discovery enabled");
+                Some(Mdns::new(mdns::Config::default(), self.local_peer_id)?)
+            } else {
+                info!("mDNS local peer discovery disabled by config");
+                None
+            };
 
             // Configure Identify protocol advertising Hybrid X25519 + NIST FIPS 203 ML-KEM-1024 (L5)
-            info!("Configuring Identify protocol:");
-            info!(
-                "  ├─ Protocol Version: {}",
-                supernova_core::network::quantum_p2p::HYBRID_PQ_P2P_PROTOCOL_VERSION
+            // scoped to this chain's genesis hash to isolate mainnet and testnet meshes.
+            let protocol_version = format!(
+                "{}/{}",
+                supernova_core::network::quantum_p2p::HYBRID_PQ_P2P_PROTOCOL_VERSION,
+                hex::encode(&self.genesis_hash[..4]),
             );
+            info!("Configuring Identify protocol:");
+            info!("  ├─ Protocol Version: {}", protocol_version);
             info!("  └─ Agent Version: supernova/1.0.0+fips203-mlkem1024");
 
             let identify = Identify::new(
-                identify::Config::new(
-                    supernova_core::network::quantum_p2p::HYBRID_PQ_P2P_PROTOCOL_VERSION.to_string(),
-                    id_keys.public(),
-                )
-                .with_agent_version("supernova/1.0.0+fips203-mlkem1024".to_string()),
+                identify::Config::new(protocol_version, id_keys.public())
+                    .with_agent_version("supernova/1.0.0+fips203-mlkem1024".to_string()),
             );
 
             // Create behaviour
             let behaviour =
                 SupernovaBehaviour::new(self.local_peer_id, gossipsub, kademlia, mdns, identify);
 
-            // Create swarm with libp2p 0.56 Swarm::new + extended 60s idle connection timeout
+            // Create swarm with extended 60s idle connection timeout
             info!("Configuring swarm with 60-second idle connection timeout");
             let swarm_config = libp2p::swarm::Config::with_tokio_executor()
                 .with_idle_connection_timeout(Duration::from_secs(60));
             let mut swarm = Swarm::new(transport, behaviour, self.local_peer_id, swarm_config);
 
-            // Subscribe to gossipsub topics (including pq-handshake, messages, and general for sync)
-            info!("Subscribing to gossipsub topics...");
-            let topics = vec![
+            // Subscribe to genesis-scoped gossipsub topics (prevents mainnet/testnet cross-talk)
+            let topic_prefix = self.topic_prefix();
+            info!(
+                "Subscribing to genesis-scoped gossipsub topics (prefix={})...",
+                topic_prefix
+            );
+            let base_topics = [
                 "blocks",
                 "transactions",
                 "status",
@@ -848,12 +924,13 @@ impl P2PNetwork {
                 "messages",
                 "general",
             ];
-            for topic_name in &topics {
-                let topic = gossipsub::IdentTopic::new(*topic_name);
+            for base_name in &base_topics {
+                let full_name = scoped_topic_name(&topic_prefix, base_name);
+                let topic = gossipsub::IdentTopic::new(full_name.clone());
                 if let Err(e) = swarm.behaviour_mut().gossipsub.subscribe(&topic) {
-                    warn!("Failed to subscribe to topic {}: {}", topic_name, e);
+                    warn!("Failed to subscribe to topic {}: {}", full_name, e);
                 } else {
-                    info!("✓ Subscribed to topic: {}", topic_name);
+                    info!("✓ Subscribed to topic: {}", full_name);
                 }
             }
             info!("All gossipsub topics configured successfully");
@@ -861,14 +938,10 @@ impl P2PNetwork {
             *self.swarm.write().await = Some(swarm);
         }
 
-        // Start listening on configured address (NOT random port)
-        // Extract port from config (format: "0.0.0.0:8333" or "/ip4/0.0.0.0/tcp/8333")
-        let listen_port = self.extract_port_from_config()
-            .unwrap_or(8333); // Default to 8333 if parsing fails
-        
-        let listen_addr: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", listen_port)
-            .parse()
-            .map_err(|e| format!("Failed to parse listen address: {}", e))?;
+        // Start listening on configured address (honors both bind IP and port)
+        let listen_addr = self
+            .resolve_listen_multiaddr()
+            .map_err(|e| format!("Failed to resolve listen address: {}", e))?;
         
         info!("Binding P2P network to {}", listen_addr);
         
@@ -943,6 +1016,10 @@ impl P2PNetwork {
         let local_peer_id = self.local_peer_id;
         let running = Arc::clone(&self.running);
         let network_id = self.network_id.clone();
+        let topic_prefix = self.topic_prefix();
+        let pq_topic_for_swarm = scoped_topic_hash(&topic_prefix, "pq-handshake");
+        let bootstrap_nodes_for_loop = self.bootstrap_nodes.clone();
+        let proxy_cached_stats = self.proxy_cached_stats.clone();
 
         // Take ownership of the swarm
         let mut swarm = self
@@ -1060,7 +1137,9 @@ impl P2PNetwork {
                                         }
                                         
                                         let wrapped = SwarmEventWrapper::ConnectionClosed { peer_id };
-                                        let _ = swarm_event_tx.send(wrapped).await;
+                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
+                                            warn!("Dropping ConnectionClosed event (channel full): {}", e);
+                                        }
                                     }
                                     SwarmEvent::IncomingConnection { local_addr, send_back_addr, connection_id } => {
                                         info!("← INCOMING connection attempt");
@@ -1069,7 +1148,9 @@ impl P2PNetwork {
                                         info!("  └─ Connection ID: {}", connection_id);
                                         
                                         let wrapped = SwarmEventWrapper::IncomingConnection { local_addr };
-                                        let _ = swarm_event_tx.send(wrapped).await;
+                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
+                                            warn!("Dropping IncomingConnection event (channel full): {}", e);
+                                        }
                                     }
                                     SwarmEvent::OutgoingConnectionError { peer_id, error, connection_id } => {
                                         error!("✗ OUTGOING connection FAILED");
@@ -1127,14 +1208,18 @@ impl P2PNetwork {
                                                             topic: message.topic.to_string(),
                                                             data: message.data,
                                                         };
-                                                        let _ = swarm_event_tx.send(wrapped).await;
+                                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
+                                                            warn!("Dropping gossipsub Message event (channel full): {}", e);
+                                                        }
                                                     }
                                                     gossipsub::Event::Subscribed { peer_id, topic } => {
                                                         info!("✓ Peer {} SUBSCRIBED to topic: {}", peer_id, topic);
-                                                        if topic == TopicHash::from_raw("pq-handshake") {
-                                                            let _ = swarm_event_tx
-                                                                .send(SwarmEventWrapper::PqTopicSubscribed { peer_id })
-                                                                .await;
+                                                        if topic == pq_topic_for_swarm {
+                                                            if let Err(e) = swarm_event_tx
+                                                                .try_send(SwarmEventWrapper::PqTopicSubscribed { peer_id })
+                                                            {
+                                                                warn!("Dropping PqTopicSubscribed event (channel full): {}", e);
+                                                            }
                                                         }
                                                     }
                                                     gossipsub::Event::Unsubscribed { peer_id, topic } => {
@@ -1154,7 +1239,9 @@ impl P2PNetwork {
                                                 if let mdns::Event::Discovered(list) = mdns_event {
                                                     let peers: Vec<PeerId> = list.into_iter().map(|(peer_id, _)| peer_id).collect();
                                                     let wrapped = SwarmEventWrapper::Discovered { peers };
-                                                    let _ = swarm_event_tx.send(wrapped).await;
+                                                    if let Err(e) = swarm_event_tx.try_send(wrapped) {
+                                                        warn!("Dropping mDNS Discovered event (channel full): {}", e);
+                                                    }
                                                 }
                                             }
                                             SupernovaBehaviourEvent::Identify(identify_event) => {
@@ -1266,6 +1353,7 @@ impl P2PNetwork {
 
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id,
+            topic_prefix: topic_prefix.clone(),
             quantum_p2p,
             pq_sessions,
             pending_pq_handshakes,
@@ -1294,6 +1382,10 @@ impl P2PNetwork {
             
             let mut rate_limit_cleanup_interval = tokio::time::interval(Duration::from_secs(300));
             let mut ban_cleanup_interval = tokio::time::interval(Duration::from_secs(60));
+            let mut bootstrap_reconnect_interval = tokio::time::interval(Duration::from_secs(30));
+            bootstrap_reconnect_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut cached_stats_sync_interval = tokio::time::interval(Duration::from_secs(2));
+            cached_stats_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             info!("Network event loop STARTED - ready to process commands");
 
@@ -1318,6 +1410,7 @@ impl P2PNetwork {
                             &connected_peers,
                             &bandwidth_tracker,
                             &pq_ctx.banned_peers,
+                            &topic_prefix,
                         ).await;
                         
                         // Process any additional pending commands before returning to select
@@ -1331,6 +1424,7 @@ impl P2PNetwork {
                                 &connected_peers,
                                 &bandwidth_tracker,
                                 &pq_ctx.banned_peers,
+                                &topic_prefix,
                             ).await;
                         }
                     }
@@ -1378,6 +1472,7 @@ impl P2PNetwork {
                                 &connected_peers,
                                 &bandwidth_tracker,
                                 &pq_ctx.banned_peers,
+                                &topic_prefix,
                             ).await;
                         }
                         
@@ -1397,6 +1492,7 @@ impl P2PNetwork {
                                     &connected_peers,
                                     &bandwidth_tracker,
                                     &pq_ctx.banned_peers,
+                                    &topic_prefix,
                                 ).await;
                                 continue; // Process more commands if available
                             }
@@ -1432,11 +1528,39 @@ impl P2PNetwork {
                                 &connected_peers,
                                 &bandwidth_tracker,
                                 &pq_ctx.banned_peers,
+                                &topic_prefix,
                             ).await;
                         }
                         
                         // Yield to allow timers to be processed
                         tokio::task::yield_now().await;
+                    }
+
+                    // Keep NetworkProxy synchronous cached_stats fresh for /health/ready & /api/v1/node/info
+                    _ = cached_stats_sync_interval.tick() => {
+                        if let Some(ref cached) = proxy_cached_stats {
+                            let snapshot = stats.read().await.clone();
+                            *cached.write().await = snapshot;
+                        }
+                    }
+
+                    // Periodic bootstrap peer reconnection if outbound/mesh peer count drops
+                    _ = bootstrap_reconnect_interval.tick() => {
+                        if !bootstrap_nodes_for_loop.is_empty() {
+                            let current_peers = connected_peers.read().await.len();
+                            let desired_min = bootstrap_nodes_for_loop.len().min(3);
+                            if current_peers < desired_min {
+                                debug!(
+                                    "Connected peers ({}) below bootstrap floor ({}); redialing {} seed(s)",
+                                    current_peers,
+                                    desired_min,
+                                    bootstrap_nodes_for_loop.len()
+                                );
+                                for addr in &bootstrap_nodes_for_loop {
+                                    let _ = swarm_cmd_tx.try_send(SwarmCommand::Dial(addr.clone()));
+                                }
+                            }
+                        }
                     }
 
                     // Periodic cleanups
@@ -1470,6 +1594,7 @@ impl P2PNetwork {
         connected_peers: &Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
         bandwidth_tracker: &Arc<Mutex<BandwidthTracker>>,
         banned_peers: &Arc<RwLock<HashMap<PeerId, Instant>>>,
+        topic_prefix: &str,
     ) {
         // Helper to broadcast a message
         async fn broadcast_message(
@@ -1477,8 +1602,9 @@ impl P2PNetwork {
             swarm_cmd_tx: &mpsc::Sender<SwarmCommand>,
             stats: &Arc<RwLock<NetworkStats>>,
             bandwidth_tracker: &Arc<Mutex<BandwidthTracker>>,
+            topic_prefix: &str,
         ) {
-            let topic = match message {
+            let base_topic = match message {
                 Message::Block { .. }
                 | Message::NewBlock { .. }
                 | Message::Blocks { .. }
@@ -1486,15 +1612,14 @@ impl P2PNetwork {
                 | Message::GetBlocksByHeight { .. }
                 | Message::CompactBlock(_)
                 | Message::GetCompactBlockTxs { .. }
-                | Message::CompactBlockTxs(_) => TopicHash::from_raw("blocks"),
-                Message::Transaction { .. } => TopicHash::from_raw("transactions"),
-                Message::Headers { .. } | Message::GetHeaders { .. } => TopicHash::from_raw("headers"),
-                Message::Status { .. } | Message::GetStatus => TopicHash::from_raw("status"),
-                Message::GetMempool { .. } | Message::Mempool { .. } => {
-                    TopicHash::from_raw("mempool")
-                }
-                _ => TopicHash::from_raw("general"),
+                | Message::CompactBlockTxs(_) => "blocks",
+                Message::Transaction { .. } => "transactions",
+                Message::Headers { .. } | Message::GetHeaders { .. } => "headers",
+                Message::Status { .. } | Message::GetStatus => "status",
+                Message::GetMempool { .. } | Message::Mempool { .. } => "mempool",
+                _ => "general",
             };
+            let topic = scoped_topic_hash(topic_prefix, base_topic);
 
             info!("📨 broadcast_message called for topic: {:?}", topic);
 
@@ -1551,13 +1676,14 @@ impl P2PNetwork {
             }
 
             NetworkCommand::Broadcast(message) => {
-                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker, topic_prefix)
+                    .await;
             }
 
             NetworkCommand::SendToPeer { peer_id, message } => {
-                // Directed message envelope: `(target_peer_id_str, message)` published on `"messages"`.
+                // Directed message envelope: `(target_peer_id_str, message)` published on scoped `"messages"`.
                 // Receivers decode this tuple on `"messages"` and process it ONLY if target == local_peer_id.
-                let topic = TopicHash::from_raw("messages");
+                let topic = scoped_topic_hash(topic_prefix, "messages");
                 if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
                     let data_len = data.len() as u64;
                     let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
@@ -1585,7 +1711,8 @@ impl P2PNetwork {
                 };
 
                 info!("📤 Broadcasting NewBlock message to gossipsub network");
-                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker, topic_prefix)
+                    .await;
                 info!("✓ Broadcast command completed");
 
                 let mut stats_guard = stats.write().await;
@@ -1600,7 +1727,8 @@ impl P2PNetwork {
                     transaction: bincode::serialize(&transaction).unwrap_or_default(),
                 };
 
-                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker, topic_prefix)
+                    .await;
 
                 let mut stats_guard = stats.write().await;
                 stats_guard.transactions_announced += 1;
@@ -1618,12 +1746,19 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = TopicHash::from_raw("messages");
+                    let topic = scoped_topic_hash(topic_prefix, "messages");
                     let data =
                         bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
                     let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
                 } else {
-                    broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                    broadcast_message(
+                        &message,
+                        swarm_cmd_tx,
+                        stats,
+                        bandwidth_tracker,
+                        topic_prefix,
+                    )
+                    .await;
                 }
             }
 
@@ -1635,12 +1770,19 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = TopicHash::from_raw("messages");
+                    let topic = scoped_topic_hash(topic_prefix, "messages");
                     let data =
                         bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
                     let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
                 } else {
-                    broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                    broadcast_message(
+                        &message,
+                        swarm_cmd_tx,
+                        stats,
+                        bandwidth_tracker,
+                        topic_prefix,
+                    )
+                    .await;
                 }
             }
 
@@ -1656,12 +1798,19 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = TopicHash::from_raw("messages");
+                    let topic = scoped_topic_hash(topic_prefix, "messages");
                     let data =
                         bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
                     let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
                 } else {
-                    broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                    broadcast_message(
+                        &message,
+                        swarm_cmd_tx,
+                        stats,
+                        bandwidth_tracker,
+                        topic_prefix,
+                    )
+                    .await;
                 }
             }
 
@@ -1682,7 +1831,14 @@ impl P2PNetwork {
                         .as_secs(),
                 };
 
-                broadcast_message(&message, swarm_cmd_tx, stats, bandwidth_tracker).await;
+                broadcast_message(
+                    &message,
+                    swarm_cmd_tx,
+                    stats,
+                    bandwidth_tracker,
+                    topic_prefix,
+                )
+                .await;
             }
 
             NetworkCommand::BanPeer {
@@ -1891,7 +2047,7 @@ impl P2PNetwork {
                             };
                             if let Ok(bytes) = bincode::serialize(&msg) {
                                 let _ = swarm_cmd_tx.try_send(SwarmCommand::Publish(
-                                    TopicHash::from_raw("pq-handshake"),
+                                    scoped_topic_hash(&pq_ctx.topic_prefix, "pq-handshake"),
                                     bytes,
                                 ));
                             }
@@ -1953,7 +2109,7 @@ impl P2PNetwork {
                             };
                             if let Ok(bytes) = bincode::serialize(&msg) {
                                 let _ = swarm_cmd_tx.try_send(SwarmCommand::Publish(
-                                    TopicHash::from_raw("pq-handshake"),
+                                    scoped_topic_hash(&pq_ctx.topic_prefix, "pq-handshake"),
                                     bytes,
                                 ));
                             }
@@ -2012,10 +2168,9 @@ impl P2PNetwork {
                     peer_ip = peer_info.addresses.iter().find_map(Self::multiaddr_to_ip);
                 }
 
-                // Decode directed `(target_peer_id, Message)` envelopes on topic `"messages"`
-                // so `SendToPeer` / `RequestHeaders` / `RequestBlocks` / `RequestBlocksByHeight`
-                // reach ONLY the intended peer instead of being silently dropped.
-                let decoded_message: Option<Message> = if topic == "messages" {
+                // Decode directed `(target_peer_id, Message)` envelopes on scoped `"messages"` topic
+                let expected_messages_topic = scoped_topic_name(&pq_ctx.topic_prefix, "messages");
+                let decoded_message: Option<Message> = if topic == expected_messages_topic {
                     match crate::network::message::bincode_deserialize_bounded::<(String, Message)>(
                         &data,
                         MessageSizeLimits::MAX_MESSAGE_SIZE,
@@ -2198,7 +2353,7 @@ impl P2PNetwork {
                                         };
                                         if let Ok(bytes) = bincode::serialize(&reply) {
                                             let _ = swarm_cmd_tx.try_send(SwarmCommand::Publish(
-                                                TopicHash::from_raw("pq-handshake"),
+                                                scoped_topic_hash(&pq_ctx.topic_prefix, "pq-handshake"),
                                                 bytes,
                                             ));
                                         }
@@ -3461,6 +3616,9 @@ impl P2PNetwork {
             banned_peers: Arc::new(RwLock::new(HashMap::new())),
             trusted_peers: Arc::new(RwLock::new(HashSet::new())),
             network_id: "supernova".to_string(),
+            genesis_hash: [0u8; 32],
+            enable_mdns: false,
+            proxy_cached_stats: None,
             gossipsub_validation_mode: gossipsub::ValidationMode::Strict,
             peer_manager: Arc::new(PeerManager::new(
                 storage.clone(),
@@ -3564,7 +3722,7 @@ pub struct NetworkHealth {
     pub network_diversity: f64,
 }
 
-/// Build the libp2p transport stack
+/// Build the libp2p transport stack (TCP + system DNS resolution for `/dns4/` seeds + Noise + Yamux)
 fn build_transport(
     id_keys: identity::Keypair,
 ) -> Result<
@@ -3576,7 +3734,10 @@ fn build_transport(
     let noise = noise::Config::new(&id_keys)?;
     let yamux_config = yamux::Config::default();
 
-    let transport = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true));
+    let dns_transport = libp2p::dns::tokio::Transport::system(tcp_transport)?;
+
+    let transport = dns_transport
         .upgrade(upgrade::Version::V1)
         .authenticate(noise)
         .multiplex(yamux_config)
@@ -3816,6 +3977,7 @@ mod tests {
         let new_peer = PeerId::random();
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id: PeerId::random(),
+            topic_prefix: "supernova/0000000000000000".to_string(),
             quantum_p2p: Arc::new(supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap()),
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
@@ -3868,6 +4030,7 @@ mod tests {
         let new_peer = PeerId::random();
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id: PeerId::random(),
+            topic_prefix: "supernova/0000000000000000".to_string(),
             quantum_p2p: Arc::new(supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap()),
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
@@ -3937,6 +4100,7 @@ mod tests {
 
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id: PeerId::random(),
+            topic_prefix: "supernova/0000000000000000".to_string(),
             quantum_p2p: Arc::new(supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap()),
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
@@ -4031,6 +4195,7 @@ mod tests {
 
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id: local_peer,
+            topic_prefix: "supernova/0000000000000000".to_string(),
             quantum_p2p: Arc::new(
                 supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap(),
             ),
@@ -4052,7 +4217,7 @@ mod tests {
             SwarmEventWrapper::Message {
                 peer_id: sender_peer,
                 source_peer: Some(sender_peer),
-                topic: "messages".to_string(),
+                topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
                 data: other_data,
             },
             &event_tx,
@@ -4083,7 +4248,7 @@ mod tests {
             SwarmEventWrapper::Message {
                 peer_id: PeerId::random(), // relay hop
                 source_peer: Some(sender_peer),
-                topic: "messages".to_string(),
+                topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
                 data: local_data,
             },
             &event_tx,

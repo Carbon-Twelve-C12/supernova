@@ -91,7 +91,11 @@ pub async fn get_wallet_info(
     debug!("Get wallet info: {:?}", query);
 
     // Query the real wallet manager rather than returning fabricated data.
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = node.wallet_manager().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "Wallet is not enabled on this node (set SUPERNOVA_WALLET_PASSPHRASE to enable)",
+        )
+    })?;
     let wallet = wallet_manager
         .read()
         .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
@@ -169,7 +173,11 @@ pub async fn get_wallet_balance(
     let _include_watchonly = query.include_watchonly.unwrap_or(false);
 
     // Calculate actual balances from the wallet's UTXO index.
-    let wallet_manager = node.wallet_manager();
+    let wallet_manager = node.wallet_manager().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "Wallet is not enabled on this node (set SUPERNOVA_WALLET_PASSPHRASE to enable)",
+        )
+    })?;
     let wallet = wallet_manager
         .read()
         .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
