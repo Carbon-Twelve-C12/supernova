@@ -250,7 +250,52 @@ impl TransactionBuilder {
         let selected = match chosen {
             Some(sel) => sel,
             None => {
-                return Err(last_err.unwrap_or(TransactionError::NoUtxos));
+                // Multi-address consolidation path (P0-3): no single address covers
+                // `output_total + fee`, so select across ALL solvable mature UTXOs
+                // from multiple distinct addresses and sign each input with its own
+                // per-input `SNIG` post-quantum witness!
+                let all_solvable: Vec<Utxo> = available_utxos
+                    .iter()
+                    .filter(|u| u.solvable && u.spendable && u.is_mature())
+                    .cloned()
+                    .collect();
+                let all_total: u64 = all_solvable
+                    .iter()
+                    .fold(0u64, |acc, u| acc.saturating_add(u.value));
+                let default_scheme = all_solvable
+                    .first()
+                    .and_then(|u| self.keystore.get_keypair(&u.address).ok())
+                    .map(|kp| kp.scheme)
+                    .unwrap_or_default();
+                let multi_fee = self.estimate_fee_for_scheme(
+                    all_solvable.len().min(16),
+                    self.outputs.len() + 1,
+                    default_scheme,
+                )?;
+                let multi_target = output_total
+                    .checked_add(multi_fee)
+                    .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
+                if all_total < multi_target {
+                    return Err(TransactionError::InsufficientFunds {
+                        needed: multi_target,
+                        available: all_total,
+                    });
+                }
+                match self.config.coin_selection {
+                    CoinSelectionStrategy::BranchAndBound => {
+                        self.branch_and_bound_selection(&all_solvable, multi_target)
+                    }
+                    CoinSelectionStrategy::LargestFirst => {
+                        self.largest_first_selection(&all_solvable, multi_target)
+                    }
+                    CoinSelectionStrategy::SmallestFirst => {
+                        self.smallest_first_selection(&all_solvable, multi_target)
+                    }
+                    CoinSelectionStrategy::RandomImprove => {
+                        self.random_improve_selection(&all_solvable, multi_target)
+                    }
+                }
+                .map_err(|e| last_err.unwrap_or(e))?
             }
         };
 
@@ -356,43 +401,74 @@ impl TransactionBuilder {
         Ok(transaction)
     }
     
-    /// Sign transaction with post-quantum keypair (fail-closed if inputs span multiple keys/schemes).
+    /// Sign transaction with post-quantum keypair(s).
+    ///
+    /// Uses compact single transaction-level `signature_data` when all inputs share
+    /// the same owning keypair, or attaches per-input `SNIG`-tagged PQ witnesses when
+    /// inputs span multiple distinct addresses/schemes (enabling multi-address spends
+    /// and exchange UTXO consolidation).
     fn sign_transaction(&self, transaction: &mut Transaction) -> Result<(), TransactionError> {
         let tx_hash = transaction.signature_hash();
 
         let first_input = self.inputs.first().ok_or(TransactionError::NoUtxos)?;
-        // Fail closed if caller manually added inputs belonging to different keys or schemes:
-        // consensus enforces that the single transaction-level signature key owns every input.
-        for (idx, input) in self.inputs.iter().enumerate().skip(1) {
-            if input.keypair.public_key != first_input.keypair.public_key
-                || input.keypair.scheme != first_input.keypair.scheme
-            {
-                return Err(TransactionError::SigningError(format!(
-                    "input {} belongs to a different key/scheme than input 0 (single-key signing required)",
-                    idx
-                )));
+        let all_same_key = self.inputs.iter().skip(1).all(|input| {
+            input.keypair.public_key == first_input.keypair.public_key
+                && input.keypair.scheme == first_input.keypair.scheme
+        });
+
+        let to_scheme_tuple = |scheme: KeyScheme| -> (SignatureSchemeType, u8) {
+            match scheme {
+                KeyScheme::MlDsa87 => (SignatureSchemeType::Dilithium, 5),
+                KeyScheme::MlDsa65 => (SignatureSchemeType::Dilithium, 3),
+                KeyScheme::SlhDsa256sColdVault => (SignatureSchemeType::SlhDsaVault, 5),
             }
+        };
+
+        if all_same_key {
+            let signature = first_input
+                .keypair
+                .sign(&tx_hash)
+                .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+
+            let (scheme, security_level) = to_scheme_tuple(first_input.keypair.scheme);
+
+            let sig_data = TransactionSignatureData {
+                scheme,
+                security_level,
+                data: signature,
+                public_key: first_input.keypair.public_key.clone(),
+            };
+
+            transaction.set_signature_data(sig_data);
+            return Ok(());
         }
 
-        let signature = first_input
-            .keypair
-            .sign(&tx_hash)
-            .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+        // Multi-address / multi-scheme signing: attach a per-input SNIG witness to each input.
+        let mut encoded_witnesses = Vec::with_capacity(self.inputs.len());
+        for input in &self.inputs {
+            let signature = input
+                .keypair
+                .sign(&tx_hash)
+                .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+            let (scheme, security_level) = to_scheme_tuple(input.keypair.scheme);
+            let sig_data = TransactionSignatureData {
+                scheme,
+                security_level,
+                data: signature,
+                public_key: input.keypair.public_key.clone(),
+            };
+            let encoded = supernova_core::types::transaction::encode_input_sig_witness(&sig_data)
+                .map_err(|e| TransactionError::SigningError(e.to_string()))?;
+            encoded_witnesses.push(encoded);
+        }
 
-        let (scheme, security_level) = match first_input.keypair.scheme {
-            KeyScheme::MlDsa87 => (SignatureSchemeType::Dilithium, 5),
-            KeyScheme::MlDsa65 => (SignatureSchemeType::Dilithium, 3),
-            KeyScheme::SlhDsa256sColdVault => (SignatureSchemeType::SlhDsaVault, 5),
-        };
-
-        let sig_data = TransactionSignatureData {
-            scheme,
-            security_level,
-            data: signature,
-            public_key: first_input.keypair.public_key.clone(),
-        };
-
-        transaction.set_signature_data(sig_data);
+        for (tx_input, witness_bytes) in transaction
+            .inputs_mut()
+            .iter_mut()
+            .zip(encoded_witnesses.into_iter())
+        {
+            tx_input.set_witness(vec![witness_bytes]);
+        }
         Ok(())
     }
     
@@ -419,8 +495,9 @@ impl TransactionBuilder {
             return Err(TransactionError::ValidationError("No outputs".to_string()));
         }
         
-        // Verify signature exists
-        if transaction.signature_data().is_none() {
+        // Verify signature exists (either transaction-level OR per-input PQ witnesses)
+        let all_inputs_witnessed = transaction.inputs().iter().all(|i| !i.witness().is_empty());
+        if transaction.signature_data().is_none() && !all_inputs_witnessed {
             return Err(TransactionError::ValidationError("No signature data".to_string()));
         }
         
@@ -630,5 +707,44 @@ mod tests {
             builder.select_coins(&utxos),
             Err(TransactionError::InsufficientFunds { .. })
         ));
+    }
+
+    #[test]
+    fn test_multi_address_coin_selection_and_per_input_pq_witness_verifies() {
+        let mut keystore = Keystore::new();
+        keystore.initialize("test-multi-addr").unwrap();
+        let addr1 = keystore.generate_address(Some("addr1".to_string())).unwrap();
+        let addr2 = keystore.generate_address(Some("addr2".to_string())).unwrap();
+        let dest = keystore.generate_address(Some("dest".to_string())).unwrap();
+        assert_ne!(addr1.to_string(), addr2.to_string());
+
+        let mut u1 = create_test_utxo(10_000_000, &addr1.to_string());
+        u1.script_pubkey = addr1.to_script_pubkey();
+        let mut u2 = create_test_utxo(10_000_000, &addr2.to_string());
+        u2.script_pubkey = addr2.to_script_pubkey();
+
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), BuilderConfig::default());
+        // Requires both UTXOs across two distinct PQ addresses (14_000_000 > 10_000_000).
+        builder.add_output(dest.clone(), 14_000_000).unwrap();
+        builder.set_change_address(dest);
+        builder.select_coins(&[u1.clone(), u2.clone()]).unwrap();
+        assert_eq!(builder.inputs.len(), 2);
+
+        let tx = builder.build_and_sign().unwrap();
+        assert!(tx.signature_data().is_none(), "multi-key tx should use per-input SNIG witnesses");
+        assert!(tx.has_witness());
+
+        let get_prevout = |txid: &[u8; 32], vout: u32| -> Option<(TransactionOutput, Option<u64>)> {
+            if *txid == u1.txid && vout == u1.vout {
+                Some((TransactionOutput::new(u1.value, u1.script_pubkey.clone()), Some(u1.block_height)))
+            } else if *txid == u2.txid && vout == u2.vout {
+                Some((TransactionOutput::new(u2.value, u2.script_pubkey.clone()), Some(u2.block_height)))
+            } else {
+                None
+            }
+        };
+
+        tx.verify_authorization_with_heights(200, &get_prevout)
+            .expect("multi-address per-input PQ witness consolidation must verify against consensus");
     }
 }

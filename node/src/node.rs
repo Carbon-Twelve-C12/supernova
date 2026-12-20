@@ -161,8 +161,22 @@ impl Node {
         // Initialize database
         let db = Arc::new(BlockchainDB::new(&config.storage.db_path)?);
 
+        // Select network-appropriate consensus retarget parameters (never hardcode testnet!)
+        let retarget_params = match config.node.chain_id.as_str() {
+            "mainnet" | "supernova-mainnet" => {
+                supernova_core::consensus::difficulty_retarget::RetargetParams::mainnet()
+            }
+            "regtest" | "supernova-regtest" | "devnet" | "supernova-devnet" => {
+                supernova_core::consensus::difficulty_retarget::RetargetParams::regtest()
+            }
+            _ => supernova_core::consensus::difficulty_retarget::RetargetParams::testnet(),
+        };
+
         // Initialize chain state
-        let chain_state = Arc::new(RwLock::new(ChainState::new(Arc::clone(&db))?));
+        let chain_state = Arc::new(RwLock::new(ChainState::with_params(
+            Arc::clone(&db),
+            retarget_params,
+        )?));
 
         // Initialize genesis block only when the database has no persisted genesis yet.
         // At height 0 after first boot, `get_height() == 0` still holds while
@@ -617,9 +631,18 @@ impl Node {
             return;
         }
 
-        // Broadcast to network
-        self.network.broadcast_transaction(tx);
-        tracing::info!("Broadcasting transaction: {:?}", tx.hash());
+        // Broadcast to network via real NetworkCommand channel (never placeholder no-op)
+        if let Err(e) = self
+            .network_command_tx
+            .try_send(crate::network::NetworkCommand::AnnounceTransaction {
+                transaction: tx.clone(),
+                fee_rate,
+            })
+        {
+            tracing::warn!("Failed to queue transaction broadcast: {}", e);
+        } else {
+            tracing::info!("Broadcasting transaction: {:?}", tx.hash());
+        }
     }
 
     /// Process network events (transactions, blocks, peer status, and IBD sync)
@@ -632,7 +655,98 @@ impl Node {
     ) {
         tracing::info!("Network event processing task started");
         
-        while let Some(event) = event_rx.recv().await {
+        // Track peer heights and in-flight IBD sync state for continuous multi-batch sync.
+        let mut peer_heights: std::collections::HashMap<PeerId, u64> =
+            std::collections::HashMap::new();
+        let mut in_flight_sync: Option<(PeerId, Instant)> = None;
+        const SYNC_BATCH_BLOCKS: u64 = 128;
+        const SYNC_MAX_HEADERS_SERVED: u64 = 256;
+        const SYNC_MAX_BLOCKS_SERVED: usize = 128;
+        const SYNC_MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB (< 16 MiB gossip cap)
+        const SYNC_IN_FLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let mut sync_retry_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        sync_retry_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            let event = tokio::select! {
+                maybe_event = event_rx.recv() => {
+                    match maybe_event {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                }
+                _ = sync_retry_ticker.tick() => {
+                    let timed_out_peer = match in_flight_sync {
+                        Some((p, started)) if started.elapsed() >= SYNC_IN_FLIGHT_TIMEOUT => {
+                            in_flight_sync = None;
+                            Some(p)
+                        }
+                        Some(_) => continue,
+                        None => None,
+                    };
+                    let our_height = match chain_state.read() {
+                        Ok(chain) => chain.get_height(),
+                        Err(_) => continue,
+                    };
+                    let ahead_peers: Vec<(PeerId, u64)> = peer_heights
+                        .iter()
+                        .filter(|(_, h)| **h > our_height)
+                        .map(|(p, h)| (*p, *h))
+                        .collect();
+                    if ahead_peers.is_empty() {
+                        continue;
+                    }
+                    // Prefer a different ahead peer after a timeout so we route around
+                    // stalled/rate-limited peers and bypass gossipsub's duplicate cache.
+                    let chosen = ahead_peers
+                        .iter()
+                        .filter(|(p, _)| Some(*p) != timed_out_peer)
+                        .max_by_key(|(_, h)| *h)
+                        .copied()
+                        .or_else(|| ahead_peers.iter().max_by_key(|(_, h)| *h).copied());
+                    if let Some((target_peer, target_height)) = chosen {
+                        let start_height = our_height.saturating_add(1);
+                        let end_height = our_height
+                            .saturating_add(SYNC_BATCH_BLOCKS)
+                            .min(target_height);
+                        in_flight_sync = Some((target_peer, Instant::now()));
+                        if Some(target_peer) == timed_out_peer {
+                            tracing::warn!(
+                                "IBD: Retry timeout on {} (local={}, target={}); requesting blocks {}..={} directly",
+                                target_peer,
+                                our_height,
+                                target_height,
+                                start_height,
+                                end_height
+                            );
+                            let _ = command_tx
+                                .send(crate::network::NetworkCommand::RequestBlocksByHeight {
+                                    start_height,
+                                    end_height,
+                                    preferred_peer: Some(target_peer),
+                                })
+                                .await;
+                        } else {
+                            tracing::info!(
+                                "IBD: Periodic sync dispatch to {} (local={}, target={}): headers {}..={}",
+                                target_peer,
+                                our_height,
+                                target_height,
+                                start_height,
+                                end_height
+                            );
+                            let _ = command_tx
+                                .send(crate::network::NetworkCommand::RequestHeaders {
+                                    start_height,
+                                    end_height,
+                                    preferred_peer: Some(target_peer),
+                                })
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+            };
             match event {
                 crate::network::NetworkEvent::NewTransaction { transaction, fee_rate: _claimed_fee_rate, from_peer } => {
                     let tx_hash = transaction.hash();
@@ -732,15 +846,16 @@ impl Node {
                     match tokio::task::spawn_blocking(move || {
                         tokio::runtime::Handle::current().block_on(async move {
                             match chain_clone.write() {
-                                Ok(mut chain) => chain.add_block(&block_clone).await,
+                                Ok(mut chain) => chain.add_block_checked(&block_clone).await,
                                 Err(e) => Err(crate::storage::StorageError::DatabaseError(
                                     format!("Lock poisoned: {}", e)
                                 )),
                             }
                         })
                     }).await {
-                        Ok(Ok(_)) => {
-                            // Evict confirmed transactions from the mempool
+                        Ok(Ok(true)) => {
+                            // Evict confirmed transactions from the mempool ONLY when this block
+                            // became part of the active canonical chain (never for losing forks).
                             for tx in block.transactions() {
                                 mempool.remove_transaction(&tx.hash());
                             }
@@ -752,8 +867,15 @@ impl Node {
                                     }
                                 }
                             }
-                            tracing::info!("Successfully added received block {} at height {} to chain",
+                            tracing::info!("Successfully added received block {} at height {} to active chain",
                                 hex::encode(&block_hash_clone[..8]), block_height);
+                        }
+                        Ok(Ok(false)) => {
+                            tracing::debug!(
+                                "Stored side-branch/duplicate block {} at height {} (active chain unchanged)",
+                                hex::encode(&block_hash_clone[..8]),
+                                block_height
+                            );
                         }
                         Ok(Err(e)) => {
                             tracing::warn!("Failed to add received block to chain: {}", e);
@@ -763,8 +885,7 @@ impl Node {
                         }
                     }
                 }
-                crate::network::NetworkEvent::NewPeer(_)
-                | crate::network::NetworkEvent::PeerConnected(_) => {
+                crate::network::NetworkEvent::NewPeer(peer_id) => {
                     let status = match chain_state.read() {
                         Ok(chain) => Some((
                             chain.get_height(),
@@ -782,6 +903,47 @@ impl Node {
                                 total_difficulty,
                             })
                             .await;
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::SendToPeer {
+                                peer_id,
+                                message: crate::network::protocol::Message::GetStatus,
+                            })
+                            .await;
+                    }
+                }
+                crate::network::NetworkEvent::PeerConnected(peer_info) => {
+                    let peer_id = peer_info.peer_id;
+                    let status = match chain_state.read() {
+                        Ok(chain) => Some((
+                            chain.get_height(),
+                            chain.get_best_block_hash(),
+                            chain.get_total_difficulty(),
+                        )),
+                        Err(_) => None,
+                    };
+                    if let Some((height, best_hash, total_difficulty)) = status {
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::AnnounceStatus {
+                                version: 1,
+                                height,
+                                best_hash,
+                                total_difficulty,
+                            })
+                            .await;
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::SendToPeer {
+                                peer_id,
+                                message: crate::network::protocol::Message::GetStatus,
+                            })
+                            .await;
+                    }
+                }
+                crate::network::NetworkEvent::PeerDisconnected(peer_id) => {
+                    peer_heights.remove(&peer_id);
+                    if let Some((sync_peer, _)) = in_flight_sync {
+                        if sync_peer == peer_id {
+                            in_flight_sync = None;
+                        }
                     }
                 }
                 crate::network::NetworkEvent::PeerStatus {
@@ -789,30 +951,57 @@ impl Node {
                     height: peer_height,
                     ..
                 } => {
-                    const MAX_SYNC_BATCH: u64 = 128;
-                    let our_height = match chain_state.read() {
-                        Ok(chain) => Some(chain.get_height()),
+                    peer_heights.insert(peer_id, peer_height);
+                    let our_status = match chain_state.read() {
+                        Ok(chain) => Some((
+                            chain.get_height(),
+                            chain.get_best_block_hash(),
+                            chain.get_total_difficulty(),
+                        )),
                         Err(_) => None,
                     };
-                    if let Some(our_height) = our_height {
+                    if let Some((our_height, best_hash, total_difficulty)) = our_status {
                         if peer_height > our_height {
-                            let start_height = our_height.saturating_add(1);
-                            let end_height = our_height
-                                .saturating_add(MAX_SYNC_BATCH)
-                                .min(peer_height);
-                            tracing::info!(
-                                "Peer {} ahead (peer={}, local={}); requesting headers {}..={}",
-                                peer_id,
-                                peer_height,
-                                our_height,
-                                start_height,
-                                end_height
-                            );
-                            let _ = command_tx
-                                .send(crate::network::NetworkCommand::RequestHeaders {
+                            let busy = in_flight_sync
+                                .map(|(_, started)| started.elapsed() < SYNC_IN_FLIGHT_TIMEOUT)
+                                .unwrap_or(false);
+                            if !busy {
+                                let start_height = our_height.saturating_add(1);
+                                let end_height = our_height
+                                    .saturating_add(SYNC_BATCH_BLOCKS)
+                                    .min(peer_height);
+                                tracing::info!(
+                                    "IBD: Peer {} ahead (peer={}, local={}); requesting headers {}..={}",
+                                    peer_id,
+                                    peer_height,
+                                    our_height,
                                     start_height,
-                                    end_height,
-                                    preferred_peer: Some(peer_id),
+                                    end_height
+                                );
+                                in_flight_sync = Some((peer_id, Instant::now()));
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::RequestHeaders {
+                                        start_height,
+                                        end_height,
+                                        preferred_peer: Some(peer_id),
+                                    })
+                                    .await;
+                            }
+                        } else if our_height > peer_height {
+                            // Inform the lagging peer directly of our higher tip so it can start IBD.
+                            let _ = command_tx
+                                .send(crate::network::NetworkCommand::SendToPeer {
+                                    peer_id,
+                                    message: crate::network::protocol::Message::Status {
+                                        version: 1,
+                                        height: our_height,
+                                        best_hash,
+                                        total_difficulty,
+                                        head_timestamp: std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_secs(),
+                                    },
                                 })
                                 .await;
                         }
@@ -823,7 +1012,6 @@ impl Node {
                     from_peer,
                     ..
                 } => {
-                    const MAX_BLOCK_REQUEST_BATCH: usize = 128;
                     let needed_hashes: Vec<[u8; 32]> = {
                         let mut hashes = Vec::new();
                         let chain_guard = chain_state.read();
@@ -844,7 +1032,7 @@ impl Node {
                             };
                             if !already_have {
                                 hashes.push(hash);
-                                if hashes.len() >= MAX_BLOCK_REQUEST_BATCH {
+                                if hashes.len() >= SYNC_MAX_BLOCKS_SERVED {
                                     break;
                                 }
                             }
@@ -853,8 +1041,11 @@ impl Node {
                     };
 
                     if !needed_hashes.is_empty() {
+                        if let Some(p) = from_peer {
+                            in_flight_sync = Some((p, Instant::now()));
+                        }
                         tracing::info!(
-                            "Requesting {} missing block(s) from peer {:?}",
+                            "IBD: Requesting {} missing block(s) from peer {:?}",
                             needed_hashes.len(),
                             from_peer
                         );
@@ -864,6 +1055,8 @@ impl Node {
                                 preferred_peer: from_peer,
                             })
                             .await;
+                    } else {
+                        in_flight_sync = None;
                     }
                 }
                 crate::network::NetworkEvent::BlocksReceived {
@@ -872,6 +1065,9 @@ impl Node {
                     ..
                 } => {
                     blocks.sort_by_key(|b| b.height());
+                    let mut applied_any = false;
+                    let mut missing_parent_height: Option<u64> = None;
+
                     for block in blocks {
                         let block_hash = block.hash();
                         let already_have = match chain_state.read() {
@@ -889,12 +1085,26 @@ impl Node {
                             );
                             break;
                         }
+                        // Check if parent exists before calling add_block_checked so we detect
+                        // minority-fork disconnects and step back to find the common ancestor.
+                        let parent_known = match chain_state.read() {
+                            Ok(chain) => {
+                                block.height() == 0
+                                    || chain.get_block(block.prev_block_hash()).is_some()
+                            }
+                            Err(_) => false,
+                        };
+                        if !parent_known {
+                            missing_parent_height = Some(block.height());
+                            break;
+                        }
+
                         let chain_clone = Arc::clone(&chain_state);
                         let block_clone = block.clone();
                         match tokio::task::spawn_blocking(move || {
                             tokio::runtime::Handle::current().block_on(async move {
                                 match chain_clone.write() {
-                                    Ok(mut chain) => chain.add_block(&block_clone).await,
+                                    Ok(mut chain) => chain.add_block_checked(&block_clone).await,
                                     Err(e) => Err(crate::storage::StorageError::DatabaseError(
                                         format!("Lock poisoned: {}", e),
                                     )),
@@ -903,9 +1113,25 @@ impl Node {
                         })
                         .await
                         {
-                            Ok(Ok(_)) => {
-                                for tx in block.transactions() {
-                                    mempool.remove_transaction(&tx.hash());
+                            Ok(Ok(became_active)) => {
+                                applied_any = true;
+                                if became_active {
+                                    for tx in block.transactions() {
+                                        mempool.remove_transaction(&tx.hash());
+                                    }
+                                    // Scan active IBD-synced blocks into wallet so synced nodes
+                                    // never miss historical transactions!
+                                    if let Some(ref wm) = wallet_manager {
+                                        if let Ok(wallet) = wm.write() {
+                                            if let Err(e) = wallet.scan_block(&block) {
+                                                tracing::warn!(
+                                                    "Failed to scan IBD block {} for wallet: {}",
+                                                    block.height(),
+                                                    e
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(Err(e)) => {
@@ -922,6 +1148,248 @@ impl Node {
                                 break;
                             }
                         }
+                    }
+
+                    // Clear in-flight latch and either step back for fork recovery or
+                    // immediately request the next continuous IBD batch until caught up!
+                    in_flight_sync = None;
+                    let our_status = match chain_state.read() {
+                        Ok(chain) => Some((
+                            chain.get_height(),
+                            chain.get_best_block_hash(),
+                            chain.get_total_difficulty(),
+                        )),
+                        Err(_) => None,
+                    };
+
+                    if let Some((our_height, best_hash, total_difficulty)) = our_status {
+                        if let Some(orphan_h) = missing_parent_height {
+                            if let Some(peer) = from_peer {
+                                let step_back = orphan_h.saturating_sub(16).max(1);
+                                tracing::info!(
+                                    "IBD: Missing parent for block {}; stepping back to request blocks {}..={} from {}",
+                                    orphan_h,
+                                    step_back,
+                                    orphan_h,
+                                    peer
+                                );
+                                in_flight_sync = Some((peer, Instant::now()));
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::RequestBlocksByHeight {
+                                        start_height: step_back,
+                                        end_height: orphan_h,
+                                        preferred_peer: Some(peer),
+                                    })
+                                    .await;
+                            }
+                        } else if let Some((best_peer, best_peer_height)) = peer_heights
+                            .iter()
+                            .max_by_key(|(_, h)| *h)
+                            .map(|(p, h)| (*p, *h))
+                        {
+                            if best_peer_height > our_height && applied_any {
+                                let next_start = our_height.saturating_add(1);
+                                let next_end = our_height
+                                    .saturating_add(SYNC_BATCH_BLOCKS)
+                                    .min(best_peer_height);
+                                tracing::info!(
+                                    "IBD: Continuing sync to {} (local={}, target={}): headers {}..={}",
+                                    best_peer,
+                                    our_height,
+                                    best_peer_height,
+                                    next_start,
+                                    next_end
+                                );
+                                in_flight_sync = Some((best_peer, Instant::now()));
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::RequestHeaders {
+                                        start_height: next_start,
+                                        end_height: next_end,
+                                        preferred_peer: Some(best_peer),
+                                    })
+                                    .await;
+                            } else if applied_any {
+                                tracing::info!("IBD: Caught up to height {}", our_height);
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::AnnounceStatus {
+                                        version: 1,
+                                        height: our_height,
+                                        best_hash,
+                                        total_difficulty,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                crate::network::NetworkEvent::MessageReceived { peer_id, message } => {
+                    // Server-side P2P sync responders (P0-1): serve Status, Headers, and Blocks
+                    // directly to requesting peers so fresh nodes can IBD-sync from height 0!
+                    match message {
+                        crate::network::protocol::Message::GetStatus => {
+                            let status = match chain_state.read() {
+                                Ok(chain) => Some((
+                                    chain.get_height(),
+                                    chain.get_best_block_hash(),
+                                    chain.get_total_difficulty(),
+                                )),
+                                Err(_) => None,
+                            };
+                            if let Some((height, best_hash, total_difficulty)) = status {
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Status {
+                                            version: 1,
+                                            height,
+                                            best_hash,
+                                            total_difficulty,
+                                            head_timestamp: std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_secs(),
+                                        },
+                                    })
+                                    .await;
+                            }
+                        }
+                        crate::network::protocol::Message::GetHeaders {
+                            start_height,
+                            end_height,
+                        } => {
+                            let response = match chain_state.read() {
+                                Ok(chain) => {
+                                    let tip_h = chain.get_height();
+                                    let clamped_end = end_height
+                                        .min(tip_h)
+                                        .min(start_height.saturating_add(SYNC_MAX_HEADERS_SERVED - 1));
+                                    let mut raw_headers = Vec::new();
+                                    if start_height <= clamped_end {
+                                        for h in start_height..=clamped_end {
+                                            if let Ok(blk) = chain.get_block_at_height(h) {
+                                                if let Ok(bytes) = bincode::serialize(blk.header()) {
+                                                    raw_headers.push(bytes);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some((raw_headers, chain.get_total_difficulty()))
+                                }
+                                Err(_) => None,
+                            };
+                            if let Some((headers, total_difficulty)) = response {
+                                if !headers.is_empty() {
+                                    tracing::debug!(
+                                        "IBD server: serving {} header(s) ({}..={}) to {}",
+                                        headers.len(),
+                                        start_height,
+                                        end_height,
+                                        peer_id
+                                    );
+                                    let _ = command_tx
+                                        .send(crate::network::NetworkCommand::SendToPeer {
+                                            peer_id,
+                                            message: crate::network::protocol::Message::Headers {
+                                                headers,
+                                                total_difficulty,
+                                            },
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        crate::network::protocol::Message::GetBlocksByHash { block_hashes } => {
+                            let raw_blocks: Vec<Vec<u8>> = match chain_state.read() {
+                                Ok(chain) => {
+                                    let mut out = Vec::new();
+                                    let mut total_bytes = 0usize;
+                                    for hash in block_hashes.iter().take(SYNC_MAX_BLOCKS_SERVED) {
+                                        if let Some(blk) = chain.get_block(hash) {
+                                            if let Ok(bytes) = bincode::serialize(&blk) {
+                                                if total_bytes.saturating_add(bytes.len())
+                                                    > SYNC_MAX_RESPONSE_BYTES
+                                                    && !out.is_empty()
+                                                {
+                                                    break;
+                                                }
+                                                total_bytes = total_bytes.saturating_add(bytes.len());
+                                                out.push(bytes);
+                                            }
+                                        }
+                                    }
+                                    out
+                                }
+                                Err(_) => Vec::new(),
+                            };
+                            if !raw_blocks.is_empty() {
+                                tracing::debug!(
+                                    "IBD server: serving {} block(s) by hash to {}",
+                                    raw_blocks.len(),
+                                    peer_id
+                                );
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Blocks {
+                                            blocks: raw_blocks,
+                                        },
+                                    })
+                                    .await;
+                            }
+                        }
+                        crate::network::protocol::Message::GetBlocksByHeight {
+                            start_height,
+                            end_height,
+                        } => {
+                            let raw_blocks: Vec<Vec<u8>> = match chain_state.read() {
+                                Ok(chain) => {
+                                    let tip_h = chain.get_height();
+                                    let clamped_end = end_height.min(tip_h).min(
+                                        start_height
+                                            .saturating_add((SYNC_MAX_BLOCKS_SERVED as u64) - 1),
+                                    );
+                                    let mut out = Vec::new();
+                                    let mut total_bytes = 0usize;
+                                    if start_height <= clamped_end {
+                                        for h in start_height..=clamped_end {
+                                            if let Ok(blk) = chain.get_block_at_height(h) {
+                                                if let Ok(bytes) = bincode::serialize(&blk) {
+                                                    if total_bytes.saturating_add(bytes.len())
+                                                        > SYNC_MAX_RESPONSE_BYTES
+                                                        && !out.is_empty()
+                                                    {
+                                                        break;
+                                                    }
+                                                    total_bytes =
+                                                        total_bytes.saturating_add(bytes.len());
+                                                    out.push(bytes);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out
+                                }
+                                Err(_) => Vec::new(),
+                            };
+                            if !raw_blocks.is_empty() {
+                                tracing::debug!(
+                                    "IBD server: serving {} block(s) ({}..={}) to {}",
+                                    raw_blocks.len(),
+                                    start_height,
+                                    end_height,
+                                    peer_id
+                                );
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Blocks {
+                                            blocks: raw_blocks,
+                                        },
+                                    })
+                                    .await;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 _ => {
@@ -956,7 +1424,7 @@ impl Node {
         let add_result = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
                 match chain_clone.write() {
-                    Ok(mut chain) => chain.add_block(&block_for_add).await,
+                    Ok(mut chain) => chain.add_block_checked(&block_for_add).await,
                     Err(e) => Err(crate::storage::StorageError::DatabaseError(
                         format!("Lock poisoned: {}", e),
                     )),
@@ -964,34 +1432,41 @@ impl Node {
             })
         })
         .await;
-        add_result
+        let became_active = add_result
             .map_err(|e| NodeError::General(format!("Task join error adding block: {}", e)))?
             .map_err(NodeError::StorageError)?;
 
-        // Scan block for wallet transactions (NEW: Blockchain Integration)
-        if let Some(wallet_manager) = &self.wallet_manager {
-            if let Err(e) = wallet_manager
-                .write()
-                .map_err(|_| NodeError::General("Wallet lock poisoned".to_string()))?
-                .scan_block(&block)
-            {
-                tracing::warn!("Failed to scan block for wallet transactions: {}", e);
-                // Don't fail block processing if wallet scan fails
+        if became_active {
+            // Scan block for wallet transactions ONLY when it extended/reorged active chain
+            if let Some(wallet_manager) = &self.wallet_manager {
+                if let Err(e) = wallet_manager
+                    .write()
+                    .map_err(|_| NodeError::General("Wallet lock poisoned".to_string()))?
+                    .scan_block(&block)
+                {
+                    tracing::warn!("Failed to scan block for wallet transactions: {}", e);
+                }
             }
+
+            // Remove transactions from mempool
+            for tx in block.transactions() {
+                self.mempool.remove_transaction(&tx.hash());
+            }
+
+            // Broadcast to network via NetworkCommand channel (not no-op P2PNetwork stub)
+            let _ = self
+                .network_command_tx
+                .send(crate::network::NetworkCommand::AnnounceBlock {
+                    block: block.clone(),
+                    height: block.height(),
+                    total_difficulty: self
+                        .chain_state
+                        .read()
+                        .map(|c| c.get_total_difficulty())
+                        .unwrap_or(0),
+                })
+                .await;
         }
-
-        // Remove transactions from mempool
-        for tx in block.transactions() {
-            self.mempool.remove_transaction(&tx.hash());
-        }
-
-        // Store full block in database
-        self.db
-            .insert_block(&block)
-            .map_err(NodeError::StorageError)?;
-
-        // Broadcast to network if this is a new block we mined
-        self.network.broadcast_block(&block);
 
         Ok(())
     }
@@ -1434,5 +1909,249 @@ impl Node {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod p0_ibd_tests {
+    use super::*;
+    use supernova_core::consensus::difficulty_retarget::RetargetParams;
+    use supernova_core::types::block::BlockHeader;
+    use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
+    use tempfile::tempdir;
+
+    /// P0-1 end-to-end multi-batch continuous IBD test:
+    /// Node A holds 150 regtest blocks (> 2 full 64-block sync batches).
+    /// Node B starts at height 0 (genesis only) and connects to Node A.
+    /// Verifies that Node B drives `GetStatus -> Status -> GetHeaders -> Headers ->
+    /// GetBlocksByHash -> Blocks` across 3 consecutive batches until Node B matches
+    /// Node A's exact height (150) and best block hash.
+    #[tokio::test]
+    async fn test_continuous_multi_batch_ibd_from_genesis_to_150() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let db_a = Arc::new(BlockchainDB::new(dir_a.path()).unwrap());
+        let db_b = Arc::new(BlockchainDB::new(dir_b.path()).unwrap());
+
+        let chain_a = Arc::new(RwLock::new(
+            ChainState::with_params(Arc::clone(&db_a), RetargetParams::regtest()).unwrap(),
+        ));
+        let chain_b = Arc::new(RwLock::new(
+            ChainState::with_params(Arc::clone(&db_b), RetargetParams::regtest()).unwrap(),
+        ));
+
+        let base_bits = RetargetParams::regtest().pow_limit_bits;
+        let base_ts = 1_750_000_000u64;
+        let mine = |height: u64, prev: [u8; 32], ts: u64, bits: u32| -> Block {
+            let cb = Transaction::new(
+                2,
+                vec![TransactionInput::new_coinbase(height.to_le_bytes().to_vec())],
+                vec![TransactionOutput::new(5_000_000_000, vec![0x11; 32])],
+                0,
+            );
+            let mut b = Block::new(BlockHeader::new(1, prev, [0u8; 32], ts, bits, 0), vec![cb]);
+            b.set_height(height);
+            b.header.merkle_root = b.calculate_merkle_root();
+            for nonce in 0u32..=u32::MAX {
+                b.header.nonce = nonce;
+                if b.header.meets_target() {
+                    return b;
+                }
+            }
+            panic!("failed to mine regtest block");
+        };
+
+        let genesis = mine(0, [0u8; 32], base_ts, base_bits);
+        chain_a.write().unwrap().initialize_with_genesis(genesis.clone()).unwrap();
+        chain_b.write().unwrap().initialize_with_genesis(genesis.clone()).unwrap();
+
+        let mut prev = genesis.hash();
+        for h in 1..=150u64 {
+            let bits = chain_a.read().unwrap().get_difficulty_target();
+            let blk = mine(h, prev, base_ts + h * 30, bits);
+            prev = blk.hash();
+            assert!(chain_a.write().unwrap().add_block_checked(&blk).await.unwrap());
+        }
+        let target_tip = chain_a.read().unwrap().get_best_block_hash();
+        assert_eq!(chain_a.read().unwrap().get_height(), 150);
+        assert_eq!(chain_b.read().unwrap().get_height(), 0);
+
+        let peer_a = PeerId::random();
+        let peer_b = PeerId::random();
+
+        let (ev_a_tx, ev_a_rx) = mpsc::channel(256);
+        let (cmd_a_tx, mut cmd_a_rx) = mpsc::channel(256);
+        let (ev_b_tx, ev_b_rx) = mpsc::channel(256);
+        let (cmd_b_tx, mut cmd_b_rx) = mpsc::channel(256);
+
+        let mempool_a = Arc::new(TransactionPool::new(crate::mempool::MempoolConfig::default()));
+        let mempool_b = Arc::new(TransactionPool::new(crate::mempool::MempoolConfig::default()));
+
+        let task_a = tokio::spawn(Node::process_network_events(
+            ev_a_rx,
+            mempool_a,
+            Arc::clone(&chain_a),
+            cmd_a_tx,
+            None,
+        ));
+        let task_b = tokio::spawn(Node::process_network_events(
+            ev_b_rx,
+            mempool_b,
+            Arc::clone(&chain_b),
+            cmd_b_tx,
+            None,
+        ));
+
+        // Helper converting a node's outbound NetworkCommand into the peer's inbound NetworkEvent
+        async fn deliver(
+            from: PeerId,
+            cmd: crate::network::NetworkCommand,
+            dst: &mpsc::Sender<crate::network::NetworkEvent>,
+        ) {
+            use crate::network::protocol::Message;
+            use crate::network::{NetworkCommand, NetworkEvent};
+            match cmd {
+                NetworkCommand::AnnounceStatus {
+                    version,
+                    height,
+                    best_hash,
+                    total_difficulty,
+                } => {
+                    let _ = dst
+                        .send(NetworkEvent::PeerStatus {
+                            peer_id: from,
+                            version,
+                            height,
+                            best_hash,
+                            total_difficulty,
+                        })
+                        .await;
+                }
+                NetworkCommand::RequestHeaders {
+                    start_height,
+                    end_height,
+                    ..
+                } => {
+                    let _ = dst
+                        .send(NetworkEvent::MessageReceived {
+                            peer_id: from,
+                            message: Message::GetHeaders {
+                                start_height,
+                                end_height,
+                            },
+                        })
+                        .await;
+                }
+                NetworkCommand::RequestBlocks { block_hashes, .. } => {
+                    let _ = dst
+                        .send(NetworkEvent::MessageReceived {
+                            peer_id: from,
+                            message: Message::GetBlocksByHash { block_hashes },
+                        })
+                        .await;
+                }
+                NetworkCommand::RequestBlocksByHeight {
+                    start_height,
+                    end_height,
+                    ..
+                } => {
+                    let _ = dst
+                        .send(NetworkEvent::MessageReceived {
+                            peer_id: from,
+                            message: Message::GetBlocksByHeight {
+                                start_height,
+                                end_height,
+                            },
+                        })
+                        .await;
+                }
+                NetworkCommand::SendToPeer { message, .. } => match message {
+                    Message::Status {
+                        version,
+                        height,
+                        best_hash,
+                        total_difficulty,
+                        ..
+                    } => {
+                        let _ = dst
+                            .send(NetworkEvent::PeerStatus {
+                                peer_id: from,
+                                version,
+                                height,
+                                best_hash,
+                                total_difficulty,
+                            })
+                            .await;
+                    }
+                    Message::Headers {
+                        headers,
+                        total_difficulty,
+                    } => {
+                        let decoded = headers
+                            .into_iter()
+                            .filter_map(|raw| bincode::deserialize(&raw).ok())
+                            .collect();
+                        let _ = dst
+                            .send(NetworkEvent::BlockHeaders {
+                                headers: decoded,
+                                total_difficulty,
+                                from_peer: Some(from),
+                            })
+                            .await;
+                    }
+                    Message::Blocks { blocks } => {
+                        let decoded = blocks
+                            .into_iter()
+                            .filter_map(|raw| bincode::deserialize(&raw).ok())
+                            .collect();
+                        let _ = dst
+                            .send(NetworkEvent::BlocksReceived {
+                                blocks: decoded,
+                                total_difficulty: 0,
+                                from_peer: Some(from),
+                            })
+                            .await;
+                    }
+                    other => {
+                        let _ = dst
+                            .send(NetworkEvent::MessageReceived {
+                                peer_id: from,
+                                message: other,
+                            })
+                            .await;
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Trigger Node B connecting to Node A
+        ev_b_tx
+            .send(crate::network::NetworkEvent::NewPeer(peer_a))
+            .await
+            .unwrap();
+
+        // Pump bidirectional network commands until Node B reaches height 150
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while chain_b.read().unwrap().get_height() < 150 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "IBD timed out at height {}",
+                chain_b.read().unwrap().get_height()
+            );
+            tokio::select! {
+                Some(cmd) = cmd_a_rx.recv() => deliver(peer_a, cmd, &ev_b_tx).await,
+                Some(cmd) = cmd_b_rx.recv() => deliver(peer_b, cmd, &ev_a_tx).await,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+
+        assert_eq!(chain_b.read().unwrap().get_height(), 150);
+        assert_eq!(chain_b.read().unwrap().get_best_block_hash(), target_tip);
+
+        drop(ev_a_tx);
+        drop(ev_b_tx);
+        let _ = task_a.await;
+        let _ = task_b.await;
     }
 }

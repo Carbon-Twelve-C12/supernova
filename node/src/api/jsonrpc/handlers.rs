@@ -56,11 +56,15 @@ pub async fn dispatch(
         "submitgreenattestation" => submit_green_attestation(params, node).await,
         "bootstraptestnetgreenquorum" => bootstrap_testnet_green_quorum(params, node).await,
 
-        // Wallet methods
+        // Wallet & Post-Quantum Vault methods
         "getnewaddress" => get_new_address(params, node).await,
         "getbalance" => get_balance(params, node).await,
         "listunspent" => list_unspent(params, node).await,
         "sendtoaddress" => send_to_address(params, node).await,
+        "createcoldvault" => create_cold_vault(params, node).await,
+        "createrecoveryvault" => create_recovery_vault(params, node).await,
+        "decodeoutputdescriptor" => decode_output_descriptor(params, node).await,
+        "rescanwallet" => rescan_wallet(params, node).await,
         "requestfaucet" => request_faucet(params, node).await,
         
         // Network admin methods
@@ -147,7 +151,7 @@ async fn get_info(
             "size": mempool_size,
             "bytes": mempool_bytes,
             "usage": mempool_usage,
-            "minfee": min_fee_rate as f64 / 100000000.0, // Convert to NOVA/kB
+            "minfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
         },
         "time": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -378,8 +382,18 @@ async fn get_block(
                 txids.push(hex::encode(txid));
 
                 if verbosity == 2 {
-                    // Full transaction details for verbosity 2
-                    txs.push(format_transaction(tx));
+                    // Full transaction details for verbosity 2 with network-accurate Bech32m HRP
+                    let chain_id = node
+                        .config()
+                        .read()
+                        .map(|c| c.node.chain_id.clone())
+                        .unwrap_or_default();
+                    let hrp = match chain_id.as_str() {
+                        "mainnet" | "supernova-mainnet" => "nova",
+                        "regtest" | "supernova-regtest" | "devnet" | "supernova-devnet" => "rnova",
+                        _ => "tnova",
+                    };
+                    txs.push(format_transaction(tx, hrp));
                 }
             }
 
@@ -890,8 +904,8 @@ async fn get_mempool_info(
                 data: None,
             })?
             .mempool.max_size, // Already in bytes
-        "mempoolminfee": min_fee_rate as f64 / 100000000.0, // Convert to NOVA/kB
-        "minrelaytxfee": min_fee_rate as f64 / 100000000.0, // Convert to NOVA/kB
+        "mempoolminfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
+        "minrelaytxfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
     }))
 }
 
@@ -985,8 +999,8 @@ async fn get_network_info(
                 "proxy_randomize_credentials": false
             }
         ],
-        "relayfee": 0.00001000, // Minimum relay fee in NOVA/kB
-        "incrementalfee": 0.00001000, // Incremental fee in NOVA/kB
+        "relayfee": 0.00001000, // Minimum relay fee in NVA/kB
+        "incrementalfee": 0.00001000, // Incremental fee in NVA/kB
         "localaddresses": [],
         "warnings": ""
     }))
@@ -1561,7 +1575,7 @@ async fn generate_blocks(
         let add_result = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
                 match chain_state.write() {
-                    Ok(mut chain) => chain.add_block(&block_for_add).await,
+                    Ok(mut chain) => chain.add_block_checked(&block_for_add).await,
                     Err(e) => Err(crate::storage::StorageError::DatabaseError(format!(
                         "Chain state lock poisoned: {}",
                         e
@@ -1570,7 +1584,7 @@ async fn generate_blocks(
             })
         })
         .await;
-        add_result
+        let became_active = add_result
             .map_err(|e| JsonRpcError {
                 code: -1,
                 message: format!("Block processing task failed: {}", e),
@@ -1582,18 +1596,20 @@ async fn generate_blocks(
                 data: None,
             })?;
 
-        // Evict confirmed transactions from mempool
-        let mempool = node.mempool();
-        for tx in mined_block.transactions() {
-            mempool.remove_transaction(&tx.hash());
-        }
-
-        // Scan block for wallet transactions
-        let wallet_manager = node.wallet_manager();
-        if let Ok(wallet) = wallet_manager.write() {
-            if let Err(e) = wallet.scan_block(&mined_block) {
-                tracing::warn!("Failed to scan block for wallet: {}", e);
+        if became_active {
+            // Evict confirmed transactions from mempool
+            let mempool = node.mempool();
+            for tx in mined_block.transactions() {
+                mempool.remove_transaction(&tx.hash());
             }
+
+            // Scan block for wallet transactions
+            let wallet_manager = node.wallet_manager();
+            if let Ok(wallet) = wallet_manager.write() {
+                if let Err(e) = wallet.scan_block(&mined_block) {
+                    tracing::warn!("Failed to scan block for wallet: {}", e);
+                }
+            };
         }
 
         // Store block in database
@@ -1632,7 +1648,7 @@ async fn generate_blocks(
 
 /// Format transaction as full verbose JSON (BIP-style `vin`/`vout`, SegWit PQ
 /// `wtxid`/`weight`/`vsize`, and decoded Bech32m `v0`–`v3` descriptor addresses).
-fn format_transaction(tx: &supernova_core::types::transaction::Transaction) -> Value {
+fn format_transaction(tx: &supernova_core::types::transaction::Transaction, hrp: &str) -> Value {
     use supernova_core::types::witness_program::{OutputDescriptor, WitnessVersion};
 
     let tx_size = bincode::serialize(tx).unwrap_or_default().len();
@@ -1692,7 +1708,7 @@ fn format_transaction(tx: &supernova_core::types::transaction::Transaction) -> V
                     WitnessVersion::V3RecoveryVault => "p2pq_recovery_vault",
                     _ => "p2pq_reserved",
                 };
-                (ty, desc.to_bech32m("nova").ok())
+                (ty, desc.to_bech32m(hrp).ok())
             } else {
                 ("nonstandard", None)
             };
@@ -2366,7 +2382,7 @@ async fn list_unspent(
     Ok(Value::Array(utxos_json))
 }
 
-/// Send NOVA to an address
+/// Send NVA to an address
 async fn send_to_address(
     params: Value,
     node: web::Data<Arc<ApiFacade>>,
@@ -2424,11 +2440,11 @@ fn send_to_address_internal(
             data: None,
         })?;
 
-    // Validate finite positive amount within the 42,000,000 NOVA hard supply cap (W3-07)
+    // Validate finite positive amount within the 42,000,000 NVA hard supply cap (W3-07)
     if !amount_nova.is_finite() || amount_nova <= 0.0 || amount_nova > 42_000_000.0 {
         return Err(JsonRpcError {
             code: -3, // Invalid amount
-            message: "Amount must be a finite positive value within the 42,000,000 NOVA cap".to_string(),
+            message: "Amount must be a finite positive value within the 42,000,000 NVA cap".to_string(),
             data: None,
         });
     }
@@ -2480,7 +2496,7 @@ fn send_to_address_internal(
         return Err(JsonRpcError {
             code: -6, // Insufficient funds
             message: format!(
-                "Insufficient funds: need {} NOVA (amount + fee), have {} NOVA",
+                "Insufficient funds: need {} NVA (amount + fee), have {} NVA",
                 total_needed as f64 / 100_000_000.0,
                 balance as f64 / 100_000_000.0
             ),
@@ -2566,7 +2582,7 @@ fn send_to_address_internal(
         })?;
 
     tracing::info!(
-        "Sent transaction {} ({} NOVA to {}){}",
+        "Sent transaction {} ({} NVA to {}){}",
         hex::encode(&txid[..8]),
         amount_nova,
         address_str,
@@ -2574,6 +2590,226 @@ fn send_to_address_internal(
     );
 
     Ok(hex::encode(txid))
+}
+
+/// Derive canonical Bech32m HRP (`nova`, `tnova`, `rnova`) from the node's configured chain ID.
+fn network_hrp(node: &Arc<ApiFacade>) -> &'static str {
+    let chain_id = node
+        .config()
+        .read()
+        .map(|c| c.node.chain_id.clone())
+        .unwrap_or_default();
+    match chain_id.as_str() {
+        "mainnet" | "supernova-mainnet" => "nova",
+        "regtest" | "supernova-regtest" | "devnet" | "supernova-devnet" => "rnova",
+        _ => "tnova",
+    }
+}
+
+/// Create a `v2` NIST FIPS 205 SLH-DSA-SHAKE-256s Cold Vault address.
+async fn create_cold_vault(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let label = match params {
+        Value::Array(ref arr) => arr.first().and_then(|v| v.as_str()).map(String::from),
+        Value::Object(ref obj) => obj.get("label").and_then(|v| v.as_str()).map(String::from),
+        _ => None,
+    };
+
+    let hrp = network_hrp(&node);
+    let wallet_manager = node.wallet_manager();
+    let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
+        code: -13,
+        message: "Wallet lock poisoned".to_string(),
+        data: None,
+    })?;
+    let (address, script_pubkey, pubkey_hash) = wallet
+        .create_cold_vault(label, hrp)
+        .map_err(|e| JsonRpcError {
+            code: -1,
+            message: format!("Failed to create v2 cold vault: {}", e),
+            data: None,
+        })?;
+
+    Ok(json!({
+        "address": address,
+        "witness_version": 2,
+        "scheme": "SLH-DSA-SHAKE-256s",
+        "script_pubkey": script_pubkey,
+        "pubkey_hash": pubkey_hash,
+    }))
+}
+
+/// Create a `v3` Timelocked Recovery Vault (`ML-DSA-87` hot key + 0-delay `SLH-DSA-256s` recovery key).
+async fn create_recovery_vault(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let (delay_blocks, label) = match params {
+        Value::Array(ref arr) => {
+            let delay = arr
+                .first()
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(576);
+            let lbl = arr.get(1).and_then(|v| v.as_str()).map(String::from);
+            (delay, lbl)
+        }
+        Value::Object(ref obj) => {
+            let delay = obj
+                .get("delay_blocks")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(576);
+            let lbl = obj.get("label").and_then(|v| v.as_str()).map(String::from);
+            (delay, lbl)
+        }
+        _ => (576, None),
+    };
+
+    if delay_blocks == 0 {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "delay_blocks must be >= 1".to_string(),
+            data: None,
+        });
+    }
+
+    let hrp = network_hrp(&node);
+    let wallet_manager = node.wallet_manager();
+    let wallet = wallet_manager.read().map_err(|_| JsonRpcError {
+        code: -13,
+        message: "Wallet lock poisoned".to_string(),
+        data: None,
+    })?;
+    let (vault_address, script_pubkey, hot_address, recovery_address) = wallet
+        .create_recovery_vault(delay_blocks, label, hrp)
+        .map_err(|e| JsonRpcError {
+            code: -1,
+            message: format!("Failed to create v3 recovery vault: {}", e),
+            data: None,
+        })?;
+
+    Ok(json!({
+        "vault_address": vault_address,
+        "witness_version": 3,
+        "delay_blocks": delay_blocks,
+        "script_pubkey": script_pubkey,
+        "hot_address": hot_address,
+        "recovery_address": recovery_address,
+    }))
+}
+
+/// Decode any Supernova Bech32m address or hex `script_pubkey` (`v0`–`v3` and reserved soft-forks).
+async fn decode_output_descriptor(
+    params: Value,
+    _node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    use supernova_core::types::witness_program::{OutputDescriptor, WitnessVersion};
+
+    let target = match params {
+        Value::Array(ref arr) => arr
+            .first()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        Value::Object(ref obj) => obj
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        _ => None,
+    }
+    .ok_or_else(|| JsonRpcError {
+        code: ErrorCode::InvalidParams as i32,
+        message: "Missing target Bech32m address or hex script_pubkey".to_string(),
+        data: None,
+    })?;
+
+    let (hrp, desc) = if let Ok((h, d)) = OutputDescriptor::from_bech32m(&target) {
+        (Some(h), d)
+    } else {
+        let raw = hex::decode(target.trim_start_matches("0x")).map_err(|_| JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Target is neither a valid Bech32m address nor hex script_pubkey".to_string(),
+            data: None,
+        })?;
+        let d = OutputDescriptor::from_script_pubkey(&raw).map_err(|e| JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: format!("Invalid OutputDescriptor: {}", e),
+            data: None,
+        })?;
+        (None, d)
+    };
+
+    let detail = match desc.version {
+        WitnessVersion::V0MlDsa65 => json!({
+            "tier": "v0_mldsa65",
+            "pubkey_hash": hex::encode(&desc.program),
+        }),
+        WitnessVersion::V1MlDsa87 => json!({
+            "tier": "v1_mldsa87_default",
+            "pubkey_hash": hex::encode(&desc.program),
+        }),
+        WitnessVersion::V2SlhDsa256sVault => json!({
+            "tier": "v2_slhdsa256s_cold_vault",
+            "pubkey_hash": hex::encode(&desc.program),
+        }),
+        WitnessVersion::V3RecoveryVault => {
+            let delay_blocks = desc
+                .program
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes);
+            let vault_commitment = desc.program.get(4..36).map(hex::encode);
+            json!({
+                "tier": "v3_timelocked_recovery_vault",
+                "delay_blocks": delay_blocks,
+                "vault_commitment": vault_commitment,
+            })
+        }
+        WitnessVersion::ReservedSoftFork(version) => json!({
+            "tier": "reserved_soft_fork",
+            "version": version,
+            "program_hex": hex::encode(&desc.program),
+            "reserved_soft_fork": true,
+        }),
+    };
+
+    Ok(json!({
+        "witness_version": desc.version.to_byte(),
+        "hrp": hrp,
+        "script_pubkey": hex::encode(desc.to_script_pubkey()),
+        "descriptor": detail,
+    }))
+}
+
+/// Rescan the entire canonical blockchain for wallet UTXOs and return updated balance.
+async fn rescan_wallet(
+    _params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let wallet_manager = node.wallet_manager();
+    let wallet = wallet_manager.write().map_err(|_| JsonRpcError {
+        code: -13,
+        message: "Wallet lock poisoned".to_string(),
+        data: None,
+    })?;
+    wallet.sync_with_blockchain().map_err(|e| JsonRpcError {
+        code: -1,
+        message: format!("Wallet rescan failed: {}", e),
+        data: None,
+    })?;
+    let balance_atomic = wallet.get_balance(1).unwrap_or(0);
+    let utxo_count = wallet.list_unspent(0, u64::MAX, None).map(|u| u.len()).unwrap_or(0);
+    Ok(json!({
+        "rescanned": true,
+        "balance_nva": balance_atomic as f64 / 100_000_000.0,
+        "utxo_count": utxo_count,
+    }))
 }
 
 /// Request testnet tokens from the node faucet (real on-chain UTXO broadcast).
@@ -2665,7 +2901,7 @@ async fn request_faucet(
             return Err(JsonRpcError {
                 code: -6,
                 message: format!(
-                    "Faucet wallet has insufficient mature balance ({} NOVA available, {} NOVA needed)",
+                    "Faucet wallet has insufficient mature balance ({} NVA available, {} NVA needed)",
                     balance as f64 / 100_000_000.0,
                     total_needed as f64 / 100_000_000.0
                 ),

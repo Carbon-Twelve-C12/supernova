@@ -380,6 +380,51 @@ impl WalletStorage {
         bincode::deserialize(&bytes)
             .map_err(|e| StorageError::SerializationError(e.to_string()))
     }
+
+    /// Persist the wallet's BIP39 HD mnemonic and derivation index encrypted under AES-256-GCM
+    /// with AAD bound to `__hd_mnemonic__`. Plaintext buffers are zeroized immediately.
+    pub fn store_hd_mnemonic(&self, mnemonic: &str, next_index: u32) -> Result<(), StorageError> {
+        if self.cipher.is_none() {
+            return Err(StorageError::EncryptionError("Wallet locked".to_string()));
+        }
+        const HD_KEY: &[u8] = b"__hd_mnemonic__";
+        let mut plaintext = bincode::serialize(&(mnemonic.to_string(), next_index))
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let encrypted_res = self.encrypt_data_with_aad(&plaintext, HD_KEY);
+        plaintext.zeroize();
+        let encrypted = encrypted_res?;
+        let encoded = bincode::serialize(&encrypted)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .insert(HD_KEY, encoded)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load and decrypt the wallet's persisted BIP39 HD mnemonic and next derivation index.
+    pub fn load_hd_mnemonic(&self) -> Result<Option<(String, u32)>, StorageError> {
+        if self.cipher.is_none() {
+            return Err(StorageError::DecryptionError("Wallet locked".to_string()));
+        }
+        const HD_KEY: &[u8] = b"__hd_mnemonic__";
+        let Some(bytes) = self
+            .db
+            .get(HD_KEY)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let encrypted: EncryptedData = bincode::deserialize(&bytes)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let mut plaintext = self.decrypt_data_with_aad(&encrypted, HD_KEY)?;
+        let res = bincode::deserialize::<(String, u32)>(&plaintext)
+            .map_err(|e| StorageError::SerializationError(e.to_string()));
+        plaintext.zeroize();
+        res.map(Some)
+    }
     
     // Helper methods for encryption
     

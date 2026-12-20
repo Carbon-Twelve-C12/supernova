@@ -200,15 +200,37 @@ impl TransactionPool {
             .verify_signature_only()
             .map_err(|e| MempoolError::InvalidTransaction(e.to_string()))?;
 
-        // SECURITY (R3-53): Atomic double-spend rejection. Under `modification_lock`,
-        // check whether ANY input this transaction spends is already spent by another
-        // transaction in the pool. Because the lock is held across this check and the
-        // subsequent insert, two conflicting different-hash transactions cannot race
-        // past each other. O(inputs) via the `spent_outputs` index, not an O(n) scan.
+        // SECURITY (R3-53 & P0-4): Atomic double-spend rejection with emergency
+        // 0-delay `v3` Recovery Vault `RecoverySweep` priority override.
+        // Because `verify_signature_only()` ALREADY succeeded above, a `RecoverySweep`
+        // carries a cryptographically verified offline SLH-DSA recovery signature and
+        // MUST displace any conflicting hot-key spend sitting in the mempool!
         let input_refs = Self::input_refs(&transaction);
+        let is_recovery_sweep = transaction.has_v3_recovery_sweep_witness();
+        let mut displaced_txs: Vec<[u8; 32]> = Vec::new();
         for input_ref in &input_refs {
             if let Some(existing) = self.spent_outputs.get(input_ref) {
-                return Err(MempoolError::DoubleSpend(hex::encode(*existing.value())));
+                let existing_hash = *existing.value();
+                if is_recovery_sweep {
+                    if !displaced_txs.contains(&existing_hash) {
+                        displaced_txs.push(existing_hash);
+                    }
+                } else {
+                    return Err(MempoolError::DoubleSpend(hex::encode(existing_hash)));
+                }
+            }
+        }
+        for displaced_hash in displaced_txs {
+            if let Some((_, old_entry)) = self.transactions.remove(&displaced_hash) {
+                for old_ref in Self::input_refs(&old_entry.transaction) {
+                    self.spent_outputs.remove(&old_ref);
+                }
+                self.rate_limiter.record_removal(old_entry.size);
+                tracing::warn!(
+                    "v3 RecoverySweep {} displaced conflicting mempool tx {}",
+                    hex::encode(&tx_hash[..8]),
+                    hex::encode(&displaced_hash[..8])
+                );
             }
         }
 
@@ -346,13 +368,14 @@ impl TransactionPool {
 
     /// Get the absolute fee (in novas) the pool tracks for a transaction.
     ///
-    /// Computed as `fee_rate * size` from the pool entry, matching the value
-    /// surfaced by verbose mempool RPC responses. Returns `None` when the
+    /// Computed as `fee_rate * vbytes` (SegWit 4:1 virtual bytes) so PQ witness
+    /// bytes never inflate reported fees by ~3.7x-4x. Returns `None` when the
     /// transaction is not in the pool.
     pub fn get_transaction_fee(&self, tx_hash: &[u8; 32]) -> Option<u64> {
-        self.transactions
-            .get(tx_hash)
-            .map(|entry| entry.fee_rate.saturating_mul(entry.size as u64))
+        self.transactions.get(tx_hash).map(|entry| {
+            let vbytes = (entry.transaction.vbytes() as u64).max(1);
+            entry.fee_rate.saturating_mul(vbytes)
+        })
     }
 
     /// Clear expired transactions from the pool
@@ -1269,5 +1292,83 @@ mod tests {
 
         assert!(pool.add_transaction(tx, 2000).is_ok());
         assert!(pool.get_transaction(&tx_hash).is_some());
+    }
+
+    /// P0-4 regression: an emergency 0-delay SLH-DSA `v3` RecoverySweep MUST displace
+    /// a conflicting `HotTimelockedSpend` already sitting in the mempool instead of
+    /// being blocked with `MempoolError::DoubleSpend`.
+    #[test]
+    fn test_v3_recovery_sweep_displaces_conflicting_hot_spend_in_mempool() {
+        use supernova_core::crypto::quantum::{
+            QuantumKeyPair, QuantumParameters, QuantumScheme, SlhDsaVaultKeyPair,
+        };
+        use supernova_core::types::transaction::SignatureSchemeType;
+        use supernova_core::types::witness_program::{
+            vault_hot_sighash, vault_recovery_sighash, VaultSpendPath, VaultSpendWitness,
+        };
+
+        let pool = TransactionPool::new(MempoolConfig::default());
+        let vault_txid = [0x99u8; 32];
+        let hot_kp = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 5,
+        })
+        .expect("hot key");
+        let rec_kp = SlhDsaVaultKeyPair::generate().expect("recovery key");
+
+        // 1. Attacker submits a HotTimelockedSpend to the mempool
+        let mut hot_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(vault_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_900_000_000, vec![0xaa; 32])],
+            0,
+        );
+        let hot_digest = vault_hot_sighash(&hot_tx.signature_hash());
+        let hot_witness = VaultSpendWitness {
+            path: VaultSpendPath::HotTimelockedSpend {
+                utxo_confirm_height: 100,
+            },
+            hot_pubkey: hot_kp.public_key.clone(),
+            recovery_pubkey: rec_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: hot_kp.sign(&hot_digest).expect("hot sign"),
+        };
+        hot_tx.inputs_mut()[0].set_witness(vec![hot_witness.encode().expect("enc hot")]);
+        let hot_hash = hot_tx.hash();
+        assert!(pool.add_transaction(hot_tx, 5_000).is_ok());
+        assert!(pool.get_transaction(&hot_hash).is_some());
+
+        // 2. Owner broadcasts 0-delay offline SLH-DSA RecoverySweep spending the SAME vault UTXO
+        let mut sweep_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(vault_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_950_000_000, vec![0xbb; 32])],
+            0,
+        );
+        let rec_digest = vault_recovery_sighash(&sweep_tx.signature_hash());
+        let sweep_witness = VaultSpendWitness {
+            path: VaultSpendPath::RecoverySweep,
+            hot_pubkey: hot_kp.public_key.clone(),
+            recovery_pubkey: rec_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::SlhDsaVault,
+            signer_security_level: 5,
+            signature: rec_kp.sign(&rec_digest).expect("rec sign"),
+        };
+        sweep_tx.inputs_mut()[0].set_witness(vec![sweep_witness.encode().expect("enc sweep")]);
+        let sweep_hash = sweep_tx.hash();
+
+        assert!(
+            pool.add_transaction(sweep_tx, 2_000).is_ok(),
+            "0-delay RecoverySweep must displace conflicting hot spend in mempool"
+        );
+        assert!(
+            pool.get_transaction(&hot_hash).is_none(),
+            "displaced hot spend must be evicted from mempool"
+        );
+        assert!(
+            pool.get_transaction(&sweep_hash).is_some(),
+            "RecoverySweep must be admitted to mempool"
+        );
     }
 }

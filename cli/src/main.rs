@@ -54,6 +54,10 @@ struct Cli {
     #[arg(short = 'p', long)]
     rpc_password: Option<String>,
 
+    /// Bearer API key for authenticated JSON-RPC (required on mainnet)
+    #[arg(long, env = "SUPERNOVA_API_KEY")]
+    api_key: Option<String>,
+
     #[arg(short, long)]
     debug: bool,
 
@@ -108,6 +112,30 @@ enum Commands {
         amount: f64,
     },
 
+    /// Create a v2 SLH-DSA-SHAKE-256s Cold Vault address (zero lattice assumptions)
+    CreateColdVault {
+        #[arg(long)]
+        label: Option<String>,
+    },
+
+    /// Create a v3 Timelocked Recovery Vault (ML-DSA-87 hot + 0-delay SLH-DSA-256s recovery)
+    CreateRecoveryVault {
+        #[arg(value_name = "DELAY_BLOCKS", default_value_t = 576)]
+        delay_blocks: u32,
+
+        #[arg(long)]
+        label: Option<String>,
+    },
+
+    /// Decode any Supernova Bech32m address or hex script_pubkey (v0-v3)
+    DecodeDescriptor {
+        #[arg(value_name = "ADDRESS_OR_SCRIPT_HEX")]
+        target: String,
+    },
+
+    /// Rescan canonical blockchain for wallet UTXOs
+    RescanWallet,
+
     /// Atomic swap operations
     #[command(subcommand)]
     Swap(commands::swap::SwapCommand),
@@ -158,7 +186,7 @@ enum WalletCommands {
 
 #[derive(Subcommand)]
 enum TransactionCommands {
-    /// Send NOVA
+    /// Send NVA
     Send {
         /// Recipient address
         to: String,
@@ -261,8 +289,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.debug = true;
     }
 
-    // Wire all commands to live node JSON-RPC via RpcClient (no hardcoded dummy JSON)
-    let rpc_client = rpc::RpcClient::new(config.rpc_url.clone(), config.timeout)?;
+    // Wire all commands to live node JSON-RPC via RpcClient with Bearer API key support
+    let rpc_client = rpc::RpcClient::new_with_auth(
+        config.rpc_url.clone(),
+        config.timeout,
+        cli.api_key.or(cli.rpc_password),
+    )?;
 
     let result: serde_json::Value = match cli.command {
         Commands::GetBlockchainInfo => rpc_client.call("getblockchaininfo", json!([])).await?,
@@ -282,12 +314,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::GetBalance => rpc_client.call("getbalance", json!([])).await?,
         Commands::SendToAddress { address, amount } => {
             if !amount.is_finite() || amount <= 0.0 || amount > 42_000_000.0 {
-                return Err("Amount must be a finite positive value within the 42M NOVA cap".into());
+                return Err("Amount must be a finite positive value within the 42M NVA cap".into());
             }
             rpc_client
                 .call("sendtoaddress", json!([address, amount]))
                 .await?
         }
+        Commands::CreateColdVault { label } => {
+            rpc_client
+                .call("createcoldvault", json!([label]))
+                .await?
+        }
+        Commands::CreateRecoveryVault {
+            delay_blocks,
+            label,
+        } => {
+            rpc_client
+                .call("createrecoveryvault", json!([delay_blocks, label]))
+                .await?
+        }
+        Commands::DecodeDescriptor { target } => {
+            rpc_client
+                .call("decodeoutputdescriptor", json!([target]))
+                .await?
+        }
+        Commands::RescanWallet => rpc_client.call("rescanwallet", json!([])).await?,
         Commands::Swap(cmd) => {
             commands::swap::execute(commands::swap::SwapCmd { command: cmd }, &config).await?;
             return Ok(());

@@ -284,6 +284,135 @@ pub(crate) fn pubkey_commitment(public_key: &[u8]) -> Vec<u8> {
     hasher.finalize()[..32].to_vec()
 }
 
+/// 4-byte magic prefix tagging a per-input post-quantum signature witness
+/// (`SNIG || bincode(TransactionSignatureData)`), enabling a single SegWit v2+
+/// transaction to spend UTXOs owned by arbitrarily many distinct keys/schemes
+/// (`v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA-256s, or 32-byte legacy).
+pub const INPUT_SIG_WITNESS_MAGIC: [u8; 4] = *b"SNIG";
+
+/// Encode a per-input `TransactionSignatureData` into a tagged witness stack item.
+pub fn encode_input_sig_witness(
+    sig: &TransactionSignatureData,
+) -> Result<Vec<u8>, TransactionError> {
+    let payload = bincode::serialize(sig)
+        .map_err(|e| TransactionError::InvalidSignature(format!("witness encode error: {}", e)))?;
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&INPUT_SIG_WITNESS_MAGIC);
+    out.extend_from_slice(&payload);
+    if (out.len() as u64) > crate::types::witness_program::MAX_VAULT_WITNESS_BYTES {
+        return Err(TransactionError::InvalidSignature(
+            "per-input signature witness exceeds 64 KiB cap".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Decode a tagged per-input `TransactionSignatureData` witness stack item with
+/// strict allocation bounds (`MAX_VAULT_WITNESS_BYTES`).
+pub fn decode_input_sig_witness(raw: &[u8]) -> Result<TransactionSignatureData, TransactionError> {
+    use bincode::Options;
+    if raw.len() < 4 || raw[..4] != INPUT_SIG_WITNESS_MAGIC {
+        return Err(TransactionError::InvalidSignature(
+            "missing SNIG per-input witness magic".to_string(),
+        ));
+    }
+    if (raw.len() as u64) > crate::types::witness_program::MAX_VAULT_WITNESS_BYTES {
+        return Err(TransactionError::InvalidSignature(
+            "per-input signature witness exceeds 64 KiB cap".to_string(),
+        ));
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(crate::types::witness_program::MAX_VAULT_WITNESS_BYTES)
+        .deserialize(&raw[4..])
+        .map_err(|e| TransactionError::InvalidSignature(format!("malformed per-input witness: {}", e)))
+}
+
+fn verify_sig_data_crypto(
+    sig: &TransactionSignatureData,
+    message: &[u8; 32],
+) -> Result<(), TransactionError> {
+    let crypto_ok = match sig.scheme {
+        SignatureSchemeType::Dilithium
+        | SignatureSchemeType::Falcon
+        | SignatureSchemeType::SphincsPlus => {
+            let scheme = match sig.scheme {
+                SignatureSchemeType::Dilithium => QuantumScheme::Dilithium,
+                SignatureSchemeType::Falcon => QuantumScheme::Falcon,
+                _ => QuantumScheme::SphincsPlus,
+            };
+            let params = QuantumParameters {
+                scheme,
+                security_level: sig.security_level,
+            };
+            crate::crypto::quantum::verify_quantum_signature(
+                &sig.public_key,
+                message,
+                &sig.data,
+                params,
+            )
+            .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
+        }
+        SignatureSchemeType::SlhDsaVault => {
+            crate::crypto::quantum::SlhDsaVaultKeyPair::verify(&sig.public_key, message, &sig.data)
+                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
+        }
+        SignatureSchemeType::Legacy => SignatureVerifier::new()
+            .verify(
+                SignatureType::Secp256k1,
+                &sig.public_key,
+                message,
+                &sig.data,
+            )
+            .map_err(TransactionError::from)?,
+        SignatureSchemeType::Ed25519 => SignatureVerifier::new()
+            .verify(SignatureType::Ed25519, &sig.public_key, message, &sig.data)
+            .map_err(TransactionError::from)?,
+        SignatureSchemeType::Hybrid => {
+            return Err(TransactionError::InvalidSignature(
+                "hybrid signature scheme is not yet supported".to_string(),
+            ));
+        }
+    };
+    if !crypto_ok {
+        return Err(TransactionError::SignatureVerificationFailed);
+    }
+    Ok(())
+}
+
+fn verify_prevout_binding(
+    input_idx: usize,
+    prevout: &TransactionOutput,
+    sig: &TransactionSignatureData,
+) -> Result<(), TransactionError> {
+    let commitment = pubkey_commitment(&sig.public_key);
+    if prevout.pub_key_script.len() == 32 {
+        if prevout.pub_key_script != commitment {
+            return Err(TransactionError::InvalidSignature(format!(
+                "input {} is not authorized by the signing key",
+                input_idx
+            )));
+        }
+        Ok(())
+    } else if let Ok(desc) =
+        crate::types::witness_program::OutputDescriptor::from_script_pubkey(&prevout.pub_key_script)
+    {
+        desc.verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
+            .map_err(|e| {
+                TransactionError::InvalidSignature(format!(
+                    "input {} failed versioned descriptor check: {}",
+                    input_idx, e
+                ))
+            })
+    } else {
+        Err(TransactionError::InvalidSignature(format!(
+            "input {} is not authorized by the signing key",
+            input_idx
+        )))
+    }
+}
+
 impl Transaction {
     /// Create a new transaction
     pub fn new(
@@ -547,9 +676,11 @@ impl Transaction {
 
         let message = self.signature_hash();
 
-        // Check if every input spends a v3 Timelocked Recovery Vault via per-input VaultSpendWitness.
-        let mut has_non_vault_inputs = false;
-        let mut prevouts = Vec::with_capacity(self.inputs.len());
+        // Authorize each input independently when it carries a per-input witness:
+        //  - `v3` Recovery Vault -> `VaultSpendWitness` (authoritative DB height required!)
+        //  - `SNIG`-tagged witness -> per-input `TransactionSignatureData` (multi-address PQ spends!)
+        //  - Otherwise -> falls back to transaction-level `self.signature_data` (compact single-key txs).
+        let mut tx_level_prevouts: Vec<(usize, TransactionOutput)> = Vec::new();
         for (i, input) in self.inputs.iter().enumerate() {
             let (prevout, authoritative_confirm_height) =
                 get_prevout(&input.prev_tx_hash, input.prev_output_index).ok_or_else(|| {
@@ -596,13 +727,20 @@ impl Transaction {
                         i, e
                     ))
                 })?;
+            } else if let Some(raw_witness) = input.witness.first() {
+                if raw_witness.len() >= 4 && raw_witness[..4] == INPUT_SIG_WITNESS_MAGIC {
+                    let input_sig = decode_input_sig_witness(raw_witness)?;
+                    verify_sig_data_crypto(&input_sig, &message)?;
+                    verify_prevout_binding(i, &prevout, &input_sig)?;
+                } else {
+                    tx_level_prevouts.push((i, prevout));
+                }
             } else {
-                has_non_vault_inputs = true;
+                tx_level_prevouts.push((i, prevout));
             }
-            prevouts.push((is_v3_vault, prevout));
         }
 
-        if !has_non_vault_inputs {
+        if tx_level_prevouts.is_empty() {
             return Ok(());
         }
 
@@ -611,90 +749,33 @@ impl Transaction {
         })?;
 
         // (1) Cryptographic verification over the canonical sighash.
-        let crypto_ok = match sig.scheme {
-            SignatureSchemeType::Dilithium
-            | SignatureSchemeType::Falcon
-            | SignatureSchemeType::SphincsPlus => {
-                let scheme = match sig.scheme {
-                    SignatureSchemeType::Dilithium => QuantumScheme::Dilithium,
-                    SignatureSchemeType::Falcon => QuantumScheme::Falcon,
-                    _ => QuantumScheme::SphincsPlus,
-                };
-                let params = QuantumParameters {
-                    scheme,
-                    security_level: sig.security_level,
-                };
-                crate::crypto::quantum::verify_quantum_signature(
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                    params,
-                )
-                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
-            }
-            SignatureSchemeType::SlhDsaVault => {
-                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                )
-                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
-            }
-            SignatureSchemeType::Legacy => SignatureVerifier::new()
-                .verify(
-                    SignatureType::Secp256k1,
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                )
-                .map_err(TransactionError::from)?,
-            SignatureSchemeType::Ed25519 => SignatureVerifier::new()
-                .verify(SignatureType::Ed25519, &sig.public_key, &message, &sig.data)
-                .map_err(TransactionError::from)?,
-            SignatureSchemeType::Hybrid => {
-                return Err(TransactionError::InvalidSignature(
-                    "hybrid signature scheme is not yet supported".to_string(),
-                ));
-            }
-        };
-        if !crypto_ok {
-            return Err(TransactionError::SignatureVerificationFailed);
-        }
+        verify_sig_data_crypto(sig, &message)?;
 
-        // (2) Bind the signing key to every non-vault spent output (fail-closed).
-        let commitment = pubkey_commitment(&sig.public_key);
-        for (i, (is_v3_vault, prevout)) in prevouts.iter().enumerate() {
-            if *is_v3_vault {
-                continue;
-            }
-            if prevout.pub_key_script.len() == 32 {
-                if prevout.pub_key_script != commitment {
-                    return Err(TransactionError::InvalidSignature(format!(
-                        "input {} is not authorized by the transaction's signing key",
-                        i
-                    )));
-                }
-            } else if let Ok(desc) =
-                crate::types::witness_program::OutputDescriptor::from_script_pubkey(
-                    &prevout.pub_key_script,
-                )
-            {
-                desc.verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
-                    .map_err(|e| {
-                        TransactionError::InvalidSignature(format!(
-                            "input {} failed versioned descriptor check: {}",
-                            i, e
-                        ))
-                    })?;
-            } else {
-                return Err(TransactionError::InvalidSignature(format!(
-                    "input {} is not authorized by the transaction's signing key",
-                    i
-                )));
-            }
+        // (2) Bind the signing key to every remaining non-vault spent output (fail-closed).
+        for (i, prevout) in &tx_level_prevouts {
+            verify_prevout_binding(*i, prevout, sig)?;
         }
 
         Ok(())
+    }
+
+    /// Returns `true` if any input carries a well-formed `v3` Timelocked Recovery Vault
+    /// 0-delay `RecoverySweep` witness (used by mempool RBF to let emergency offline
+    /// SLH-DSA recovery sweeps displace a conflicting hot-key spend in the mempool).
+    pub fn has_v3_recovery_sweep_witness(&self) -> bool {
+        self.inputs.iter().any(|inp| {
+            inp.witness
+                .first()
+                .filter(|raw| !(raw.len() >= 4 && raw[..4] == INPUT_SIG_WITNESS_MAGIC))
+                .and_then(|raw| crate::types::witness_program::VaultSpendWitness::decode(raw).ok())
+                .map(|w| {
+                    matches!(
+                        w.path,
+                        crate::types::witness_program::VaultSpendPath::RecoverySweep
+                    )
+                })
+                .unwrap_or(false)
+        })
     }
 
     /// Verify **only** the cryptographic signature over the canonical sighash,
@@ -733,94 +814,48 @@ impl Transaction {
 
         let message = self.signature_hash();
 
-        // Support pure v3 Recovery Vault spends (including 0-delay SLH-DSA RecoverySweeps)
-        // which carry per-input `VaultSpendWitness` in `input.witness[0]` and `signature_data == None`.
-        if self.signature_data.is_none() {
-            if self.inputs.is_empty() {
-                return Err(TransactionError::InvalidSignature(
-                    "transaction carries no inputs".to_string(),
-                ));
-            }
-            for (i, input) in self.inputs.iter().enumerate() {
-                let raw_witness = input.witness.first().ok_or_else(|| {
-                    TransactionError::InvalidSignature(
-                        "transaction carries no signature".to_string(),
-                    )
-                })?;
-                let vault_witness =
-                    crate::types::witness_program::VaultSpendWitness::decode(raw_witness).map_err(
-                        |e| {
-                            TransactionError::InvalidSignature(format!(
-                                "input {} has malformed VaultSpendWitness: {}",
-                                i, e
-                            ))
-                        },
-                    )?;
-                crate::types::witness_program::verify_vault_witness_signature_only(
-                    &message,
-                    &vault_witness,
-                )
-                .map_err(|e| {
-                    TransactionError::InvalidSignature(format!(
-                        "input {} failed v3 vault signature check: {}",
-                        i, e
-                    ))
-                })?;
-            }
-            return Ok(());
+        if self.inputs.is_empty() {
+            return Err(TransactionError::InvalidSignature(
+                "transaction carries no inputs".to_string(),
+            ));
         }
 
-        let sig = self.signature_data.as_ref().ok_or_else(|| {
-            TransactionError::InvalidSignature("transaction carries no signature".to_string())
-        })?;
-        let crypto_ok = match sig.scheme {
-            SignatureSchemeType::Dilithium
-            | SignatureSchemeType::Falcon
-            | SignatureSchemeType::SphincsPlus => {
-                let scheme = match sig.scheme {
-                    SignatureSchemeType::Dilithium => QuantumScheme::Dilithium,
-                    SignatureSchemeType::Falcon => QuantumScheme::Falcon,
-                    _ => QuantumScheme::SphincsPlus,
-                };
-                let params = QuantumParameters {
-                    scheme,
-                    security_level: sig.security_level,
-                };
-                crate::crypto::quantum::verify_quantum_signature(
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                    params,
-                )
-                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
+        let mut needs_tx_level_sig = false;
+        for (i, input) in self.inputs.iter().enumerate() {
+            if let Some(raw_witness) = input.witness.first() {
+                if raw_witness.len() >= 4 && raw_witness[..4] == INPUT_SIG_WITNESS_MAGIC {
+                    let input_sig = decode_input_sig_witness(raw_witness)?;
+                    verify_sig_data_crypto(&input_sig, &message)?;
+                } else {
+                    let vault_witness =
+                        crate::types::witness_program::VaultSpendWitness::decode(raw_witness)
+                            .map_err(|e| {
+                                TransactionError::InvalidSignature(format!(
+                                    "input {} has malformed VaultSpendWitness: {}",
+                                    i, e
+                                ))
+                            })?;
+                    crate::types::witness_program::verify_vault_witness_signature_only(
+                        &message,
+                        &vault_witness,
+                    )
+                    .map_err(|e| {
+                        TransactionError::InvalidSignature(format!(
+                            "input {} failed v3 vault signature check: {}",
+                            i, e
+                        ))
+                    })?;
+                }
+            } else {
+                needs_tx_level_sig = true;
             }
-            SignatureSchemeType::SlhDsaVault => {
-                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                )
-                .map_err(|e| TransactionError::QuantumSignatureError(e.to_string()))?
-            }
-            SignatureSchemeType::Legacy => SignatureVerifier::new()
-                .verify(
-                    SignatureType::Secp256k1,
-                    &sig.public_key,
-                    &message,
-                    &sig.data,
-                )
-                .map_err(TransactionError::from)?,
-            SignatureSchemeType::Ed25519 => SignatureVerifier::new()
-                .verify(SignatureType::Ed25519, &sig.public_key, &message, &sig.data)
-                .map_err(TransactionError::from)?,
-            SignatureSchemeType::Hybrid => {
-                return Err(TransactionError::InvalidSignature(
-                    "hybrid signature scheme is not yet supported".to_string(),
-                ));
-            }
-        };
-        if !crypto_ok {
-            return Err(TransactionError::SignatureVerificationFailed);
+        }
+
+        if needs_tx_level_sig || self.signature_data.is_some() {
+            let sig = self.signature_data.as_ref().ok_or_else(|| {
+                TransactionError::InvalidSignature("transaction carries no signature".to_string())
+            })?;
+            verify_sig_data_crypto(sig, &message)?;
         }
 
         Ok(())
@@ -2093,6 +2128,126 @@ mod tests {
         );
         assert!(!time_locked.is_final_at(999_999, 1_799_999_999));
         assert!(time_locked.is_final_at(0, 1_800_000_000));
+    }
+
+    /// P0-3 & P0-4 regression:
+    /// 1. Multi-input transaction spending 2 distinct PQ keys (v0 ML-DSA-65 + v1 ML-DSA-87)
+    ///    via per-input `SNIG` witnesses MUST pass both `verify_signature_only` and
+    ///    `verify_authorization_with_heights`, and reject key-swap/tampering.
+    /// 2. `v3` Recovery Vault `HotTimelockedSpend` MUST fail closed when
+    ///    `authoritative_confirm_height` is `None`.
+    #[test]
+    fn test_multi_input_pq_witness_and_v3_fail_closed_height() {
+        use crate::types::witness_program::{
+            OutputDescriptor, VaultSpendPath, VaultSpendWitness,
+        };
+
+        let kp_a = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 3, // v0 ML-DSA-65
+        })
+        .expect("kp_a");
+        let kp_b = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 5, // v1 ML-DSA-87
+        })
+        .expect("kp_b");
+
+        let desc_a = OutputDescriptor::p2pq_mldsa65(&kp_a.public_key).expect("desc_a");
+        let desc_b = OutputDescriptor::p2pq_mldsa87(&kp_b.public_key).expect("desc_b");
+        let prev_a = TransactionOutput::new(10_000_000_000, desc_a.to_script_pubkey());
+        let prev_b = TransactionOutput::new(15_000_000_000, desc_b.to_script_pubkey());
+
+        let txid_a = [0x11u8; 32];
+        let txid_b = [0x22u8; 32];
+
+        let mut tx = Transaction::new(
+            2,
+            vec![
+                TransactionInput::new(txid_a, 0, vec![], 0xffff_ffff),
+                TransactionInput::new(txid_b, 0, vec![], 0xffff_ffff),
+            ],
+            vec![TransactionOutput::new(24_900_000_000, desc_b.to_script_pubkey())],
+            0,
+        );
+        let sighash = tx.signature_hash();
+        let sig_a = TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: 3,
+            data: kp_a.sign(&sighash).expect("sign a"),
+            public_key: kp_a.public_key.clone(),
+        };
+        let sig_b = TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: 5,
+            data: kp_b.sign(&sighash).expect("sign b"),
+            public_key: kp_b.public_key.clone(),
+        };
+        tx.inputs_mut()[0].set_witness(vec![encode_input_sig_witness(&sig_a).expect("enc a")]);
+        tx.inputs_mut()[1].set_witness(vec![encode_input_sig_witness(&sig_b).expect("enc b")]);
+
+        assert!(tx.verify_signature_only().is_ok());
+        let lookup = |h: &[u8; 32], v: u32| -> Option<(TransactionOutput, Option<u64>)> {
+            if *h == txid_a && v == 0 {
+                Some((prev_a.clone(), Some(10)))
+            } else if *h == txid_b && v == 0 {
+                Some((prev_b.clone(), Some(12)))
+            } else {
+                None
+            }
+        };
+        assert!(tx.verify_authorization_with_heights(50, lookup).is_ok());
+
+        // Swapping input 1 witness to kp_a MUST fail prevout binding!
+        let mut bad_tx = tx.clone();
+        bad_tx.inputs_mut()[1].set_witness(vec![encode_input_sig_witness(&sig_a).expect("enc a")]);
+        assert!(bad_tx.verify_authorization_with_heights(50, lookup).is_err());
+
+        // P0-4: v3 Recovery Vault HotTimelockedSpend with authoritative_confirm_height = None MUST fail closed!
+        let recovery_kp = crate::crypto::quantum::SlhDsaVaultKeyPair::generate()
+            .expect("slh-dsa recovery key");
+        let v3_desc = OutputDescriptor::p2pq_recovery_vault(
+            144,
+            &kp_b.public_key,
+            &recovery_kp.public_key,
+        )
+        .expect("v3 desc");
+        let v3_prev = TransactionOutput::new(5_000_000_000, v3_desc.to_script_pubkey());
+        let v3_txid = [0x33u8; 32];
+        let mut v3_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(v3_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_900_000_000, desc_b.to_script_pubkey())],
+            0,
+        );
+        let v3_sighash = v3_tx.signature_hash();
+        let hot_digest = crate::types::witness_program::vault_hot_sighash(&v3_sighash);
+        let hot_witness = VaultSpendWitness {
+            path: VaultSpendPath::HotTimelockedSpend {
+                utxo_confirm_height: 100,
+            },
+            hot_pubkey: kp_b.public_key.clone(),
+            recovery_pubkey: recovery_kp.public_key.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: kp_b.sign(&hot_digest).expect("sign hot"),
+        };
+        v3_tx.inputs_mut()[0].set_witness(vec![hot_witness.encode().expect("encode v3")]);
+
+        // Even at height 500 (> 100 + 144), missing DB confirm height (`None`) MUST fail closed!
+        let none_height_lookup = |h: &[u8; 32], v: u32| -> Option<(TransactionOutput, Option<u64>)> {
+            if *h == v3_txid && v == 0 {
+                Some((v3_prev.clone(), None))
+            } else {
+                None
+            }
+        };
+        assert!(
+            v3_tx
+                .verify_authorization_with_heights(500, none_height_lookup)
+                .is_err(),
+            "v3 hot spend MUST fail closed when authoritative DB confirm height is None"
+        );
     }
 }
 

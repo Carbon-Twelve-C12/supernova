@@ -271,7 +271,7 @@ Submits a raw transaction to the network.
 
 **Parameters**:
 1. `hexstring` (string, required): The hex string of the raw transaction
-2. `maxfeerate` (number, optional, default=0.1): Reject transactions whose fee rate is higher than the specified value (in NOVA/kB)
+2. `maxfeerate` (number, optional, default=0.1): Reject transactions whose fee rate is higher than the specified value (in NVA/kB)
 
 **Result**:
 ```
@@ -555,7 +555,7 @@ Send an amount to a given address.
 **Parameters**:
 1. `fromaccount` (string, required): The name of the account to send funds from
 2. `toaddress` (string, required): The address to send funds to
-3. `amount` (number, required): The amount to send (in NOVA)
+3. `amount` (number, required): The amount to send (in NVA)
 4. `minconf` (number, optional, default=1): Only use funds with at least this many confirmations
 5. `comment` (string, optional): A comment used to store what the transaction is for
 6. `comment_to` (string, optional): A comment to store the name of the person or organization to which you're sending the transaction
@@ -571,6 +571,6 @@ Send an amount to a given address.
 
 **Parameters**:
 1. `address` (string, required): The address to send to
-2. `amount` (number, required): The amount to send (in NOVA)
+2. `amount` (number, required): The amount to send (in NVA)
 3. `comment` (string, optional): A comment used to store what the transaction is for
 4. `comment_to`

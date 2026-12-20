@@ -596,7 +596,8 @@ impl Default for GeneralConfig {
             metrics_port: 9000,
             log_level: "info".to_string(),
             network_name: "Supernova".to_string(),
-            enable_lightning: true,
+            // Hard-gated off by default for Mainnet v1.0 (P0-5): L2 Lightning unlocks in v1.1 after audit.
+            enable_lightning: false,
             enable_quantum_security: true,
             enable_mining: true,
         }
@@ -944,6 +945,28 @@ impl NodeConfig {
             }
         }
 
+        // P0-5 & P0-6: Hard-gate Lightning and Testnet/Faucet off in Production / Mainnet.
+        let is_production_or_mainnet = matches!(
+            self.node.environment,
+            NetworkEnvironment::Production
+        ) || matches!(
+            self.node.chain_id.as_str(),
+            "mainnet" | "supernova-mainnet"
+        );
+        if is_production_or_mainnet && self.node.enable_lightning {
+            return Err(NodeConfigValidationError::InvalidValue(
+                "node.enable_lightning must be false in Production/mainnet v1.0 \
+                 (Lightning L2 unlocks in v1.1 after dedicated audit)"
+                    .to_string(),
+            ));
+        }
+        if is_production_or_mainnet && (self.testnet.enabled || self.testnet.enable_faucet) {
+            return Err(NodeConfigValidationError::InvalidValue(
+                "testnet.enabled and testnet.enable_faucet must be false in Production/mainnet"
+                    .to_string(),
+            ));
+        }
+
         // Security: refuse to start with default API key in non-development environments.
         // This prevents accidental deployment with insecure credentials.
         let is_non_dev = matches!(
@@ -1272,5 +1295,36 @@ mod port_conflict_tests {
         cfg.node.metrics_port = cfg.api.port;
         cfg.validate()
             .expect("disabled metrics must not trigger a port conflict");
+    }
+
+    #[test]
+    fn production_rejects_lightning_testnet_and_faucet() {
+        // Default config has Lightning disabled.
+        assert!(!GeneralConfig::default().enable_lightning);
+
+        let mut prod = base_config();
+        prod.node.environment = NetworkEnvironment::Production;
+        prod.node.chain_id = "supernova-mainnet".to_string();
+        prod.node.enable_lightning = false;
+        prod.testnet.enabled = false;
+        prod.testnet.enable_faucet = false;
+        prod.api.api_keys = Some(vec!["sn_prod_secure_key_0123456789abcdef".to_string()]);
+        prod.validate()
+            .expect("clean production config must validate");
+
+        // P0-5: Production + enable_lightning=true must be rejected.
+        let mut with_ln = prod.clone();
+        with_ln.node.enable_lightning = true;
+        assert!(with_ln.validate().is_err());
+
+        // P0-6: Production + testnet.enabled=true must be rejected.
+        let mut with_testnet = prod.clone();
+        with_testnet.testnet.enabled = true;
+        assert!(with_testnet.validate().is_err());
+
+        // P0-6: Production + testnet.enable_faucet=true must be rejected.
+        let mut with_faucet = prod.clone();
+        with_faucet.testnet.enable_faucet = true;
+        assert!(with_faucet.validate().is_err());
     }
 }

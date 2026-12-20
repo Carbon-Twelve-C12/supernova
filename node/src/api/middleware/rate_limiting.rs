@@ -165,12 +165,29 @@ where
             });
         }
 
-        // Get client IP address
-        let ip = req
+        // Extract client IP consistently with ApiAuth & JSON-RPC (P0-6):
+        // when fronted by a local loopback TLS reverse proxy (127.0.0.1 / ::1),
+        // honor `X-Real-IP` so external clients don't collide on one shared bucket.
+        let peer_raw = req
             .connection_info()
             .peer_addr()
             .unwrap_or("unknown")
             .to_string();
+        let peer_is_loopback = peer_raw
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| sa.ip().is_loopback())
+            .or_else(|_| peer_raw.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()))
+            .unwrap_or(false);
+        let ip = if peer_is_loopback {
+            req.headers()
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                .map(|addr| addr.to_string())
+                .unwrap_or(peer_raw)
+        } else {
+            peer_raw
+        };
 
         // Skip rate limiting for documentation routes
         if req.path().starts_with("/swagger-ui") || req.path().starts_with("/api-docs") {

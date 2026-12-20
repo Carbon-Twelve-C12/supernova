@@ -1,0 +1,38 @@
+services:
+  supernova-exchange-node:
+    build:
+      context: ../..
+      dockerfile: deployments/exchange-kit/Dockerfile
+    image: supernova-exchange:v1.0.0-RC7
+    container_name: supernova-exchange-node
+    restart: unless-stopped
+    ports:
+      # P2P gossip/sync (public)
+      - "8333:8333"
+      # JSON-RPC / REST API — bound strictly to loopback on the host!
+      - "127.0.0.1:8332:8332"
+      # Prometheus metrics — bound strictly to loopback on the host!
+      - "127.0.0.1:9090:9090"
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      # REQUIRED: Strong wallet encryption passphrase (Argon2id 64 MiB + AES-256-GCM)
+      SUPERNOVA_WALLET_PASSPHRASE: "${SUPERNOVA_WALLET_PASSPHRASE:?Set SUPERNOVA_WALLET_PASSPHRASE in .env}"
+      # Optional: passed through for supernova-cli exec commands inside container
+      SUPERNOVA_API_KEY: "${SUPERNOVA_API_KEY:-}"
+    volumes:
+      # Mount your customized node.toml (copy from node.testnet.toml and replace API key!)
+      - ./node.local.toml:/home/supernova/config/node.toml:ro
+      - supernova_exchange_data:/home/supernova/data
+      - supernova_exchange_backups:/home/supernova/backups
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+volumes:
+  supernova_exchange_data:
+  supernova_exchange_backups:

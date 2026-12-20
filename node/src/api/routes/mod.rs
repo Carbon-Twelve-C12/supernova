@@ -34,8 +34,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(web::scope("/api/v1/network").configure(network::configure))
         // Mempool routes
         .service(web::scope("/api/v1/mempool").configure(mempool::configure))
-        // Faucet routes
-        .service(web::scope("/api/v1/faucet").configure(faucet::configure))
         // Wallet routes
         .service(web::scope("/api/v1/wallet").configure(wallet::configure))
         // Lightning routes
@@ -44,6 +42,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(web::scope("/api/v1/mining").configure(mining::configure))
         // Environmental routes
         .service(web::scope("/api/v1/environmental").configure(environmental::configure));
+
+    // P0-6: Compile-time gate REST faucet routes strictly to testnet builds!
+    #[cfg(feature = "testnet")]
+    cfg.service(web::scope("/api/v1/faucet").configure(faucet::configure));
 
     // Legacy health check endpoint (for backwards compatibility)
     cfg.route("/health", web::get().to(health_check_legacy));
@@ -95,6 +97,7 @@ mod tests {
             "/api/v1/wallet/info",
             "/api/v1/mining/info",
             "/api/v1/environmental/impact",
+            #[cfg(feature = "testnet")]
             "/api/v1/faucet/status",
             "/api/v1/lightning/info",
             // Modules that were always correct (regression guard).

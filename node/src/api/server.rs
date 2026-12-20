@@ -372,6 +372,8 @@ impl ApiServer {
         // instead of multiplying the per-IP limit by the worker count.
         let rest_rate_limiter = rate_limiting::RateLimiter::new(rate_limit);
 
+        let env_data = web::Data::new(node_data.environmental());
+
         // Set up the HTTP server. The factory closure is invoked per worker;
         // middleware values must be freshly constructed each call because
         // actix-cors' `Cors` and our `ApiAuth` are not `Clone`. The
@@ -389,6 +391,7 @@ impl ApiServer {
 
             let app = App::new()
                 .app_data(node_data.clone())
+                .app_data(env_data.clone())
                 .app_data(metrics_data.clone())
                 .app_data(api_rate_limiter.clone())
                 // Configure JSON extractor limits from ApiConfig (supports PQC txs & submitblock)

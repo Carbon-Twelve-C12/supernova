@@ -318,7 +318,8 @@ impl HeaderMmr {
         }
 
         let mut node = WeightedMmrNode::from_leaf(&proof.leaf);
-        for step in &proof.mountain_path {
+        let mut implied_index_in_mountain: u64 = 0;
+        for (bit_pos, step) in proof.mountain_path.iter().enumerate() {
             let sibling = WeightedMmrNode {
                 hash: step.sibling_hash,
                 total_work: step.sibling_work,
@@ -327,8 +328,33 @@ impl HeaderMmr {
             node = if step.sibling_is_right {
                 WeightedMmrNode::merge(&node, &sibling)?
             } else {
+                let bit = 1u64.checked_shl(bit_pos as u32).ok_or_else(|| {
+                    HeaderMmrError::InvalidProof("Mountain path depth exceeds u64 range".to_string())
+                })?;
+                implied_index_in_mountain = implied_index_in_mountain
+                    .checked_add(bit)
+                    .ok_or_else(|| HeaderMmrError::InvalidProof("Leaf index overflow".to_string()))?;
                 WeightedMmrNode::merge(&sibling, &node)?
             };
+        }
+
+        let mut left_leaves: u64 = 0;
+        for peak in &proof.left_peaks {
+            let leaves_in_peak = 1u64.checked_shl(u32::from(peak.tree_height)).ok_or_else(|| {
+                HeaderMmrError::InvalidProof("Peak height exceeds u64 range".to_string())
+            })?;
+            left_leaves = left_leaves
+                .checked_add(leaves_in_peak)
+                .ok_or_else(|| HeaderMmrError::InvalidProof("Leaf count overflow".to_string()))?;
+        }
+        let implied_height = left_leaves
+            .checked_add(implied_index_in_mountain)
+            .ok_or_else(|| HeaderMmrError::InvalidProof("Implied height overflow".to_string()))?;
+        if implied_height != proof.leaf.height {
+            return Err(HeaderMmrError::InvalidProof(format!(
+                "Leaf height {} does not match MMR path position {}",
+                proof.leaf.height, implied_height
+            )));
         }
 
         let mut all_peaks =
@@ -388,6 +414,46 @@ impl HeaderMmr {
         Ok(())
     }
 
+    /// Compute the deterministic Fiat-Shamir work target for sample `sample_idx`
+    /// given the committed `mmr_root` and `total_work`. Shared by prover and verifier.
+    pub fn sample_target_work(
+        mmr_root: &[u8; 32],
+        total_work: u128,
+        sample_idx: usize,
+    ) -> Option<u128> {
+        if total_work == 0 {
+            return None;
+        }
+        let mut h = DomainHasher::new(DomainTag::HeaderMmrRoot);
+        h.update_part(mmr_root).update_u64(sample_idx as u64);
+        let digest = h.finalize_32();
+        let raw = u128::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+            digest[7], digest[8], digest[9], digest[10], digest[11], digest[12], digest[13],
+            digest[14], digest[15],
+        ]);
+        Some(raw % total_work)
+    }
+
+    /// Compute the exact cumulative PoW work strictly BEFORE `proof.leaf` using only the
+    /// authenticated `left_peaks` and left-sibling `mountain_path` entries in `proof`.
+    pub fn prefix_work_before_leaf(proof: &HeaderMmrProof) -> Result<u128, HeaderMmrError> {
+        let mut work: u128 = 0;
+        for peak in &proof.left_peaks {
+            work = work
+                .checked_add(peak.total_work)
+                .ok_or(HeaderMmrError::WorkOverflow)?;
+        }
+        for step in &proof.mountain_path {
+            if !step.sibling_is_right {
+                work = work
+                    .checked_add(step.sibling_work)
+                    .ok_or(HeaderMmrError::WorkOverflow)?;
+            }
+        }
+        Ok(work)
+    }
+
     /// Deterministically select FlyClient variable-difficulty sample heights across `[0, tip_height)`
     /// using a Fiat-Shamir seed derived from `mmr_root` and weighted by each block's actual work.
     pub fn sample_weighted_heights(&self, sample_count: usize) -> Vec<u64> {
@@ -404,15 +470,9 @@ impl HeaderMmr {
         let mut heights = Vec::with_capacity(sample_count);
 
         for idx in 0..sample_count {
-            let mut h = DomainHasher::new(DomainTag::HeaderMmrRoot);
-            h.update_part(&root).update_u64(idx as u64);
-            let digest = h.finalize_32();
-            let raw = u128::from_le_bytes([
-                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
-                digest[7], digest[8], digest[9], digest[10], digest[11], digest[12], digest[13],
-                digest[14], digest[15],
-            ]);
-            let target_work = raw % total_work;
+            let Some(target_work) = Self::sample_target_work(&root, total_work, idx) else {
+                break;
+            };
 
             let mut acc: u128 = 0;
             let mut chosen = 0u64;

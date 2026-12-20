@@ -287,15 +287,50 @@ pub async fn validate_transaction(
         }
     };
 
-    match node.mempool().validate_transaction(&tx_data) {
-        Ok(result) => Ok(HttpResponse::Ok().json(result)),
-        Err(e) => Ok(
-            HttpResponse::InternalServerError().json(ApiError::internal_error(format!(
-                "Failed to validate transaction: {}",
-                e
-            ))),
-        ),
+    // P0-6: Bounded deserialization + full consensus authorization check (never trust unvalidated stub)
+    let tx: supernova_core::types::transaction::Transaction =
+        match crate::network::message::bincode_deserialize_bounded(
+            &tx_data,
+            crate::network::message::MessageSizeLimits::MAX_TRANSACTION_SIZE,
+        ) {
+            Ok(tx) => tx,
+            Err(e) => {
+                return Ok(HttpResponse::Ok().json(serde_json::json!({
+                    "valid": false,
+                    "error": format!("Invalid transaction encoding: {}", e),
+                })));
+            }
+        };
+
+    let validation_err: Option<String> = match node.chain_state().read() {
+        Ok(chain) => {
+            if chain.spends_reserved_soft_fork(&tx) {
+                Some("Transaction spends reserved soft-fork witness version (v4..v15)".to_string())
+            } else if let Err(e) = chain.verify_transaction_authorization(&tx) {
+                Some(format!("Authorization failed: {}", e))
+            } else if chain.calculate_transaction_fee_rate(&tx).is_none() {
+                Some("Missing prevouts or negative fee".to_string())
+            } else {
+                None
+            }
+        }
+        Err(_) => Some("Chain state lock poisoned".to_string()),
+    };
+
+    if let Some(err_msg) = validation_err {
+        return Ok(HttpResponse::Ok().json(serde_json::json!({
+            "valid": false,
+            "txid": hex::encode(tx.hash()),
+            "error": err_msg,
+        })));
     }
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "valid": true,
+        "txid": hex::encode(tx.hash()),
+        "vsize": tx.vbytes(),
+        "weight": tx.weight().value(),
+    })))
 }
 
 /// Estimate transaction fee based on current mempool state

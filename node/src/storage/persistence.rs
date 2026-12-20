@@ -1,7 +1,7 @@
 use super::database::{create_utxo_key, BlockchainDB, StorageError};
 use super::reorg::{
-    block_undo_meta_key, coinbase_height_meta_key, utxo_height_meta_key, BlockUndoRecord,
-    ReorgChangeSet, SpentUtxoUndo,
+    block_undo_meta_key, block_work_meta_key, coinbase_height_meta_key, utxo_height_meta_key,
+    BlockUndoRecord, ReorgChangeSet, SpentUtxoUndo,
 };
 use supernova_core::consensus::chainwork::{self, Work};
 use supernova_core::consensus::difficulty_retarget::{self, RetargetParams};
@@ -279,7 +279,7 @@ impl ChainState {
         self.invalid_block_tracker.clone()
     }
 
-    /// Initialize the chain state with a genesis block
+    /// Initialize the chain state with a genesis block atomically across all sled trees.
     pub fn initialize_with_genesis(&mut self, genesis_block: Block) -> Result<(), StorageError> {
         // Check if already initialized (including at height 0 after genesis commit)
         if self.current_height > 0
@@ -291,36 +291,35 @@ impl ChainState {
             ));
         }
 
-        // Store genesis block with bloom filter and cache updates
         let genesis_hash = genesis_block.hash();
         tracing::info!("Initializing genesis block {}", hex::encode(&genesis_hash[..8]));
-        
-        let genesis_data = bincode::serialize(&genesis_block)
-            .map_err(|e| StorageError::DatabaseError(format!("Genesis serialization failed: {}", e)))?;
+
+        let genesis_data = bincode::serialize(&genesis_block).map_err(|e| {
+            StorageError::DatabaseError(format!("Genesis serialization failed: {}", e))
+        })?;
+
+        let mut overlay = UtxoOverlay::default();
+        let mut changes = ReorgChangeSet::new();
+        changes.put_block(genesis_hash, genesis_data.clone());
+        changes.put_meta(b"genesis_hash".to_vec(), genesis_hash.to_vec());
+        changes.put_meta(b"height".to_vec(), 0u64.to_be_bytes().to_vec());
+        changes.put_meta(b"best_hash".to_vec(), genesis_hash.to_vec());
+        let mut zero_work_bytes = [0u8; 32];
+        Work::zero().to_big_endian(&mut zero_work_bytes);
+        changes.put_meta(block_work_meta_key(&genesis_hash), zero_work_bytes.to_vec());
+        self.plan_connect_block(&genesis_block, &mut overlay, &mut changes)?;
+
+        // Commit block, metadata, height index, UTXOs, utxo_h:*, cb_height:*, and blk_work:*
+        // in ONE atomic sled multi-tree transaction so a crash can never leave partial genesis.
+        self.db.apply_reorg_atomically(&changes)?;
+        // Refresh bloom filter / cache (idempotent content-addressed write).
         self.db.store_block(&genesis_hash, &genesis_data)?;
-        self.db.flush()?;
-        
-        tracing::info!("Genesis block stored successfully");
-        
-        // Set genesis hash in metadata
-        self.db.store_metadata(b"genesis_hash", &genesis_hash)?;
-        
-        // Initialize chain state for genesis
+
         self.best_block_hash = genesis_hash;
-        self.current_height = 0; // Genesis is height 0
-        
-        // Store height as big-endian bytes (to match get_height() which reads as big-endian)
-        self.db.set_metadata(b"height", &self.current_height.to_be_bytes())?;
-        self.db.set_metadata(b"best_hash", &genesis_hash)?;
-        // Record genesis in the height->hash index (#5): every best-chain block
-        // must be queryable by height, and genesis is height 0.
-        self.db.store_block_height_index(self.current_height, &genesis_hash)?;
+        self.current_height = 0;
+        self.chain_work.insert(genesis_hash, Work::zero());
 
-        // Process genesis transactions to create initial UTXO set
-        self.process_block_transactions(&genesis_block)?;
-        
-        self.db.flush()?;
-
+        tracing::info!("Genesis block initialized atomically");
         Ok(())
     }
 
@@ -661,6 +660,9 @@ impl ChainState {
             );
             changes.put_meta(b"height".to_vec(), block.height().to_be_bytes().to_vec());
             changes.put_meta(b"best_hash".to_vec(), block_hash.to_vec());
+            let mut work_bytes = [0u8; 32];
+            new_chain_work.to_big_endian(&mut work_bytes);
+            changes.put_meta(block_work_meta_key(&block_hash), work_bytes.to_vec());
 
             // Atomic commit + flush before touching any in-memory chain tip fields
             self.db.apply_reorg_atomically(&changes)?;
@@ -1671,8 +1673,19 @@ impl ChainState {
             self.plan_connect_block(block, &mut overlay, &mut changes)?;
         }
 
-        let new_total_difficulty =
-            chainwork::work_to_u64_saturating(self.calculate_chain_work(new_tip)?);
+        // Compute and stage persisted O(1) cumulative chain work for every newly connected fork block
+        let mut applied_works: Vec<([u8; 32], Work)> = Vec::with_capacity(blocks_to_apply.len());
+        let mut running_work = self.calculate_chain_work(&fork_point)?;
+        for block in blocks_to_apply.iter().rev() {
+            running_work = running_work.saturating_add(block_work(block)?);
+            let h = block.hash();
+            let mut work_bytes = [0u8; 32];
+            running_work.to_big_endian(&mut work_bytes);
+            changes.put_meta(block_work_meta_key(&h), work_bytes.to_vec());
+            applied_works.push((h, running_work));
+        }
+
+        let new_total_difficulty = chainwork::work_to_u64_saturating(running_work);
         changes.put_meta(
             b"total_difficulty".to_vec(),
             bincode::serialize(&new_total_difficulty)?,
@@ -1692,17 +1705,16 @@ impl ChainState {
         self.db.store_block(&new_tip.hash(), &tip_bytes)?;
 
         // ---- PHASE C: post-commit in-memory updates (reached only on success).
-        // Coinbase maturity (`cb_height:*`), UTXO confirm heights (`utxo_h:*`), and
-        // per-block undo records (`undo:*`) were already committed atomically above. ----
+        // Coinbase maturity (`cb_height:*`), UTXO confirm heights (`utxo_h:*`),
+        // per-block undo records (`undo:*`), and cumulative work (`blk_work:*`)
+        // were already committed atomically above. ----
         self.best_block_hash = new_tip.hash();
         self.current_height = new_tip.height();
         self.last_reorg_time = SystemTime::now();
         self.reorg_count += 1;
 
-        for block in blocks_to_apply.iter() {
-            if let Ok(work) = self.calculate_chain_work(block) {
-                self.chain_work.insert(block.hash(), work);
-            }
+        for (h, work) in applied_works {
+            self.chain_work.insert(h, work);
         }
         for block in blocks_to_disconnect.iter() {
             self.chain_work.remove(&block.hash());
@@ -1768,23 +1780,17 @@ impl ChainState {
         let undo_record = self.db.get_block_undo(&block_hash)?;
 
         if let Some(undo) = undo_record {
-            // 1. Remove every output created by this block (newest tx first).
-            for tx in block.transactions().iter().rev() {
-                let tx_hash = tx.hash();
-                for vout in 0..tx.outputs().len() as u32 {
-                    changes.del_utxo(create_utxo_key(&tx_hash, vout));
-                    changes.del_meta(utxo_height_meta_key(&tx_hash, vout));
-                    overlay.remove_utxo(tx_hash, vout);
-                }
-                if tx.is_coinbase() {
-                    changes.del_meta(coinbase_height_meta_key(&tx_hash));
-                    overlay.remove_coinbase_height(tx_hash);
-                }
-            }
+            let block_tx_hashes: HashSet<[u8; 32]> =
+                block.transactions().iter().map(|tx| tx.hash()).collect();
 
-            // 2. Restore every UTXO spent by this block in O(1) from the undo record
-            //    (reversing connect order so intra-block created-then-spent nets out).
+            // 1. Restore every external UTXO spent by this block in O(1) from the undo record.
+            //    Skip any output created by a transaction inside THIS SAME block (defense-in-depth
+            //    against legacy undo records so intra-block parent->child chains can NEVER
+            //    resurrect a rolled-back output).
             for entry in undo.spent.iter().rev() {
+                if block_tx_hashes.contains(&entry.tx_hash) {
+                    continue;
+                }
                 let output_data = bincode::serialize(&entry.output).map_err(|e| {
                     StorageError::DatabaseError(format!("undo output serialize failed: {}", e))
                 })?;
@@ -1808,6 +1814,20 @@ impl ChainState {
                     entry.output.clone(),
                     entry.confirm_height,
                 );
+            }
+
+            // 2. Remove every output created by this block (newest tx first).
+            for tx in block.transactions().iter().rev() {
+                let tx_hash = tx.hash();
+                for vout in 0..tx.outputs().len() as u32 {
+                    changes.del_utxo(create_utxo_key(&tx_hash, vout));
+                    changes.del_meta(utxo_height_meta_key(&tx_hash, vout));
+                    overlay.remove_utxo(tx_hash, vout);
+                }
+                if tx.is_coinbase() {
+                    changes.del_meta(coinbase_height_meta_key(&tx_hash));
+                    overlay.remove_coinbase_height(tx_hash);
+                }
             }
 
             changes.del_meta(block_undo_meta_key(&block_hash));
@@ -1862,6 +1882,7 @@ impl ChainState {
         let block_height = block.height();
         let block_hash = block.hash();
         let mut undo = BlockUndoRecord::default();
+        let mut created_in_block: HashSet<([u8; 32], u32)> = HashSet::new();
 
         for tx in block.transactions() {
             let tx_hash = tx.hash();
@@ -1870,17 +1891,21 @@ impl ChainState {
                 for input in tx.inputs() {
                     let prev_tx = input.prev_tx_hash();
                     let prev_vout = input.prev_output_index();
-                    if let Some((spent_output, confirm_height)) =
-                        overlay.get_utxo(&self.db, &prev_tx, prev_vout)?
-                    {
-                        let cb_height = overlay.get_coinbase_height(&self.db, &prev_tx)?;
-                        undo.spent.push(SpentUtxoUndo {
-                            tx_hash: prev_tx,
-                            vout: prev_vout,
-                            output: spent_output,
-                            confirm_height,
-                            coinbase_height: cb_height,
-                        });
+                    // Only record external (pre-block) UTXOs in `undo.spent`. Outputs created
+                    // and consumed within the same block must NOT be restored on disconnect.
+                    if !created_in_block.contains(&(prev_tx, prev_vout)) {
+                        if let Some((spent_output, confirm_height)) =
+                            overlay.get_utxo(&self.db, &prev_tx, prev_vout)?
+                        {
+                            let cb_height = overlay.get_coinbase_height(&self.db, &prev_tx)?;
+                            undo.spent.push(SpentUtxoUndo {
+                                tx_hash: prev_tx,
+                                vout: prev_vout,
+                                output: spent_output,
+                                confirm_height,
+                                coinbase_height: cb_height,
+                            });
+                        }
                     }
                     changes.del_utxo(create_utxo_key(&prev_tx, prev_vout));
                     changes.del_meta(utxo_height_meta_key(&prev_tx, prev_vout));
@@ -1904,6 +1929,7 @@ impl ChainState {
                     block_height.to_be_bytes().to_vec(),
                 );
                 overlay.insert_utxo(tx_hash, vout as u32, output.clone(), Some(block_height));
+                created_in_block.insert((tx_hash, vout as u32));
             }
         }
 
@@ -1921,34 +1947,71 @@ impl ChainState {
         let block_hash = block.hash();
         let block_data = bincode::serialize(&block)
             .map_err(|e| StorageError::DatabaseError(format!("Block serialization failed: {}", e)))?;
+        let cumulative_work = self.calculate_chain_work(&block)?;
+        let mut work_bytes = [0u8; 32];
+        cumulative_work.to_big_endian(&mut work_bytes);
         self.db.store_block(&block_hash, &block_data)?;
+        self.db
+            .set_metadata(&block_work_meta_key(&block_hash), &work_bytes)?;
         self.db.flush()?;
 
-        let cumulative_work = self.calculate_chain_work(&block)?;
         self.chain_work.insert(block_hash, cumulative_work);
 
         Ok(())
     }
 
+    fn load_persisted_chain_work(&self, block_hash: &[u8; 32]) -> Result<Option<Work>, StorageError> {
+        if let Some(work) = self.chain_work.get(block_hash) {
+            return Ok(Some(*work));
+        }
+        if let Some(bytes) = self.db.get_metadata(&block_work_meta_key(block_hash))? {
+            if bytes.len() == 32 {
+                return Ok(Some(Work::from_big_endian(&bytes)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Compute cumulative 256-bit chain work in O(1) using in-memory cache + persisted
+    /// `blk_work:<hash>` metadata (falling back to walking only unindexed legacy ancestors).
     fn calculate_chain_work(&self, block: &Block) -> Result<Work, StorageError> {
-        let mut total_work = Work::zero();
+        let block_hash = block.hash();
+        if let Some(work) = self.load_persisted_chain_work(&block_hash)? {
+            return Ok(work);
+        }
+        if block.height() == 0 {
+            return Ok(Work::zero());
+        }
+
+        // Fast O(1) path: parent work is cached or persisted in sled.
+        let prev_hash = block.prev_block_hash();
+        if let Some(parent_work) = self.load_persisted_chain_work(prev_hash)? {
+            return Ok(parent_work.saturating_add(block_work(block)?));
+        }
+
+        // Backwards-compatible fallback for pre-upgrade legacy DBs: walk back ONLY
+        // until hitting the first ancestor with cached/persisted work or height 0.
+        let mut accumulated = Work::zero();
         let mut current = block.clone();
-
-        tracing::debug!("Calculating chain work from height {}", current.height());
-
         while current.height() > 0 {
-            total_work = total_work.saturating_add(block_work(&current)?);
+            let h = current.hash();
+            if let Some(known) = self.load_persisted_chain_work(&h)? {
+                return Ok(known.saturating_add(accumulated));
+            }
+            accumulated = accumulated.saturating_add(block_work(&current)?);
 
-            // Get previous block
-            let prev_hash = current.prev_block_hash();
-            
-            if let Ok(Some(prev_block)) = self.db.get_block(prev_hash) {
+            let parent_hash = current.prev_block_hash();
+            if let Some(parent_work) = self.load_persisted_chain_work(parent_hash)? {
+                return Ok(parent_work.saturating_add(accumulated));
+            }
+
+            if let Ok(Some(prev_block)) = self.db.get_block(parent_hash) {
                 current = prev_block;
             } else {
                 tracing::error!(
                     "Chain work calculation failed: block at height {} not found (hash: {})",
                     current.height() - 1,
-                    hex::encode(prev_hash)
+                    hex::encode(parent_hash)
                 );
                 return Err(StorageError::DatabaseError(format!(
                     "Previous block not found at height {}",
@@ -1957,8 +2020,7 @@ impl ChainState {
             }
         }
 
-        tracing::debug!("Chain work calculated: total={}", total_work);
-        Ok(total_work)
+        Ok(accumulated)
     }
 
     fn calculate_fork_distance(&self, block: &Block) -> Result<u64, StorageError> {
@@ -2022,6 +2084,10 @@ impl ChainState {
     }
 
     pub fn get_block_at_height(&self, height: u64) -> Result<Block, StorageError> {
+        if let Some(block) = self.db.get_block_by_height(height)? {
+            return Ok(block);
+        }
+
         let mut current_hash = self.best_block_hash;
         let mut current_height = self.current_height;
 
@@ -3206,6 +3272,197 @@ mod tests {
             cs.validate_transaction(&spend).await?,
             "coinbase with 100 confirmations must be accepted on mainnet"
         );
+
+        Ok(())
+    }
+
+    /// P0-2 regression: disconnecting a block with an intra-block parent->child tx chain
+    /// (Tx1 creates O1, Tx2 spends O1 to create O2) must NOT resurrect O1 into sled UTXOs.
+    #[tokio::test]
+    async fn reorg_intra_block_tx_chain_does_not_resurrect_spent_utxo() -> Result<(), StorageError> {
+        use sha3::{Digest, Sha3_512};
+        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+        use supernova_core::types::block::BlockHeader;
+        use supernova_core::types::transaction::{
+            SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
+            TransactionSignatureData,
+        };
+
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let mut cs = ChainState::with_params(db.clone(), RetargetParams::regtest())?;
+
+        let base_bits = RetargetParams::regtest().pow_limit_bits;
+        let base_ts = 1_750_000_000u64;
+
+        let mine = |height: u64, prev: [u8; 32], ts: u64, bits: u32, mut txs: Vec<Transaction>| -> Block {
+            let has_witness = txs
+                .iter()
+                .skip(1)
+                .any(|tx| tx.signature_data().is_some() || tx.has_witness());
+            if has_witness {
+                let tmp = Block::new(
+                    BlockHeader::new(1, prev, [0u8; 32], ts, bits, 0),
+                    txs.clone(),
+                );
+                let commitment_script = tmp.witness_commitment_script(&[0u8; 32]);
+                let mut cb_ins = txs[0].inputs().to_vec();
+                cb_ins[0].set_witness(vec![vec![0u8; 32]]);
+                let mut cb_outs = txs[0].outputs().to_vec();
+                cb_outs.push(TransactionOutput::new(0, commitment_script));
+                txs[0] = Transaction::new(
+                    txs[0].version(),
+                    cb_ins,
+                    cb_outs,
+                    txs[0].lock_time(),
+                );
+            }
+            let mut b = Block::new(
+                BlockHeader::new(1, prev, [0u8; 32], ts, bits, 0),
+                txs,
+            );
+            b.set_height(height);
+            b.header.merkle_root = b.calculate_merkle_root();
+            for nonce in 0u32..=u32::MAX {
+                b.header.nonce = nonce;
+                if b.header.meets_target() {
+                    return b;
+                }
+            }
+            panic!("failed to mine test block");
+        };
+
+        let key = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 2,
+        })
+        .expect("key");
+        let mut h = Sha3_512::new();
+        h.update(&key.public_key);
+        let pub_script = h.finalize()[..32].to_vec();
+
+        // Genesis with spendable coinbase output
+        let gen_cb = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![0])],
+            vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
+            0,
+        );
+        let gen_cb_hash = gen_cb.hash();
+        let genesis = mine(0, [0u8; 32], base_ts, base_bits, vec![gen_cb]);
+        let genesis_hash = genesis.hash();
+        cs.initialize_with_genesis(genesis)?;
+        assert!(db.get_utxo_height(&gen_cb_hash, 0)?.is_some());
+        assert!(db.get_metadata(&block_work_meta_key(&genesis_hash))?.is_some());
+
+        // Advance 100 blocks so genesis coinbase satisfies 100-block maturity at height 101.
+        let mut fork_base_hash = genesis_hash;
+        for height in 1..=100u64 {
+            let bits = cs.get_difficulty_target();
+            let cb = Transaction::new(
+                2,
+                vec![TransactionInput::new_coinbase(height.to_le_bytes().to_vec())],
+                vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
+                0,
+            );
+            let blk = mine(height, fork_base_hash, base_ts + height * 30, bits, vec![cb]);
+            fork_base_hash = blk.hash();
+            assert!(cs.add_block_checked(&blk).await?);
+        }
+
+        // Block 101A (will be rolled back): contains Tx1 (spends gen_cb -> creates O1)
+        // AND Tx2 (spends O1 -> creates O2) in the SAME block.
+        let mut tx1 = Transaction::new(
+            2,
+            vec![TransactionInput::new(gen_cb_hash, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_900_000_000, pub_script.clone())],
+            0,
+        );
+        let sig1 = key.sign(&tx1.signature_hash()).expect("sign1");
+        tx1.set_signature_data(TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: key.parameters.security_level,
+            data: sig1,
+            public_key: key.public_key.clone(),
+        });
+        let tx1_hash = tx1.hash();
+
+        let mut tx2 = Transaction::new(
+            2,
+            vec![TransactionInput::new(tx1_hash, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(4_800_000_000, pub_script.clone())],
+            0,
+        );
+        let sig2 = key.sign(&tx2.signature_hash()).expect("sign2");
+        tx2.set_signature_data(TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: key.parameters.security_level,
+            data: sig2,
+            public_key: key.public_key.clone(),
+        });
+        let tx2_hash = tx2.hash();
+
+        let bits_101 = cs.get_difficulty_target();
+        let cb1a = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![101, 0xaa])],
+            vec![TransactionOutput::new(5_200_000_000, pub_script.clone())],
+            0,
+        );
+        let blk1a = mine(101, fork_base_hash, base_ts + 101 * 30, bits_101, vec![cb1a, tx1, tx2]);
+        assert!(cs.add_block_checked(&blk1a).await?);
+        assert!(db.get_utxo(&gen_cb_hash, 0)?.is_none());
+        assert!(db.get_utxo(&tx1_hash, 0)?.is_none());
+        assert!(db.get_utxo(&tx2_hash, 0)?.is_some());
+
+        // Competing heavier fork: Block 101B + Block 102B from height 100
+        let cb1b = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![101, 0xbb])],
+            vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
+            0,
+        );
+        let blk1b = mine(101, fork_base_hash, base_ts + 101 * 30 + 5, bits_101, vec![cb1b]);
+        let blk1b_hash = blk1b.hash();
+        // Equal work -> does not switch yet
+        assert!(!cs.add_block_checked(&blk1b).await?);
+
+        let cb2b = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![102, 0xbb])],
+            vec![TransactionOutput::new(5_000_000_000, pub_script)],
+            0,
+        );
+        let blk2b = mine(102, blk1b_hash, base_ts + 102 * 30 + 5, bits_101, vec![cb2b]);
+        let blk2b_hash = blk2b.hash();
+        // Heavier work -> triggers atomic reorg disconnecting blk1a and connecting blk1b + blk2b
+        assert!(cs.add_block_checked(&blk2b).await?);
+        assert_eq!(cs.get_best_block_hash(), blk2b_hash);
+
+        // CRITICAL INVARIANT:
+        // 1. Original genesis output (external pre-block UTXO) MUST be restored.
+        assert!(
+            db.get_utxo(&gen_cb_hash, 0)?.is_some(),
+            "external UTXO spent by rolled-back block must be restored"
+        );
+        // 2. Intra-block output O1 (tx1:0) MUST NOT be resurrected!
+        assert!(
+            db.get_utxo(&tx1_hash, 0)?.is_none(),
+            "intra-block output O1 must NEVER be resurrected on reorg rollback"
+        );
+        // 3. Final output O2 (tx2:0) MUST be removed!
+        assert!(
+            db.get_utxo(&tx2_hash, 0)?.is_none(),
+            "rolled-back output O2 must be removed"
+        );
+
+        // 4. Persisted O(1) chain work survives fresh ChainState reload with empty RAM map.
+        let reloaded = ChainState::with_params(db.clone(), RetargetParams::regtest())?;
+        assert!(reloaded.chain_work.is_empty());
+        let expected_work = cs.calculate_chain_work(&blk2b)?;
+        let reloaded_work = reloaded.calculate_chain_work(&blk2b)?;
+        assert_eq!(reloaded_work, expected_work);
+        assert!(db.get_metadata(&block_work_meta_key(&blk2b_hash))?.is_some());
 
         Ok(())
     }

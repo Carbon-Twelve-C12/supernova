@@ -225,7 +225,7 @@ export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBun
 
   const securityNotes = [
     'Miner only needs your public Bech32m payout address — never place wallet seeds or private keys on a mining rig.',
-    '100% of block subsidy (50 NOVA initial, halving every 420,000 blocks) + tx fees go directly to your coinbase address (0% protocol tax).',
+    '100% of block subsidy (50 NVA initial, halving every 420,000 blocks) + tx fees go directly to your coinbase address (0% protocol tax).',
     'Coinbase outputs mature after 100 confirmations (verified by MonetarySupplyConservation.tla).',
   ];
 

@@ -191,45 +191,46 @@ impl ApiRateLimiter {
             1
         };
         
-        // Check 1: Per-IP global rate limit
+        // Check 1: Concurrent request limit FIRST (P0-6) so rejected concurrent
+        // requests never refresh `last_refill` or consume rate-limit tokens.
         let mut ip_limit = self.ip_limits
             .entry(ip)
             .or_insert_with(IpRateLimit::new);
-        
-        if !ip_limit.check_and_consume(cost) {
-            self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-            
-            return Err(format!(
-                "Rate limit exceeded: {} requests per minute maximum",
-                ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE
-            ));
-        }
-        
-        // Check 2: Per-endpoint per-IP rate limit
-        let endpoint_key = format!("{}:{}", ip, endpoint);
-        let mut endpoint_limit = self.endpoint_limits
-            .entry(endpoint_key.clone())
-            .or_insert_with(EndpointRateLimit::new);
-        
-        if !endpoint_limit.check_and_update() {
-            self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-            
-            return Err(format!(
-                "Endpoint rate limit exceeded: {} requests per minute per endpoint",
-                ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE
-            ));
-        }
-        
-        // Check 3: Concurrent request limit
+
         if ip_limit.concurrent_requests >= ApiRateLimitConfig::MAX_CONCURRENT_REQUESTS_PER_IP {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-            
+
             return Err(format!(
                 "Too many concurrent requests: {} maximum",
                 ApiRateLimitConfig::MAX_CONCURRENT_REQUESTS_PER_IP
             ));
         }
-        
+
+        // Check 2: Per-IP global rate limit
+        if !ip_limit.check_and_consume(cost) {
+            self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+
+            return Err(format!(
+                "Rate limit exceeded: {} requests per minute maximum",
+                ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE
+            ));
+        }
+
+        // Check 3: Per-endpoint per-IP rate limit
+        let endpoint_key = format!("{}:{}", ip, endpoint);
+        let mut endpoint_limit = self.endpoint_limits
+            .entry(endpoint_key.clone())
+            .or_insert_with(EndpointRateLimit::new);
+
+        if !endpoint_limit.check_and_update() {
+            self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+
+            return Err(format!(
+                "Endpoint rate limit exceeded: {} requests per minute per endpoint",
+                ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE
+            ));
+        }
+
         // Increment concurrent counter
         ip_limit.concurrent_requests += 1;
         

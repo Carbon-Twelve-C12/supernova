@@ -13,7 +13,7 @@ use crate::consensus::header_mmr::{HeaderMmr, HeaderMmrError, HeaderMmrLeaf, Hea
 use crate::hash::Hash256;
 use crate::types::block::BlockHeader;
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Sha3_256};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Errors returned during FlyClient proof construction or verification.
@@ -283,8 +283,10 @@ impl FlyClientVerifier {
             Some(proof.tip_total_work),
         )?;
 
-        // 6. Verify every Fiat-Shamir–sampled historical header (hash, work, PoW, MMR membership)
-        for sample in &proof.samples {
+        // 6. Verify every Fiat-Shamir–sampled historical header:
+        //    (a) PoW target, (b) leaf hash & work, (c) weighted MMR inclusion & position,
+        //    (d) exact Fiat-Shamir work-offset schedule (`prefix_work <= target_work < end_work`).
+        for (sample_idx, sample) in proof.samples.iter().enumerate() {
             if self.config.enforce_pow_targets && !sample.header.meets_target() {
                 return Err(LightClientError::InvalidProofOfWork {
                     height: sample.header.height,
@@ -307,6 +309,19 @@ impl FlyClientVerifier {
                 &proof.tip_mmr_root,
                 Some(proof.tip_total_work),
             )?;
+
+            // Enforce the exact variable-difficulty Fiat-Shamir work-offset schedule
+            // so a prover cannot cherry-pick arbitrary valid blocks in place of sampled slots.
+            let target_work =
+                HeaderMmr::sample_target_work(&proof.tip_mmr_root, proof.tip_total_work, sample_idx)
+                    .ok_or(LightClientError::SampleScheduleMismatch)?;
+            let prefix_work = HeaderMmr::prefix_work_before_leaf(&sample.mmr_proof)?;
+            let end_work = prefix_work
+                .checked_add(sample.mmr_proof.leaf.block_work)
+                .ok_or(LightClientError::SampleScheduleMismatch)?;
+            if target_work < prefix_work || target_work >= end_work {
+                return Err(LightClientError::SampleScheduleMismatch);
+            }
         }
 
         Ok((tip_header, proof.tip_total_work))
@@ -320,15 +335,23 @@ pub struct TxMerkleStep {
     pub sibling_is_right: bool,
 }
 
-/// Verify that `txid` is included in `merkle_root` using a SHA3-256 binary Merkle branch.
+/// Verify that `txid` is included in a Supernova block's consensus `merkle_root`.
+///
+/// Matches `crate::util::merkle::MerkleTree` bit-for-bit:
+/// 1. Leaf hash = `SHA-256(txid)`
+/// 2. Each internal step = `SHA-256(left || right)`
 pub fn verify_tx_merkle_inclusion(
     txid: Hash256,
     merkle_root: Hash256,
     branch: &[TxMerkleStep],
 ) -> Result<(), LightClientError> {
-    let mut current = txid;
+    let mut current = [0u8; 32];
+    let mut leaf_hasher = Sha256::new();
+    leaf_hasher.update(txid);
+    current.copy_from_slice(&leaf_hasher.finalize());
+
     for step in branch {
-        let mut h = Sha3_256::new();
+        let mut h = Sha256::new();
         if step.sibling_is_right {
             h.update(current);
             h.update(step.sibling);
@@ -428,6 +451,25 @@ mod tests {
             forged_sample.samples[0].header.nonce.wrapping_add(1);
         assert!(verifier.verify_proof(&forged_sample).is_err());
 
+        // Cherry-picking a valid non-scheduled sample (swapping sample 0 with genesis)
+        // MUST fail Fiat-Shamir schedule verification!
+        let mut cherry_picked = proof.clone();
+        if cherry_picked.samples[0].header.height != 0 {
+            cherry_picked.samples[0] = FlyClientSample {
+                header: headers[0].clone(),
+                mmr_proof: mmr.generate_proof(0).expect("proof 0"),
+            };
+        } else {
+            cherry_picked.samples[0] = FlyClientSample {
+                header: headers[1].clone(),
+                mmr_proof: mmr.generate_proof(1).expect("proof 1"),
+            };
+        }
+        assert!(matches!(
+            verifier.verify_proof(&cherry_picked),
+            Err(LightClientError::SampleScheduleMismatch)
+        ));
+
         // Manifest mismatch (wrong network) must fail
         let mut wrong_manifest = proof;
         wrong_manifest.manifest_digest[0] ^= 0xFF;
@@ -439,22 +481,28 @@ mod tests {
 
     #[test]
     fn spv_merkle_inclusion_accepts_valid_and_rejects_tampered() {
+        use crate::util::merkle::MerkleTree;
+
         let tx0 = [0x11u8; 32];
         let tx1 = [0x22u8; 32];
-        let mut h = Sha3_256::new();
-        h.update(tx0);
-        h.update(tx1);
-        let mut root = [0u8; 32];
-        root.copy_from_slice(&h.finalize()[..32]);
+        let tx2 = [0x33u8; 32];
+        let tx3 = [0x44u8; 32];
+        let tree = MerkleTree::new(&[tx0, tx1, tx2, tx3]);
+        let proof = tree.create_proof(1).expect("merkle proof for tx1");
+        let branch: Vec<TxMerkleStep> = proof
+            .lemma
+            .iter()
+            .zip(proof.path_indices.iter())
+            .map(|(sib, &idx)| TxMerkleStep {
+                sibling: *sib,
+                sibling_is_right: idx == 0,
+            })
+            .collect();
 
-        let branch = [TxMerkleStep {
-            sibling: tx1,
-            sibling_is_right: true,
-        }];
-        assert!(verify_tx_merkle_inclusion(tx0, root, &branch).is_ok());
+        assert!(verify_tx_merkle_inclusion(tx1, tree.root_hash(), &branch).is_ok());
 
-        let mut bad_tx = tx0;
+        let mut bad_tx = tx1;
         bad_tx[0] ^= 1;
-        assert!(verify_tx_merkle_inclusion(bad_tx, root, &branch).is_err());
+        assert!(verify_tx_merkle_inclusion(bad_tx, tree.root_hash(), &branch).is_err());
     }
 }

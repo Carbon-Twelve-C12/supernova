@@ -8,6 +8,7 @@ use std::time::Duration;
 pub struct RpcClient {
     client: Client,
     url: String,
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,12 +113,20 @@ pub struct EnvironmentalMetrics {
 
 impl RpcClient {
     pub fn new(url: String, timeout: u64) -> Result<Self> {
+        Self::new_with_auth(url, timeout, std::env::var("SUPERNOVA_API_KEY").ok())
+    }
+
+    pub fn new_with_auth(url: String, timeout: u64, api_key: Option<String>) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(timeout))
             .build()
             .context("Failed to create HTTP client")?;
 
-        Ok(Self { client, url })
+        Ok(Self {
+            client,
+            url,
+            api_key,
+        })
     }
 
     pub async fn call<T>(&self, method: &str, params: serde_json::Value) -> Result<T>
@@ -131,10 +140,14 @@ impl RpcClient {
             id: 1,
         };
 
-        let response = self
-            .client
-            .post(&self.url)
-            .json(&request)
+        let mut req_builder = self.client.post(&self.url).json(&request);
+        if let Some(ref key) = self.api_key {
+            if !key.trim().is_empty() {
+                req_builder = req_builder.bearer_auth(key.trim());
+            }
+        }
+
+        let response = req_builder
             .send()
             .await
             .context("Failed to send RPC request")?;

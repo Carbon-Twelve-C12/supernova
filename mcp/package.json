@@ -1,7 +1,7 @@
 {
   "name": "@supernova/mcp-server",
   "version": "1.1.0",
-  "description": "Non-custodial Model Context Protocol (MCP 2026-07-28) server for Supernova — live post-quantum chain inspection, v3 Recovery Vault analysis, BTC-to-NOVA atomic swap planning, formal verification status, and node/miner setup.",
+  "description": "Non-custodial Model Context Protocol (MCP 2026-07-28) server for Supernova — live post-quantum chain inspection, v3 Recovery Vault analysis, BTC-to-NVA atomic swap planning, formal verification status, and node/miner setup.",
   "type": "module",
   "main": "dist/src/index.js",
   "bin": {

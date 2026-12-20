@@ -1481,11 +1481,14 @@ impl P2PNetwork {
             let topic = match message {
                 Message::Block { .. }
                 | Message::NewBlock { .. }
+                | Message::Blocks { .. }
+                | Message::GetBlocksByHash { .. }
+                | Message::GetBlocksByHeight { .. }
                 | Message::CompactBlock(_)
                 | Message::GetCompactBlockTxs { .. }
                 | Message::CompactBlockTxs(_) => TopicHash::from_raw("blocks"),
                 Message::Transaction { .. } => TopicHash::from_raw("transactions"),
-                Message::Headers { .. } => TopicHash::from_raw("headers"),
+                Message::Headers { .. } | Message::GetHeaders { .. } => TopicHash::from_raw("headers"),
                 Message::Status { .. } | Message::GetStatus => TopicHash::from_raw("status"),
                 Message::GetMempool { .. } | Message::Mempool { .. } => {
                     TopicHash::from_raw("mempool")
@@ -1552,11 +1555,19 @@ impl P2PNetwork {
             }
 
             NetworkCommand::SendToPeer { peer_id, message } => {
-                // For direct messages, we'd need to implement a custom protocol
-                // For now, we'll use gossipsub for all messages
+                // Directed message envelope: `(target_peer_id_str, message)` published on `"messages"`.
+                // Receivers decode this tuple on `"messages"` and process it ONLY if target == local_peer_id.
                 let topic = TopicHash::from_raw("messages");
-                let data = bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
-                let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
+                    let data_len = data.len() as u64;
+                    let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                    let mut stats_guard = stats.write().await;
+                    stats_guard.messages_sent += 1;
+                    stats_guard.bytes_sent += data_len;
+                    if let Ok(mut tracker) = bandwidth_tracker.lock() {
+                        tracker.record_sent(data_len);
+                    }
+                }
             }
 
             NetworkCommand::AnnounceBlock {
@@ -1959,7 +1970,7 @@ impl P2PNetwork {
             SwarmEventWrapper::Message {
                 peer_id,
                 source_peer,
-                topic: _,
+                topic,
                 data,
             } => {
                 // Check size BEFORE deserialization
@@ -1990,6 +2001,9 @@ impl P2PNetwork {
                     tracker.record_received(data.len() as u64);
                 }
 
+                // Prefer authenticated gossipsub author when available, falling back to relay hop.
+                let origin_peer = source_peer.unwrap_or(peer_id);
+
                 // Update peer info and capture the peer's IP for rate limiting.
                 let mut peer_ip: Option<IpAddr> = None;
                 if let Some(peer_info) = connected_peers.write().await.get_mut(&peer_id) {
@@ -1998,11 +2012,38 @@ impl P2PNetwork {
                     peer_ip = peer_info.addresses.iter().find_map(Self::multiaddr_to_ip);
                 }
 
+                // Decode directed `(target_peer_id, Message)` envelopes on topic `"messages"`
+                // so `SendToPeer` / `RequestHeaders` / `RequestBlocks` / `RequestBlocksByHeight`
+                // reach ONLY the intended peer instead of being silently dropped.
+                let decoded_message: Option<Message> = if topic == "messages" {
+                    match crate::network::message::bincode_deserialize_bounded::<(String, Message)>(
+                        &data,
+                        MessageSizeLimits::MAX_MESSAGE_SIZE,
+                    ) {
+                        Ok((target_peer_str, inner_msg)) => {
+                            if target_peer_str == pq_ctx.local_peer_id.to_string() {
+                                Some(inner_msg)
+                            } else {
+                                // Directed to another peer in the mesh; ignore cleanly.
+                                None
+                            }
+                        }
+                        Err(_) => crate::network::message::bincode_deserialize_bounded::<Message>(
+                            &data,
+                            MessageSizeLimits::MAX_MESSAGE_SIZE,
+                        )
+                        .ok(),
+                    }
+                } else {
+                    crate::network::message::bincode_deserialize_bounded::<Message>(
+                        &data,
+                        MessageSizeLimits::MAX_MESSAGE_SIZE,
+                    )
+                    .ok()
+                };
+
                 // NOW SAFE: Bounded deserialization after size validation (W2-07)
-                if let Ok(message) = crate::network::message::bincode_deserialize_bounded::<Message>(
-                    &data,
-                    MessageSizeLimits::MAX_MESSAGE_SIZE,
-                ) {
+                if let Some(message) = decoded_message {
                     // SECURITY FIX [R5-88]: Per-peer, per-message-type rate limiting.
                     if let Some(ip) = peer_ip {
                         let msg_type = Self::message_to_rate_type(&message);
@@ -2259,7 +2300,7 @@ impl P2PNetwork {
                         } => {
                             let _ = event_sender
                                 .send(NetworkEvent::PeerStatus {
-                                    peer_id,
+                                    peer_id: origin_peer,
                                     version,
                                     height,
                                     best_hash,
@@ -2286,7 +2327,7 @@ impl P2PNetwork {
                                     .send(NetworkEvent::BlockHeaders {
                                         headers: decoded,
                                         total_difficulty,
-                                        from_peer: Some(peer_id),
+                                        from_peer: Some(origin_peer),
                                     })
                                     .await;
                             }
@@ -2308,15 +2349,19 @@ impl P2PNetwork {
                                     .send(NetworkEvent::BlocksReceived {
                                         blocks: decoded,
                                         total_difficulty: 0,
-                                        from_peer: Some(peer_id),
+                                        from_peer: Some(origin_peer),
                                     })
                                     .await;
                             }
                         }
                         _ => {
-                            // For other message types, use existing handler
+                            // For other message types (GetHeaders, GetBlocksByHash,
+                            // GetBlocksByHeight, GetStatus), route with authentic origin_peer.
                             let _ = event_sender
-                                .send(NetworkEvent::MessageReceived { peer_id, message })
+                                .send(NetworkEvent::MessageReceived {
+                                    peer_id: origin_peer,
+                                    message,
+                                })
                                 .await;
                         }
                     }
@@ -3966,6 +4011,107 @@ mod tests {
         assert!(result.unwrap().is_ok());
         assert_eq!(network.stats.read().await.peers_connected, 0);
         assert!(!network.connected_peers.read().await.contains_key(&peer_id));
+    }
+
+    /// P0-1 regression: directed `(target_peer, Message)` envelopes published on
+    /// topic `"messages"` MUST be decoded and delivered ONLY to the target peer,
+    /// preserving the authentic origin peer ID.
+    #[tokio::test]
+    async fn test_directed_messages_topic_routes_only_to_target_peer() {
+        let local_peer = PeerId::random();
+        let other_peer = PeerId::random();
+        let sender_peer = PeerId::random();
+
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (swarm_cmd_tx, _swarm_cmd_rx) = mpsc::channel(16);
+        let stats = Arc::new(RwLock::new(NetworkStats::default()));
+        let connected_peers = Arc::new(RwLock::new(HashMap::new()));
+        let bandwidth_tracker = Arc::new(Mutex::new(BandwidthTracker::new()));
+        let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
+
+        let pq_ctx = PqAndSecurityCtx {
+            local_peer_id: local_peer,
+            quantum_p2p: Arc::new(
+                supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap(),
+            ),
+            pq_sessions: Arc::new(RwLock::new(HashMap::new())),
+            pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
+            banned_peers: Arc::new(RwLock::new(HashMap::new())),
+        };
+
+        // 1. Envelope addressed to `other_peer` MUST be ignored by `local_peer`.
+        let other_data = bincode::serialize(&(
+            other_peer.to_string(),
+            Message::GetHeaders {
+                start_height: 1,
+                end_height: 64,
+            },
+        ))
+        .unwrap();
+        P2PNetwork::handle_wrapped_swarm_event(
+            SwarmEventWrapper::Message {
+                peer_id: sender_peer,
+                source_peer: Some(sender_peer),
+                topic: "messages".to_string(),
+                data: other_data,
+            },
+            &event_tx,
+            &stats,
+            &connected_peers,
+            &bandwidth_tracker,
+            &swarm_cmd_tx,
+            50,
+            &rate_limiter,
+            &pq_ctx,
+        )
+        .await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "directed message for another peer must be ignored"
+        );
+
+        // 2. Envelope addressed to `local_peer` MUST be decoded and delivered with origin peer.
+        let local_data = bincode::serialize(&(
+            local_peer.to_string(),
+            Message::GetHeaders {
+                start_height: 1,
+                end_height: 64,
+            },
+        ))
+        .unwrap();
+        P2PNetwork::handle_wrapped_swarm_event(
+            SwarmEventWrapper::Message {
+                peer_id: PeerId::random(), // relay hop
+                source_peer: Some(sender_peer),
+                topic: "messages".to_string(),
+                data: local_data,
+            },
+            &event_tx,
+            &stats,
+            &connected_peers,
+            &bandwidth_tracker,
+            &swarm_cmd_tx,
+            50,
+            &rate_limiter,
+            &pq_ctx,
+        )
+        .await;
+
+        match event_rx.try_recv().expect("expected decoded GetHeaders event") {
+            NetworkEvent::MessageReceived {
+                peer_id,
+                message:
+                    Message::GetHeaders {
+                        start_height,
+                        end_height,
+                    },
+            } => {
+                assert_eq!(peer_id, sender_peer);
+                assert_eq!(start_height, 1);
+                assert_eq!(end_height, 64);
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
     }
 }
 

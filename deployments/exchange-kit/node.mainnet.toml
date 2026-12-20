@@ -1,0 +1,114 @@
+# Supernova (NVA) Exchange Integration — Production Mainnet Node Config
+# Replace REPLACE_WITH_STRONG_RANDOM_API_KEY and mainnet seed peers at Jan 3 genesis.
+# Production invariants enforced by NodeConfig::validate():
+#   - node.enable_lightning MUST be false in v1.0
+#   - testnet.enabled and testnet.enable_faucet MUST be false
+#   - api.enable_auth = true with a strong non-default Bearer API key
+
+[node]
+chain_id = "supernova-mainnet"
+environment = "Production"
+metrics_enabled = true
+metrics_port = 9090
+log_level = "info"
+network_name = "Supernova Mainnet"
+enable_lightning = false
+enable_quantum_security = true
+
+[network]
+listen_addr = "/ip4/0.0.0.0/tcp/8333"
+max_peers = 200
+bootstrap_nodes = []
+peer_ping_interval = 20
+max_outbound_connections = 32
+max_inbound_connections = 128
+ban_threshold = 100
+ban_duration = 86400
+network_id = "supernova-mainnet"
+enable_mdns = false
+enable_upnp = false
+enable_peer_exchange = true
+enable_nat_traversal = true
+connection_timeout = 20
+reconnect_interval = 30
+status_broadcast_interval = 60
+trusted_peers = []
+min_outbound_connections = 8
+
+[network.peer_diversity]
+enabled = true
+min_diversity_score = 0.5
+connection_strategy = "BalancedDiversity"
+rotation_interval = 21600
+max_peers_per_subnet = 4
+max_peers_per_asn = 8
+max_peers_per_region = 12
+max_inbound_ratio = 3.0
+max_connection_attempts_per_min = 10
+
+[network.pubsub_config]
+history_length = 5
+history_gossip = 3
+duplicate_cache_size = 2000
+duplicate_cache_ttl = 120
+heartbeat_interval = 10
+validation_mode = "Strict"
+max_transmit_size = 16777216
+explicit_relays = 3
+
+[storage]
+db_path = "/home/supernova/data"
+enable_compression = true
+cache_size = 536870912
+max_open_files = 2000
+block_cache_size = 67108864
+
+[mempool]
+max_size = 10000
+transaction_timeout = 7200
+min_fee_rate = 1.0
+max_fee_rate = 100000.0
+max_per_address = 100
+max_orphan_transactions = 100
+enable_rbf = true
+min_rbf_fee_increase = 10.0
+
+[backup]
+backup_dir = "/home/supernova/backups"
+max_backups = 14
+backup_interval = 3600
+enable_automated_backups = true
+compress_backups = true
+verify_on_startup = true
+
+[checkpoint]
+checkpoints_enabled = true
+checkpoint_interval = 86400
+checkpoint_type = "Full"
+data_dir = "/home/supernova/checkpoints"
+max_checkpoints = 14
+
+[api]
+bind_address = "0.0.0.0"
+port = 8332
+cors_allowed_origins = []
+rate_limit = 600
+enable_auth = true
+api_keys = ["REPLACE_WITH_STRONG_RANDOM_API_KEY"]
+enable_docs = false
+detailed_logging = false
+max_json_payload_size = 36
+request_timeout = 30
+
+[testnet]
+enabled = false
+network_id = "supernova-mainnet"
+enable_faucet = false
+faucet_amount = 0
+faucet_cooldown = 3600
+faucet_max_balance = 0
+enable_test_mining = false
+test_mining_difficulty = 1
+enable_network_simulation = false
+simulated_latency_ms = 0
+simulated_packet_loss = 0.0

@@ -32,6 +32,19 @@ fn extract_client_ip(http_req: &HttpRequest) -> std::net::IpAddr {
     peer_ip
 }
 
+/// RAII guard ensuring `ApiRateLimiter::complete_request(client_ip)` always runs
+/// even if a client disconnects, cancels, or times out mid-flight (P0-6).
+struct RateLimitGuard {
+    rate_limiter: Arc<ApiRateLimiter>,
+    client_ip: std::net::IpAddr,
+}
+
+impl Drop for RateLimitGuard {
+    fn drop(&mut self) {
+        self.rate_limiter.complete_request(self.client_ip);
+    }
+}
+
 /// JSON-RPC request handler
 /// 
 /// Enhanced with rate limiting to prevent API DoS attacks.
@@ -62,10 +75,13 @@ pub async fn handle_jsonrpc(
             })),
         ));
     }
+    let _guard = RateLimitGuard {
+        rate_limiter: Arc::clone(rate_limiter.get_ref()),
+        client_ip,
+    };
 
     // Validate JSON-RPC version
     if req.jsonrpc != "2.0" {
-        rate_limiter.complete_request(client_ip);
         return HttpResponse::Ok().json(JsonRpcResponse::error(
             id,
             ErrorCode::InvalidRequest,
@@ -84,9 +100,6 @@ pub async fn handle_jsonrpc(
             e.data,
         ),
     };
-
-    // Mark request as complete (decrements concurrent counter)
-    rate_limiter.complete_request(client_ip);
 
     HttpResponse::Ok().json(result)
 }
@@ -166,10 +179,13 @@ pub async fn handle_jsonrpc_batch(
             ));
             continue;
         }
+        let _sub_guard = RateLimitGuard {
+            rate_limiter: Arc::clone(rate_limiter.get_ref()),
+            client_ip,
+        };
 
         // Validate JSON-RPC version
         if req.jsonrpc != "2.0" {
-            rate_limiter.complete_request(client_ip);
             responses.push(JsonRpcResponse::error(
                 id,
                 ErrorCode::InvalidRequest,
@@ -189,9 +205,6 @@ pub async fn handle_jsonrpc_batch(
                 e.data,
             ),
         };
-
-        // Mark sub-request complete (decrements concurrent counter).
-        rate_limiter.complete_request(client_ip);
 
         responses.push(result);
     }

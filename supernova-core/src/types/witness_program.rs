@@ -468,16 +468,20 @@ impl OutputDescriptor {
 
     /// Verify a full `v3` Timelocked Recovery Vault spend against `sighash` at `current_height`.
     ///
-    /// Prefer [`OutputDescriptor::verify_v3_vault_spend_authoritative`] in consensus
-    /// code so the UTXO confirmation height is enforced from the UTXO database rather
-    /// than trusted from the spender's witness.
+    /// Standalone helper for off-chain / unit-test callers where no UTXO DB is attached.
+    /// Consensus code MUST call [`OutputDescriptor::verify_v3_vault_spend_authoritative`]
+    /// with the authoritative UTXO DB confirmation height (which fails closed on `None`).
     pub fn verify_v3_vault_spend(
         &self,
         sighash: &[u8; 32],
         witness: &VaultSpendWitness,
         current_height: u64,
     ) -> Result<(), WitnessProgramError> {
-        self.verify_v3_vault_spend_authoritative(sighash, witness, current_height, None)
+        let inferred_height = match witness.path {
+            VaultSpendPath::HotTimelockedSpend { utxo_confirm_height } => Some(utxo_confirm_height),
+            VaultSpendPath::RecoverySweep => None,
+        };
+        self.verify_v3_vault_spend_authoritative(sighash, witness, current_height, inferred_height)
     }
 
     /// Authoritative consensus verification of a `v3` Timelocked Recovery Vault spend.
@@ -534,7 +538,14 @@ impl OutputDescriptor {
                         }
                         db_height
                     }
-                    None => utxo_confirm_height,
+                    // Fail-closed (P0-4): NEVER trust witness-supplied confirmation height when
+                    // the UTXO database did not supply an authoritative confirmation height.
+                    None => {
+                        return Err(WitnessProgramError::InvalidVaultWitness(
+                            "authoritative UTXO confirmation height is required for v3 hot spend"
+                                .to_string(),
+                        ));
+                    }
                 };
                 let unlock_height = effective_confirm_height
                     .checked_add(delay_blocks as u64)
@@ -943,11 +954,23 @@ mod tests {
             }
         };
 
-        // Premature hot spend at height 1143 (< 1000 + 144) MUST fail closed!
-        assert!(hot_tx.verify_authorization_at_height(1143, lookup).is_err());
+        let lookup_with_height = |txid: &[u8; 32], vout: u32| {
+            lookup(txid, vout).map(|o| (o, Some(confirm_height)))
+        };
 
-        // Hot spend once timelock elapses at height 1144 MUST succeed!
-        assert!(hot_tx.verify_authorization_at_height(1144, lookup).is_ok());
+        // P0-4 fail-closed: missing authoritative UTXO confirmation height MUST be rejected
+        // even when the witness-claimed height appears elapsed.
+        assert!(hot_tx.verify_authorization_at_height(1144, lookup).is_err());
+
+        // Premature hot spend at height 1143 (< 1000 + 144) MUST fail closed!
+        assert!(hot_tx
+            .verify_authorization_with_heights(1143, lookup_with_height)
+            .is_err());
+
+        // Hot spend once timelock elapses at height 1144 MUST succeed with authoritative height!
+        assert!(hot_tx
+            .verify_authorization_with_heights(1144, lookup_with_height)
+            .is_ok());
 
         // W1-05 regression: forged `utxo_confirm_height = 0` in witness MUST be rejected
         // when consensus supplies authoritative DB confirmation height (1000)!

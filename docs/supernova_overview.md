@@ -288,7 +288,7 @@ supernova is **ready for testnet deployment** with:
 - Transparent audit trail
 
 ### 5. Native Atomic Swaps
-- **Trustless Cross-Chain Trading**: Direct BTC-NOVA swaps without intermediaries
+- **Trustless Cross-Chain Trading**: Direct BTC-NVA swaps without intermediaries
 - **Quantum-Resistant HTLCs**: Post-quantum security on Supernova side
 - **Privacy Options**: Confidential swaps with Bulletproofs and ZK-SNARKs
 - **Automated Monitoring**: Cross-chain event detection and auto-claim/refund

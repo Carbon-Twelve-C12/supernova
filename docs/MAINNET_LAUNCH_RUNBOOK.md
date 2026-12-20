@@ -1,6 +1,6 @@
 # Supernova Mainnet Launch Runbook (`v1.0.0`)
 
-This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 NOVA` cap, `50 NOVA` initial subsidy, `420,000`-block halving) across all three repositories:
+This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 NVA` cap, `50 NVA` initial subsidy, `420,000`-block halving) across all three repositories:
 
 1. `supernova` (Rust L1 node, miner, wallet, CLI)
 2. `supernova-indexer` (PostgreSQL + Express network indexer)
@@ -12,12 +12,13 @@ This runbook captures the end-to-end operational sequence for launching **Supern
 
 Confirm every gate passes before locking the mainnet genesis block:
 
-- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`31/31` checks).
+- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`43/43` checks across 14 TLA+ models, 15 broken mutations, 14 conformance traces).
+- [ ] **End-to-End Verification Gate:** Fresh-node height-0 IBD sync, multi-address PQ consolidation, `v2`/`v3` vault flows, and `./deployments/exchange-kit/verify-exchange-integration.sh` all pass end-to-end.
 - [ ] **CI Green:** `Test Suite`, `Cargo Clippy Analysis`, `Docker Image CI`, `Supply Chain Security`, and `Trivy Dockerfile Misconfig Scan` are green on `main`.
 - [ ] **Fair-Launch Consensus Constants:**
   - `TREASURY_ALLOCATION_PERCENT == 0` in `supernova-core/src/governance/treasury.rs`
   - `TREASURY_PERCENTAGE == 0.0` in `node/src/mining/coinbase.rs`
-  - `pqcrypto-dilithium` uses `default-features = false, features = ["std"]` (`RUSTSEC-2026-0593` mitigated; identical verifier on x86_64 and ARM64)
+  - Finalized pure-Rust NIST FIPS 203 (`fips203`), FIPS 204 (`fips204`), and FIPS 205 (`fips205`) validated via `quantum_validation` (zero legacy `pqcrypto-dilithium`/`kyber`/`sphincsplus` crates)
   - `COINBASE_MATURITY == 100` enforced on mainnet
 - [ ] **Multi-Node Staging Soak:** `./scripts/mainnet-soak-test.sh` passes cleanly across all 3 nodes (liveness, chain info, restart WAL/DB recovery).
 

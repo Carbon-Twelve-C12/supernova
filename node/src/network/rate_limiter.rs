@@ -105,7 +105,9 @@ impl Default for RateLimitConfig {
             circuit_breaker_timeout: Duration::from_secs(30),
             
             // SECURITY FIX [P1-010]: Per-message-type rate limits
-            block_request_limit: 10,          // Max 10 block requests per minute per peer
+            // Allow sustained multi-batch IBD (up to 5 req/sec per peer) while still
+            // protecting against runaway block/header request floods.
+            block_request_limit: 300,         // Max 300 block/header requests per minute per peer
             transaction_broadcast_limit: 100, // Max 100 transaction broadcasts per minute per peer
             peer_discovery_limit: 5,          // Max 5 peer discovery messages per minute per peer
             general_message_limit: 1000,      // Max 1000 general messages per minute per peer

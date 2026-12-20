@@ -84,6 +84,7 @@ impl BlockTemplate {
         // This replaces a hardcoded easy `0x207fffff`, which the testnet floor
         // (0x1e0fffff) would reject.
         let difficulty_bits = chain.get_difficulty_target();
+        let retarget_params = chain.retarget_params();
         let db = Arc::clone(chain.get_db());
 
         drop(chain); // Release lock
@@ -190,9 +191,13 @@ impl BlockTemplate {
             ordered
         };
 
-        // Compute exact consensus-matching UTXO fees (`sum(prevouts) - sum(outputs)`)
-        // rather than relying on mempool `fee_rate * raw_size` estimates, which can
-        // diverge from SegWit/PQ witness-discounted fees and violate the coinbase cap.
+        // Compute exact consensus-matching UTXO fees (`sum(prevouts) - sum(outputs)`) AND
+        // re-validate full contextual authorization (`v0`-`v3` signatures, v3 timelocks,
+        // coinbase maturity, and reserved soft-fork policy) so miners NEVER mine a stale
+        // mempool tx that consensus would reject after a reorg (P0-6).
+        let is_regtest = retarget_params
+            == supernova_core::consensus::difficulty_retarget::RetargetParams::regtest();
+        let coinbase_maturity: u64 = if is_regtest { 0 } else { 100 };
         let mut intra_block_utxos: std::collections::HashMap<
             ([u8; 32], u32),
             supernova_core::types::transaction::TransactionOutput,
@@ -207,6 +212,33 @@ impl BlockTemplate {
                 }
                 db.get_utxo(txid, vout).ok().flatten()
             };
+            if tx.spends_reserved_soft_fork(&get_prevout) {
+                continue;
+            }
+            // Enforce coinbase maturity on non-regtest networks
+            let maturity_ok = tx.inputs().iter().all(|inp| {
+                match db.get_coinbase_height(&inp.prev_tx_hash()).ok().flatten() {
+                    Some(cb_h) => height.saturating_sub(cb_h) >= coinbase_maturity,
+                    None => true,
+                }
+            });
+            if !maturity_ok {
+                continue;
+            }
+            let get_prevout_with_height = |txid: &[u8; 32], vout: u32| {
+                if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                    return Some((out.clone(), Some(height)));
+                }
+                let out = db.get_utxo(txid, vout).ok().flatten()?;
+                let h = db.get_utxo_height(txid, vout).ok().flatten();
+                Some((out, h))
+            };
+            if tx
+                .verify_authorization_with_heights(height, get_prevout_with_height)
+                .is_err()
+            {
+                continue;
+            }
             if let Some(fee) = tx.calculate_fee(&get_prevout) {
                 if let Some(next_fees) = total_fees.checked_add(fee) {
                     total_fees = next_fees;

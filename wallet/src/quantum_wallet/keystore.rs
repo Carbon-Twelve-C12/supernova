@@ -173,12 +173,25 @@ impl KeyPair {
     }
 
     /// Deterministically derive a keypair from a 32-byte seed (`xi`) using
-    /// NIST FIPS 204 `ML-DSA.KeyGen_internal` or NIST FIPS 205 `SLH-DSA.KeyGen_internal`.
+    /// NIST FIPS 204 `ML-DSA.KeyGen_internal` or NIST FIPS 205 `SLH-DSA.KeyGen_internal`
+    /// with the default mainnet HRP (`"nova"`).
     pub fn from_seed(
         seed: &[u8; 32],
         scheme: KeyScheme,
         label: Option<String>,
         hd_index: Option<u32>,
+    ) -> Result<Self, KeystoreError> {
+        Self::from_seed_with_hrp(seed, scheme, label, hd_index, "nova")
+    }
+
+    /// Deterministically derive a keypair from a 32-byte seed (`xi`) with an explicit
+    /// Bech32m network HRP (`"nova"`, `"tnova"`, or `"rnova"`).
+    pub fn from_seed_with_hrp(
+        seed: &[u8; 32],
+        scheme: KeyScheme,
+        label: Option<String>,
+        hd_index: Option<u32>,
+        hrp: &str,
     ) -> Result<Self, KeystoreError> {
         let (public_key, secret_key) = match scheme {
             KeyScheme::MlDsa87 => {
@@ -197,8 +210,12 @@ impl KeyPair {
             }
         };
 
-        let address = Address::from_public_key_with_version(&public_key, scheme.witness_version())
-            .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?;
+        let address = Address::from_public_key_with_version_and_hrp(
+            &public_key,
+            scheme.witness_version(),
+            hrp,
+        )
+        .map_err(|e| KeystoreError::GenerationFailed(e.to_string()))?;
 
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -436,6 +453,18 @@ impl Keystore {
         scheme: KeyScheme,
         label: Option<String>,
     ) -> Result<Address, KeystoreError> {
+        self.derive_hd_address_for_hrp(index, scheme, label, "nova")
+    }
+
+    /// Deterministically derive (and store) a post-quantum address at `index`
+    /// using an explicit Bech32m network HRP (`"nova"`, `"tnova"`, or `"rnova"`).
+    pub fn derive_hd_address_for_hrp(
+        &self,
+        index: u32,
+        scheme: KeyScheme,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<Address, KeystoreError> {
         if self.is_locked() {
             return Err(KeystoreError::Locked);
         }
@@ -466,7 +495,7 @@ impl Keystore {
         derived.zeroize();
         digest.zeroize();
 
-        let keypair = KeyPair::from_seed(&xi, scheme, label, Some(index))?;
+        let keypair = KeyPair::from_seed_with_hrp(&xi, scheme, label, Some(index), hrp)?;
         xi.zeroize();
 
         let address = keypair.address.clone();
@@ -476,6 +505,35 @@ impl Keystore {
             .insert(address.to_string(), keypair);
 
         Ok(address)
+    }
+
+    /// Return the next sequential HD derivation index.
+    pub fn next_hd_index(&self) -> u32 {
+        self.next_hd_index.load(Ordering::SeqCst)
+    }
+
+    /// Restore the next sequential HD derivation index (e.g. when reopening persisted storage).
+    pub fn set_next_hd_index(&self, next_index: u32) {
+        self.next_hd_index.store(next_index, Ordering::SeqCst);
+    }
+
+    /// Derive the next sequential HD address for the requested scheme and network HRP.
+    pub fn derive_next_address_for_hrp(
+        &self,
+        scheme: KeyScheme,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<Address, KeystoreError> {
+        if self.is_locked() {
+            return Err(KeystoreError::Locked);
+        }
+        if self.hd_derivation.is_none() {
+            return Err(KeystoreError::GenerationFailed(
+                "Keystore was not initialized with a BIP39 HD mnemonic".to_string(),
+            ));
+        }
+        let idx = self.next_hd_index.fetch_add(1, Ordering::SeqCst);
+        self.derive_hd_address_for_hrp(idx, scheme, label, hrp)
     }
 
     /// Derive the next sequential HD address for the requested scheme.

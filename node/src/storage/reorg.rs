@@ -66,6 +66,15 @@ pub fn block_undo_meta_key(block_hash: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// Metadata key for persisted cumulative 256-bit chain work (`blk_work:<block_hash>`),
+/// stored as 32 big-endian bytes so `ChainState::calculate_chain_work` runs in O(1).
+pub fn block_work_meta_key(block_hash: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9 + 32);
+    key.extend_from_slice(b"blk_work:");
+    key.extend_from_slice(block_hash);
+    key
+}
+
 /// One tree mutation in a reorg change-set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReorgOp {

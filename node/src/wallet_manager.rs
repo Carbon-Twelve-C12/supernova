@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use wallet::quantum_wallet::{
-    Keystore, UtxoIndex, WalletStorage,
-    Utxo,
+    Keystore, ReservationJournal, Utxo, UtxoIndex, WalletStorage,
 };
 
 use crate::config::{NetworkEnvironment, NodeConfig};
@@ -125,6 +124,9 @@ pub struct WalletManager {
     
     /// Network proxy for broadcasting
     network: Arc<NetworkProxy>,
+
+    /// Crash- & reorg-safe UTXO reservation journal (`specs/WalletReservationJournal.tla`)
+    reservation_journal: Arc<RwLock<ReservationJournal>>,
 }
 
 impl WalletManager {
@@ -143,25 +145,49 @@ impl WalletManager {
         mempool: Arc<TransactionPool>,
         network: Arc<NetworkProxy>,
     ) -> Result<Self, WalletManagerError> {
+        // Open crash-safe UTXO reservation journal alongside wallet storage
+        let journal_path = wallet_path.join("reservation_journal.json");
+        let reservation_journal = ReservationJournal::open(&journal_path)
+            .map_err(|e| WalletManagerError::StorageError(format!("Reservation journal open failed: {}", e)))?;
+
         // Open wallet storage
         let mut storage = WalletStorage::open(wallet_path)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
 
-        // Create and initialise keystore with the operator-supplied passphrase.
-        let mut keystore = Keystore::new();
-        keystore.initialize(passphrase)
-            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
-
-        // Unlock storage with the same passphrase.
+        // Unlock storage with the operator-supplied passphrase first so we can
+        // rehydrate an existing BIP39 PQ HD seed (or mint one for fresh wallets).
         storage.unlock(passphrase)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+
+        let addresses = storage.list_addresses().unwrap_or_default();
+
+        // Create and initialise keystore in deterministic BIP39 PQ HD mode for
+        // fresh or HD-persisted wallets, preserving legacy keypair-only compatibility.
+        let mut keystore = Keystore::new();
+        match storage.load_hd_mnemonic() {
+            Ok(Some((mnemonic, next_idx))) => {
+                keystore
+                    .initialize_from_mnemonic(passphrase, &mnemonic, "")
+                    .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+                keystore.set_next_hd_index(next_idx);
+            }
+            Ok(None) if addresses.is_empty() => {
+                let mnemonic = keystore
+                    .generate_mnemonic_and_initialize(passphrase)
+                    .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+                storage
+                    .store_hd_mnemonic(&mnemonic, keystore.next_hd_index())
+                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+            }
+            _ => {
+                keystore
+                    .initialize(passphrase)
+                    .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            }
+        }
         
         // Create UTXO index
         let utxo_index = UtxoIndex::new();
-        
-        // Load existing addresses from storage
-        let addresses = storage.list_addresses()
-            .unwrap_or_default();
         
         tracing::info!("Wallet loaded with {} existing addresses", addresses.len());
         
@@ -222,6 +248,7 @@ impl WalletManager {
             chain_state,
             mempool,
             network,
+            reservation_journal: Arc::new(RwLock::new(reservation_journal)),
         })
     }
     
@@ -246,22 +273,196 @@ impl WalletManager {
         if self.keystore.is_locked() {
             return Err(WalletManagerError::WalletLocked);
         }
-        
-        // Generate address
-        let address = self.keystore.generate_address(label.clone())
+
+        let address = if self.keystore.is_hd_enabled() {
+            self.keystore
+                .derive_next_default_address(label)
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?
+        } else {
+            self.keystore
+                .generate_address(label)
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?
+        };
+
+        let keypair = self
+            .keystore
+            .get_keypair(&address.to_string())
             .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
-        
-        // Get keypair
-        let keypair = self.keystore.get_keypair(&address.to_string())
-            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
-        
-        // Store keypair
-        self.storage.read()
-            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
+
+        let storage = self
+            .storage
+            .read()
+            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?;
+        storage
             .store_keypair(&address.to_string(), &keypair)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-        
+        if self.keystore.is_hd_enabled() {
+            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
+                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
+            }
+        }
+
         Ok(address.to_string())
+    }
+
+    /// Create a `v2` NIST FIPS 205 SLH-DSA-SHAKE-256s Cold Vault address (zero lattice assumptions).
+    /// Returns `(bech32m_address, script_pubkey_hex, pubkey_hash_hex)`.
+    pub fn create_cold_vault(
+        &self,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<(String, String, String), WalletManagerError> {
+        use wallet::quantum_wallet::KeyScheme;
+
+        if self.keystore.is_locked() {
+            return Err(WalletManagerError::WalletLocked);
+        }
+
+        let keypair = if self.keystore.is_hd_enabled() {
+            let addr = self
+                .keystore
+                .derive_next_address_for_hrp(KeyScheme::SlhDsa256sColdVault, label, hrp)
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            self.keystore
+                .get_keypair(&addr.to_string())
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?
+        } else {
+            let kp = wallet::quantum_wallet::KeyPair::generate_with_scheme(
+                KeyScheme::SlhDsa256sColdVault,
+                label,
+            )
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            self.keystore
+                .load_keypair(kp.address.to_string(), kp.clone())
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            kp
+        };
+
+        let desc = supernova_core::types::witness_program::OutputDescriptor::p2pq_slhdsa_cold_vault(
+            &keypair.public_key,
+        )
+        .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+        let bech32m = desc
+            .to_bech32m(hrp)
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+        let script_hex = hex::encode(desc.to_script_pubkey());
+        let pkh_hex = hex::encode(keypair.address.pubkey_hash());
+
+        let storage = self
+            .storage
+            .read()
+            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?;
+        storage
+            .store_keypair(&keypair.address.to_string(), &keypair)
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        if self.keystore.is_hd_enabled() {
+            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
+                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
+            }
+        }
+
+        Ok((bech32m, script_hex, pkh_hex))
+    }
+
+    /// Create a `v3` Timelocked Recovery Vault (`ML-DSA-87` hot key + 0-delay `SLH-DSA-256s` recovery key).
+    /// Returns `(vault_address, script_pubkey_hex, hot_address, recovery_address)`.
+    pub fn create_recovery_vault(
+        &self,
+        delay_blocks: u32,
+        label: Option<String>,
+        hrp: &str,
+    ) -> Result<(String, String, String, String), WalletManagerError> {
+        use wallet::quantum_wallet::KeyScheme;
+
+        if self.keystore.is_locked() {
+            return Err(WalletManagerError::WalletLocked);
+        }
+        if delay_blocks == 0 {
+            return Err(WalletManagerError::TransactionError(
+                "delay_blocks must be >= 1 for a v3 Recovery Vault".to_string(),
+            ));
+        }
+
+        let base_label = label.unwrap_or_else(|| "recovery-vault".to_string());
+        let (hot_kp, rec_kp) = if self.keystore.is_hd_enabled() {
+            let hot_addr = self
+                .keystore
+                .derive_next_address_for_hrp(
+                    KeyScheme::MlDsa87,
+                    Some(format!("{}-hot", base_label)),
+                    hrp,
+                )
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            let rec_addr = self
+                .keystore
+                .derive_next_address_for_hrp(
+                    KeyScheme::SlhDsa256sColdVault,
+                    Some(format!("{}-recovery", base_label)),
+                    hrp,
+                )
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            (
+                self.keystore
+                    .get_keypair(&hot_addr.to_string())
+                    .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?,
+                self.keystore
+                    .get_keypair(&rec_addr.to_string())
+                    .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?,
+            )
+        } else {
+            let hot = wallet::quantum_wallet::KeyPair::generate_with_scheme(
+                KeyScheme::MlDsa87,
+                Some(format!("{}-hot", base_label)),
+            )
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            let rec = wallet::quantum_wallet::KeyPair::generate_with_scheme(
+                KeyScheme::SlhDsa256sColdVault,
+                Some(format!("{}-recovery", base_label)),
+            )
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            self.keystore
+                .load_keypair(hot.address.to_string(), hot.clone())
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            self.keystore
+                .load_keypair(rec.address.to_string(), rec.clone())
+                .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+            (hot, rec)
+        };
+
+        let vault_desc =
+            supernova_core::types::witness_program::OutputDescriptor::p2pq_recovery_vault(
+                delay_blocks,
+                &hot_kp.public_key,
+                &rec_kp.public_key,
+            )
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+        let vault_addr = vault_desc
+            .to_bech32m(hrp)
+            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
+        let script_hex = hex::encode(vault_desc.to_script_pubkey());
+
+        let storage = self
+            .storage
+            .read()
+            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?;
+        storage
+            .store_keypair(&hot_kp.address.to_string(), &hot_kp)
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        storage
+            .store_keypair(&rec_kp.address.to_string(), &rec_kp)
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        if self.keystore.is_hd_enabled() {
+            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
+                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
+            }
+        }
+
+        Ok((
+            vault_addr,
+            script_hex,
+            hot_kp.address.to_string(),
+            rec_kp.address.to_string(),
+        ))
     }
     
     /// Get balance with minimum confirmations
@@ -397,20 +598,37 @@ impl WalletManager {
         Ok(())
     }
     
-    /// Sync wallet with blockchain (full rescan)
+    /// Sync wallet with blockchain (full rescan from height 0 to active tip).
     pub fn sync_with_blockchain(&self) -> Result<(), WalletManagerError> {
-        // Get current blockchain height
-        let chain_state = self.chain_state.read()
-            .map_err(|_| WalletManagerError::BlockchainError("Chain state lock poisoned".to_string()))?;
-        
-        let current_height = chain_state.get_height();
-        
-        // Update UTXO index height
-        self.utxo_index.update_height(current_height)
+        let blocks_to_scan: Vec<supernova_core::types::block::Block> = {
+            let chain_state = self.chain_state.read().map_err(|_| {
+                WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
+            })?;
+            let current_height = chain_state.get_height();
+            let mut blocks = Vec::with_capacity((current_height as usize).saturating_add(1));
+            for h in 0..=current_height {
+                if let Ok(blk) = chain_state.get_block_at_height(h) {
+                    blocks.push(blk);
+                }
+            }
+            blocks
+        };
+
+        for block in &blocks_to_scan {
+            self.scan_block(block)?;
+        }
+
+        let final_height = blocks_to_scan.last().map(|b| b.height()).unwrap_or(0);
+        self.utxo_index
+            .update_height(final_height)
             .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-        
-        tracing::info!("Wallet synced to height {}", current_height);
-        
+
+        tracing::info!(
+            "Wallet full rescan completed across {} blocks (tip height {})",
+            blocks_to_scan.len(),
+            final_height
+        );
+
         Ok(())
     }
     
@@ -424,18 +642,33 @@ impl WalletManager {
         Arc::clone(&self.utxo_index)
     }
     
-    /// Submit transaction to mempool
+    /// Submit transaction to mempool with crash-safe `ReservationJournal` persistence
+    /// (`BroadcastRequiresPersistedUncertain`), full consensus authorization verification,
+    /// and SegWit `vbytes` fee-rate calculation.
     pub fn submit_transaction_to_mempool(
         &self,
         transaction: Transaction,
     ) -> Result<[u8; 32], WalletManagerError> {
         let txid = transaction.hash();
-        
-        // Compute real fee rate (attonovas per SegWit vbyte) from actual inputs & outputs
-        let tx_size = bincode::serialize(&transaction)
-            .map_err(|e| WalletManagerError::TransactionError(format!("Serialization error: {}", e)))?
-            .len();
 
+        // 1. Verify full consensus authorization against authoritative ChainState before
+        //    reserving UTXOs or admitting to mempool.
+        {
+            let chain_state = self.chain_state.read().map_err(|_| {
+                WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
+            })?;
+            chain_state
+                .verify_transaction_authorization(&transaction)
+                .map_err(|e| {
+                    WalletManagerError::TransactionError(format!(
+                        "Authorization verification failed: {}",
+                        e
+                    ))
+                })?;
+        }
+
+        // 2. Compute real fee rate per SegWit virtual byte (`vbytes`, matching sendrawtransaction).
+        let tx_vbytes = (transaction.vbytes() as u64).max(1);
         let input_total: Option<u64> = transaction.inputs().iter().try_fold(0u64, |acc, inp| {
             let prev = self
                 .utxo_index
@@ -447,38 +680,79 @@ impl WalletManager {
             .outputs()
             .iter()
             .fold(0u64, |acc, out| acc.saturating_add(out.value()));
-        let raw_size = (tx_size as u64).max(1);
         let fee_rate = match input_total {
-            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / raw_size,
-            _ => 1000,
+            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / tx_vbytes,
+            _ => 1,
         }
         .max(1);
-        
-        tracing::debug!("Submitting transaction {} ({} bytes) to mempool", 
-            hex::encode(&txid[..8]), tx_size);
-        
-        // Submit to mempool
-        self.mempool.add_transaction(transaction.clone(), fee_rate)
-            .map_err(|e| WalletManagerError::TransactionError(format!("Mempool rejected: {}", e)))?;
-        
+
+        // 3. Persist Reserved -> SubmittedUncertain in ReservationJournal BEFORE
+        //    any network broadcast (formal invariant `BroadcastRequiresPersistedUncertain`).
+        let txid_hex = hex::encode(txid);
+        let outpoints: Vec<String> = transaction
+            .inputs()
+            .iter()
+            .map(|inp| format!("{}:{}", hex::encode(inp.prev_tx_hash()), inp.prev_output_index()))
+            .collect();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        {
+            let mut journal = self.reservation_journal.write().map_err(|_| {
+                WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
+            })?;
+            journal
+                .reserve(txid_hex.clone(), outpoints, now_unix)
+                .map_err(|e| WalletManagerError::UtxoError(format!("UTXO reservation failed: {}", e)))?;
+            journal
+                .mark_submitted_uncertain(&txid_hex, txid_hex.clone(), now_unix)
+                .map_err(|e| {
+                    WalletManagerError::StorageError(format!(
+                        "Failed to persist SubmittedUncertain state: {}",
+                        e
+                    ))
+                })?;
+        }
+
+        tracing::debug!(
+            "Submitting transaction {} ({} vbytes, fee_rate={} novas/vB) to mempool",
+            hex::encode(&txid[..8]),
+            tx_vbytes,
+            fee_rate
+        );
+
+        // 4. Submit to mempool; on local rejection before broadcast, safely abandon & release.
+        if let Err(e) = self.mempool.add_transaction(transaction.clone(), fee_rate) {
+            if let Ok(mut journal) = self.reservation_journal.write() {
+                let _ = journal.abandon(&txid_hex, now_unix);
+                let _ = journal.release_abandoned_tombstone(&txid_hex);
+            }
+            return Err(WalletManagerError::TransactionError(format!(
+                "Mempool rejected: {}",
+                e
+            )));
+        }
+
         tracing::info!("Transaction {} accepted to mempool", hex::encode(&txid[..8]));
-        
-        // Broadcast transaction to P2P network
+
+        // 5. Broadcast transaction to P2P network (journal is already durably persisted!)
         tracing::debug!("Broadcasting transaction {} to network", hex::encode(&txid[..8]));
         self.network.broadcast_transaction(&transaction);
         tracing::info!("Transaction {} broadcast to network", hex::encode(&txid[..8]));
-        
+
         // Store transaction in wallet history
-        self.storage.read()
+        self.storage
+            .read()
             .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
             .store_transaction(&txid, &transaction)
-            .ok(); // Don't fail if history storage fails
-        
+            .ok();
+
         // Mark input UTXOs as spent in memory and remove from disk storage
         for input in transaction.inputs() {
             let prev_txid = input.prev_tx_hash();
             let prev_vout = input.prev_output_index();
-            
+
             if let Err(e) = self.utxo_index.mark_spent(&prev_txid, prev_vout) {
                 tracing::warn!("Failed to mark UTXO as spent: {}", e);
             }
@@ -486,7 +760,7 @@ impl WalletManager {
                 let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
             }
         }
-        
+
         Ok(txid)
     }
     
