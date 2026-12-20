@@ -128,15 +128,15 @@ impl NovaUnit {
     /// Get the unit symbol
     pub fn symbol(&self) -> &'static str {
         match self {
-            NovaUnit::Nova => "NVA",
-            NovaUnit::MilliNova => "mNVA",
-            NovaUnit::MicroNova => "μNVA",
-            NovaUnit::NanoNova => "nNVA",
-            NovaUnit::PicoNova => "pNVA",
-            NovaUnit::FemtoNova => "fNVA",
-            NovaUnit::AttaNova => "aNVA",
-            NovaUnit::KiloNova => "kNVA",
-            NovaUnit::MegaNova => "MNVA",
+            NovaUnit::Nova => "SNV",
+            NovaUnit::MilliNova => "mSNV",
+            NovaUnit::MicroNova => "μSNV",
+            NovaUnit::NanoNova => "nSNV",
+            NovaUnit::PicoNova => "pSNV",
+            NovaUnit::FemtoNova => "fSNV",
+            NovaUnit::AttaNova => "aSNV",
+            NovaUnit::KiloNova => "kSNV",
+            NovaUnit::MegaNova => "MSNV",
         }
     }
 
@@ -167,14 +167,16 @@ impl FromStr for NovaUnit {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "nva" | "nova" => Ok(NovaUnit::Nova),
-            "millinova" | "mnva" | "mnova" => Ok(NovaUnit::MilliNova),
-            "micronova" | "μnva" | "unva" | "μnova" | "unova" => Ok(NovaUnit::MicroNova),
-            "nanonova" | "nnva" | "nnova" => Ok(NovaUnit::NanoNova),
-            "piconova" | "pnva" | "pnova" => Ok(NovaUnit::PicoNova),
-            "femtonova" | "fnva" | "fnova" => Ok(NovaUnit::FemtoNova),
-            "attonova" | "anva" | "anova" => Ok(NovaUnit::AttaNova),
-            "kilonova" | "knva" | "knova" => Ok(NovaUnit::KiloNova),
+            "snv" | "nva" | "nova" => Ok(NovaUnit::Nova),
+            "millinova" | "msnv" | "mnva" | "mnova" => Ok(NovaUnit::MilliNova),
+            "micronova" | "μsnv" | "usnv" | "μnva" | "unva" | "μnova" | "unova" => {
+                Ok(NovaUnit::MicroNova)
+            }
+            "nanonova" | "nsnv" | "nnva" | "nnova" => Ok(NovaUnit::NanoNova),
+            "piconova" | "psnv" | "pnva" | "pnova" => Ok(NovaUnit::PicoNova),
+            "femtonova" | "fsnv" | "fnva" | "fnova" => Ok(NovaUnit::FemtoNova),
+            "attonova" | "asnv" | "anva" | "anova" => Ok(NovaUnit::AttaNova),
+            "kilonova" | "ksnv" | "knva" | "knova" => Ok(NovaUnit::KiloNova),
             "meganova" => Ok(NovaUnit::MegaNova), // Use full name for mega to avoid confusion with milli
             _ => Err(UnitError::InvalidFormat(s.to_string())),
         }
@@ -303,16 +305,16 @@ impl fmt::Display for Amount {
         let nova_value = self.as_nova();
 
         if self.attonovas == 0 {
-            write!(f, "0 NVA")
+            write!(f, "0 SNV")
         } else if self.attonovas % ATTONOVAS_PER_NOVA == 0 {
-            // Whole number of NVA
-            write!(f, "{} NVA", self.attonovas / ATTONOVAS_PER_NOVA)
+            // Whole number of SNV
+            write!(f, "{} SNV", self.attonovas / ATTONOVAS_PER_NOVA)
         } else if nova_value >= 0.01 {
-            // For amounts >= 0.01 NVA, show 8 decimal places
-            write!(f, "{:.8} NVA", nova_value)
+            // For amounts >= 0.01 SNV, show 8 decimal places
+            write!(f, "{:.8} SNV", nova_value)
         } else {
             // For smaller amounts, show up to 18 decimal places
-            write!(f, "{:.18} NVA", nova_value)
+            write!(f, "{:.18} SNV", nova_value)
         }
     }
 }
@@ -428,30 +430,33 @@ mod tests {
     fn test_nova_unit_formatting() {
         let amount = Amount::from_nova(1.5);
 
-        assert_eq!(amount.format_with_unit(NovaUnit::Nova), "1.5 NVA");
-        assert_eq!(amount.format_with_unit(NovaUnit::MilliNova), "1500 mNVA");
+        assert_eq!(amount.format_with_unit(NovaUnit::Nova), "1.5 SNV");
+        assert_eq!(amount.format_with_unit(NovaUnit::MilliNova), "1500 mSNV");
         assert_eq!(
             amount.format_with_unit(NovaUnit::MicroNova),
-            "1500000 μNVA"
+            "1500000 μSNV"
         );
-        assert_eq!(amount.format_with_unit(NovaUnit::AttaNova), "1.5e18 aNVA");
+        assert_eq!(amount.format_with_unit(NovaUnit::AttaNova), "1.5e18 aSNV");
     }
 
     #[test]
     fn test_nova_unit_from_str() {
+        assert_eq!(NovaUnit::from_str("snv").unwrap(), NovaUnit::Nova);
+        assert_eq!(NovaUnit::from_str("SNV").unwrap(), NovaUnit::Nova);
         assert_eq!(NovaUnit::from_str("nva").unwrap(), NovaUnit::Nova);
-        assert_eq!(NovaUnit::from_str("NVA").unwrap(), NovaUnit::Nova);
         assert_eq!(NovaUnit::from_str("nova").unwrap(), NovaUnit::Nova);
         assert_eq!(NovaUnit::from_str("NOVA").unwrap(), NovaUnit::Nova);
         assert_eq!(
             NovaUnit::from_str("millinova").unwrap(),
             NovaUnit::MilliNova
         );
+        assert_eq!(NovaUnit::from_str("mSNV").unwrap(), NovaUnit::MilliNova);
         assert_eq!(NovaUnit::from_str("mNVA").unwrap(), NovaUnit::MilliNova);
         assert_eq!(NovaUnit::from_str("mNOVA").unwrap(), NovaUnit::MilliNova);
         assert_eq!(NovaUnit::from_str("meganova").unwrap(), NovaUnit::MegaNova);
-        assert_eq!(NovaUnit::from_str("MNVA").unwrap(), NovaUnit::MilliNova); // M/m prefix means milli- in SI
+        assert_eq!(NovaUnit::from_str("MSNV").unwrap(), NovaUnit::MilliNova); // M/m prefix means milli- in SI
         assert_eq!(NovaUnit::from_str("attonova").unwrap(), NovaUnit::AttaNova);
+        assert_eq!(NovaUnit::from_str("aSNV").unwrap(), NovaUnit::AttaNova);
         assert_eq!(NovaUnit::from_str("aNVA").unwrap(), NovaUnit::AttaNova);
         assert_eq!(NovaUnit::from_str("aNOVA").unwrap(), NovaUnit::AttaNova);
 
@@ -536,27 +541,27 @@ mod tests {
     #[test]
     fn test_display() {
         // Whole NVAs
-        assert_eq!(Amount::from_nova(1.0).to_string(), "1 NVA");
-        assert_eq!(Amount::from_nova(100.0).to_string(), "100 NVA");
+        assert_eq!(Amount::from_nova(1.0).to_string(), "1 SNV");
+        assert_eq!(Amount::from_nova(100.0).to_string(), "100 SNV");
 
         // Fractional NVAs (8 decimals for amounts >= 0.01)
-        assert_eq!(Amount::from_nova(1.5).to_string(), "1.50000000 NVA");
-        assert_eq!(Amount::from_nova(0.12345678).to_string(), "0.12345678 NVA");
+        assert_eq!(Amount::from_nova(1.5).to_string(), "1.50000000 SNV");
+        assert_eq!(Amount::from_nova(0.12345678).to_string(), "0.12345678 SNV");
 
         // Very small amounts (18 decimals)
         assert_eq!(
             Amount::from_nova(0.000000001).to_string(),
-            "0.000000001000000000 NVA"
+            "0.000000001000000000 SNV"
         );
         assert_eq!(
             Amount::from_unit(1.0, NovaUnit::AttaNova)
                 .unwrap()
                 .to_string(),
-            "0.000000000000000001 NVA"
+            "0.000000000000000001 SNV"
         );
 
         // Zero
-        assert_eq!(Amount::zero().to_string(), "0 NVA");
+        assert_eq!(Amount::zero().to_string(), "0 SNV");
 
         // Fee rates
         assert_eq!(

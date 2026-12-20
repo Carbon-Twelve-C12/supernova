@@ -1,4 +1,4 @@
-# Supernova (`NVA`): A Formally Verified, Post-Quantum, Carbon-Negative Proof-of-Work Layer-1
+# Supernova (`SNV`): A Formally Verified, Post-Quantum, Carbon-Negative Proof-of-Work Layer-1
 
 **Version:** 2.0 (Pre-Mainnet Technical Specification)  
 **Date:** December 2026  
@@ -12,13 +12,13 @@
 
 Modern digital stores of value face a converging, dual-horizon cryptographic crisis: **cryptographically relevant quantum computers (CRQCs)** running Shor's algorithm threaten every elliptic-curve signature scheme (`secp256k1`, `Ed25519`, `BLS12-381`, and custom extension-field curves), while **AI-accelerated mathematical cryptanalysis** has already demonstrated autonomous, machine-verified breakthroughs against structured module lattices (CIRG Statement #1, November 2026). Meanwhile, existing Proof-of-Work networks remain either cryptographically classical, vulnerable to protocol-level governance capture, or reliant on opaque off-chain energy narratives.
 
-**Supernova (`NVA`)** is a pure-Rust, Bitcoin-style **UTXO Proof-of-Work Layer-1 blockchain** engineered from genesis for multi-decade cryptographic conservatism, mathematical verifiability, and verifiable carbon-negative operation without distorting monetary issuance. Supernova integrates:
+**Supernova (`SNV`)** is a pure-Rust, Bitcoin-style **UTXO Proof-of-Work Layer-1 blockchain** engineered from genesis for multi-decade cryptographic conservatism, mathematical verifiability, and verifiable carbon-negative operation without distorting monetary issuance. Supernova integrates:
 
 1. **Finalized Pure-Rust NIST Post-Quantum Cryptography (FIPS 202 / 203 / 204 / 205):** `SHA3-512` Proof-of-Work, `ML-DSA-65` (`v0`) and `ML-DSA-87` (`v1`, NIST Level 5, module rank $k=8$) transaction signatures, **zero-lattice `SLH-DSA-SHAKE-256s` hash-only Cold Vaults (`v2`)**, deterministic 24-word BIP39 post-quantum HD wallets, and **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** P2P transport encryption over `libp2p 0.57`.
 2. **SegWit Witness Separation & Crypto-Agile Output Descriptors (`v0`–`v15`):** Distinct `txid`/`wtxid`, a 4:1 witness weight discount (`MAX_BLOCK_WEIGHT = 16,000,000 WU`), BIP-141-style coinbase witness commitments, and >97% per-transaction archival witness pruning (`prune_witnesses()`), achieving **13.7–18.4 sustained L1 TPS** (2.0×–2.6× Bitcoin L1) while keeping full validation runnable on consumer hardware.
 3. **Native `v3` Timelocked Recovery Vaults (`OP_VAULT`-Style Anti-Coercion & AI-Agent-Safe Custody):** Opt-in UTXO vaults pairing consensus-enforced timelocked `ML-DSA` hot spends with **0-block-delay offline `SLH-DSA-SHAKE-256s` emergency recovery sweeps** — protecting against hot-key theft, physical coercion, and compromised autonomous AI agents without weakening base UTXO finality.
-4. **Trustless 1-Click BTC → NVA Atomic Swaps & Post-Quantum Lightning:** A non-custodial SHA-256 HTLC Liquidity Router enabling Bitcoin holders to migrate directly into post-quantum `v2`/`v3` vaults with zero bridge custodians, alongside sub-second (`< 500 ms`) post-quantum Lightning payment channels (`10,000–100,000+ TPS`).
-5. **Fair-Launch Monetary Hard Cap & Zero-Tax Green Accountability:** Strict **42,000,000 NVA** maximum supply (`50 NVA` initial subsidy, halving every `420,000` blocks at a `150 s` cadence), **0% premine, 0% foundation reserve, and 0% mandatory protocol tax** (100% of block rewards go directly to miners), paired with bonded `ML-DSA` green oracle committees verifying voluntary Renewable Energy Certificates (RECs) and carbon-offset retirements.
+4. **Trustless 1-Click BTC → SNV Atomic Swaps & Post-Quantum Lightning:** A non-custodial SHA-256 HTLC Liquidity Router enabling Bitcoin holders to migrate directly into post-quantum `v2`/`v3` vaults with zero bridge custodians, alongside sub-second (`< 500 ms`) post-quantum Lightning payment channels (`10,000–100,000+ TPS`).
+5. **Fair-Launch Monetary Hard Cap & Zero-Tax Green Accountability:** Strict **42,000,000 SNV** maximum supply (`50 SNV` initial subsidy, halving every `420,000` blocks at a `150 s` cadence), **0% premine, 0% foundation reserve, and 0% mandatory protocol tax** (100% of block rewards go directly to miners), paired with bonded `ML-DSA` green oracle committees verifying voluntary Renewable Energy Certificates (RECs) and carbon-offset retirements.
 6. **40/40 Executable TLA+ Formal Verification, Panic-Free Rust (`ADR-0009`) & Agent Interoperability:** Machine-checked invariants across **85 cataloged state machines** via zero-Java `everystate` TLA+ models, broken-mutation proofs, and Rust execution conformance traces, complemented by deterministic reproducible release builds and a non-custodial Model Context Protocol server (`supernova-mcp`) for AI-agent chain inspection and node/miner operations.
 
 ---
@@ -53,7 +53,7 @@ Supernova launches strictly as a **100% Proof-of-Work fair launch**:
 - **Mandatory Protocol / Environmental Tax:** `0%` — **100% of every block subsidy and transaction fee accrues directly to the winning miner**.
 
 ### Canonical Emission Schedule
-Let $h \ge 0$ denote block height, $S_0 = 50 \times 10^8\text{ satoshis}$ (`50 NVA`, where $1\text{ NVA} = 10^8\text{ base units}$), and $H = 420{,}000\text{ blocks}$ ($\approx 2.0\text{ years}$ at $T_{\text{block}} = 150\text{ s}$). The exact block subsidy is:
+Let $h \ge 0$ denote block height, $S_0 = 50 \times 10^8\text{ satoshis}$ (`50 SNV`, where $1\text{ SNV} = 10^8\text{ base units}$), and $H = 420{,}000\text{ blocks}$ ($\approx 2.0\text{ years}$ at $T_{\text{block}} = 150\text{ s}$). The exact block subsidy is:
 
 $$
 R(h) = \begin{cases}
@@ -65,17 +65,17 @@ $$
 Summing across all halving epochs yields an exact asymptotic ceiling strictly bounded by:
 
 $$
-\sum_{h=0}^{\infty} R(h) \le H \cdot S_0 \sum_{e=0}^{63} 2^{-e} < 2 \cdot 420{,}000 \cdot 50\text{ NVA} = 42{,}000{,}000\text{ NVA}
+\sum_{h=0}^{\infty} R(h) \le H \cdot S_0 \sum_{e=0}^{63} 2^{-e} < 2 \cdot 420{,}000 \cdot 50\text{ SNV} = 42{,}000{,}000\text{ SNV}
 $$
 
 | Monetary Parameter | Value | Enforcement |
 |---|---|---|
-| Hard Supply Cap | **42,000,000 NVA** ($4.2 \times 10^{15}$ base units) | Checked integer math + `MonetarySupplyConservation.tla` (`HardCapNeverExceeded`) |
-| Initial Block Subsidy | **50 NVA** | `node/src/mining/coinbase.rs` |
+| Hard Supply Cap | **42,000,000 SNV** ($4.2 \times 10^{15}$ base units) | Checked integer math + `MonetarySupplyConservation.tla` (`HardCapNeverExceeded`) |
+| Initial Block Subsidy | **50 SNV** | `node/src/mining/coinbase.rs` |
 | Halving Interval | **420,000 blocks** (~2.0 years) | `supernova-core/src/types/units.rs` |
 | Target Block Time | **150 seconds** (2.5 minutes) | `supernova-core/src/consensus/difficulty.rs` |
 | Coinbase Maturity | **100 blocks** (~4.17 hours) | `MonetarySupplyConservation.tla` (`CoinbaseMaturityEnforced`) |
-| Non-Miner Issuance | **0 NVA** | `MonetarySupplyConservation.tla` (`ZeroNonMinerIssuance`) |
+| Non-Miner Issuance | **0 SNV** | `MonetarySupplyConservation.tla` (`ZeroNonMinerIssuance`) |
 
 All monetary arithmetic uses checked `u64`/`u128` operations with release-mode overflow guards and zero floating-point calculations in consensus paths.
 
@@ -155,14 +155,14 @@ Because `v3` vaults separate day-to-day operational spending from sovereign claw
 
 ---
 
-## 6. Trustless BTC → NVA Interoperability & Layer-2 Scaling
+## 6. Trustless BTC → SNV Interoperability & Layer-2 Scaling
 
-### 6.1 Trustless 1-Click BTC → NVA Atomic Swap Liquidity Router
-Centralized exchanges and multisig bridges are the single largest source of custody loss in crypto. Supernova ships a native **BTC → NVA Atomic Swap Liquidity Router** (`supernova-core/src/atomic_swap/liquidity_router.rs`, formally verified by `specs/AtomicSwapHTLC.tla`):
+### 6.1 Trustless 1-Click BTC → SNV Atomic Swap Liquidity Router
+Centralized exchanges and multisig bridges are the single largest source of custody loss in crypto. Supernova ships a native **BTC → SNV Atomic Swap Liquidity Router** (`supernova-core/src/atomic_swap/liquidity_router.rs`, formally verified by `specs/AtomicSwapHTLC.tla`):
 1. The Bitcoin holder generates a 32-byte secret preimage $S$ locally and computes $H = \text{SHA-256}(S)$ (natively compatible with Bitcoin `OP_SHA256` P2WSH HTLCs and Supernova HTLC scripts).
 2. The holder locks BTC into a Bitcoin HTLC paying a liquidity maker upon revealing $S$, with refund timelock $T_{\text{BTC}}$ (e.g., `144` BTC blocks $\approx 24\text{ h}$).
-3. The liquidity maker locks quoted NVA into a Supernova HTLC with the identical hashlock $H$ and **asymmetric shorter timelock** $T_{\text{NVA}} = T_{\text{BTC}} / 2$ (e.g., `288` NVA blocks $\approx 12\text{ h}$).
-4. The user claims NVA by revealing $S$ on Supernova — optionally sweeping funds **directly into a `v2` `SLH-DSA` Cold Vault or `v3` Recovery Vault** — which atomically allows the maker to claim the BTC HTLC. If the maker stalls, both sides refund cleanly after timeout with zero custodial risk.
+3. The liquidity maker locks quoted SNV into a Supernova HTLC with the identical hashlock $H$ and **asymmetric shorter timelock** $T_{\text{SNV}} = T_{\text{BTC}} / 2$ (e.g., `288` SNV blocks $\approx 12\text{ h}$).
+4. The user claims SNV by revealing $S$ on Supernova — optionally sweeping funds **directly into a `v2` `SLH-DSA` Cold Vault or `v3` Recovery Vault** — which atomically allows the maker to claim the BTC HTLC. If the maker stalls, both sides refund cleanly after timeout with zero custodial risk.
 
 ### 6.2 Post-Quantum Lightning Network
 For everyday retail payments and high-frequency micropayments, Supernova integrates a native **Post-Quantum Lightning Network** (`supernova-core/src/lightning/`, verified by `specs/LightningChannel.tla`):
@@ -204,7 +204,7 @@ Supernova catalogs **85 state machines** across core consensus, cryptography, Li
 Both `supernova-core` and `supernova-node` strictly deny `clippy::unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo`, and `unimplemented` outside tests — preventing remote crash-DoS vulnerabilities from malformed network frames or blocks. Release binaries follow [`docs/REPRODUCIBLE_BUILDS.md`](./REPRODUCIBLE_BUILDS.md) so any independent operator can verify SHA-256 equivalence against source.
 
 ### 8.3 Non-Custodial Model Context Protocol Server (`supernova-mcp`)
-Supernova ships an official non-custodial MCP server (`mcp/`, `@supernova/mcp-server`) exposing **12 read-only, annotated, schema-validated tools**, **3 resources**, and **3 guided workflow prompts** over both local `stdio` and optional stateless `Streamable HTTP`. AI assistants can inspect live chain state, decode `v3` Recovery Vault timelocks, plan BTC → NVA swaps, audit `specs/registry.json`, and generate hardened `node.toml`/`miner.toml` configs with **zero access to private keys or signing RPCs**.
+Supernova ships an official non-custodial MCP server (`mcp/`, `@supernova/mcp-server`) exposing **12 read-only, annotated, schema-validated tools**, **3 resources**, and **3 guided workflow prompts** over both local `stdio` and optional stateless `Streamable HTTP`. AI assistants can inspect live chain state, decode `v3` Recovery Vault timelocks, plan BTC → SNV swaps, audit `specs/registry.json`, and generate hardened `node.toml`/`miner.toml` configs with **zero access to private keys or signing RPCs**.
 
 ---
 
@@ -223,7 +223,7 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 
 ### Cross-Chain Positioning Summary
 
-| Metric | **Supernova (`NVA`)** | **Bitcoin (`BTC`)** | **Ethereum (`ETH`)** | **Solana (`SOL`)** | **Quantus (`QTC`)** | **Nockchain (`NOCK`)** |
+| Metric | **Supernova (`SNV`)** | **Bitcoin (`BTC`)** | **Ethereum (`ETH`)** | **Solana (`SOL`)** | **Quantus (`QTC`)** | **Nockchain (`NOCK`)** |
 |---|---|---|---|---|---|---|
 | **Consensus & State** | Pure Rust PoW (SHA3-512) · UTXO | PoW (SHA-256) · UTXO | PoS · Account | PoS + PoH · Account | Substrate PoW (Poseidon2) · Account | ZK-PoW (Tip5 STARK) · eUTXO |
 | **Sustained L1 TPS** | **13.7–18.4 TPS** (`v1`/`v0`) | ~4–7 TPS | ~15–30 TPS | ~800–1,500 non-vote | ~430 TPS (Plonky2 test) | Modest (~5–20 TPS) |

@@ -1,5 +1,5 @@
 ###############################################################################
-# Supernova (NVA) Exchange Custody Image — Production Default Features ONLY
+# Supernova (SNV) Exchange Custody Image — Production Default Features ONLY
 # - Compiles supernova-node, supernova-cli, wallet (PQ BIP39), and quantum_validation
 # - Never enables --all-features or --features testnet (zero faucet/mock routes)
 # - Runs NIST FIPS 203/204/205 quantum_validation self-check at build time

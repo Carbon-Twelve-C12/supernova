@@ -1,4 +1,4 @@
-# Supernova (NVA) Exchange Integration — Production Mainnet Node Config
+# Supernova (SNV) Exchange Integration — Production Mainnet Node Config
 # Replace REPLACE_WITH_STRONG_RANDOM_API_KEY and mainnet seed peers at Jan 3 genesis.
 # Production invariants enforced by NodeConfig::validate():
 #   - node.enable_lightning MUST be false in v1.0

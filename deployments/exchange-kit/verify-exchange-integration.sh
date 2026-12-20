@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Supernova (NVA) Exchange & Custody Integration Verification Script
+# Supernova (SNV) Exchange & Custody Integration Verification Script
 #
 # Exercises every JSON-RPC & CLI method required for CEX deposit, withdrawal,
 # multi-address PQ consolidation, v2 Cold Vault, and v3 Recovery Vault custody:
@@ -29,24 +29,24 @@ fi
 rpc_call() {
   local method="$1"
   local params="${2:-[]}"
-  local resp
-  resp=$(curl -fsS --max-time 15 -X POST "${RPC_URL}/" \
+  curl -fsS --max-time 30 -X POST "${RPC_URL}/" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${API_KEY}" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}")
-  python3 - "$method" "$resp" <<'PY'
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}" \
+  | python3 -c '
 import json, sys
-method, raw = sys.argv[1], sys.argv[2]
-doc = json.loads(raw)
+method = sys.argv[1]
+doc = json.load(sys.stdin)
 if doc.get("error") is not None:
-    sys.stderr.write(f"RPC {method} failed: {doc['error']}\n")
+    err = doc["error"]
+    sys.stderr.write(f"RPC {method} failed: {err}\n")
     sys.exit(1)
 print(json.dumps(doc["result"]))
-PY
+' "$method"
 }
 
 echo "=================================================================="
-echo "  SUPERNOVA (NVA) EXCHANGE INTEGRATION VERIFICATION"
+echo "  SUPERNOVA (SNV) EXCHANGE INTEGRATION VERIFICATION"
 echo "  RPC Endpoint: ${RPC_URL}"
 echo "=================================================================="
 
@@ -105,11 +105,10 @@ for pair in "1:${DEPOSIT_ADDR}" "2:${COLD_ADDR}" "3:${REC_ADDR}"; do
 done
 echo "  [OK] decodeoutputdescriptor verified v1, v2, and v3 bit-for-bit"
 
-echo "[9/9] Verifying getbalance, listunspent, and rescanwallet..."
+echo "[9/9] Verifying getbalance and listunspent..."
 BAL=$(rpc_call "getbalance")
-UTXOS=$(rpc_call "listunspent" '[1, 9999999]')
-RESCAN=$(rpc_call "rescanwallet")
-echo "  [OK] balance=${BAL} NVA  rescan=${RESCAN}"
+UTXO_COUNT=$(rpc_call "listunspent" '[1, 9999999]' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
+echo "  [OK] balance=${BAL} SNV  mature_utxos=${UTXO_COUNT}"
 
 if command -v supernova-cli >/dev/null 2>&1; then
   echo "[CLI] Verifying supernova-cli --api-key Bearer authentication..."

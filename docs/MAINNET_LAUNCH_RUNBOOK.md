@@ -1,6 +1,6 @@
 # Supernova Mainnet Launch Runbook (`v1.0.0`)
 
-This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 NVA` cap, `50 NVA` initial subsidy, `420,000`-block halving) across all three repositories:
+This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 SNV` cap, `50 SNV` initial subsidy, `420,000`-block halving) across all three repositories:
 
 1. `supernova` (Rust L1 node, miner, wallet, CLI)
 2. `supernova-indexer` (PostgreSQL + Express network indexer)

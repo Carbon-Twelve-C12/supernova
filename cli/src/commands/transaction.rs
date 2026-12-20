@@ -28,16 +28,16 @@ pub async fn send(config: &Config, to: String, amount: f64) -> Result<()> {
     println!("\n{}", "Transaction Details".bold().yellow());
     println!("{}", "=".repeat(50));
     println!("To: {}", to.cyan());
-    println!("Amount: {} NVA", format!("{:.8}", amount).yellow());
+    println!("Amount: {} SNV", format!("{:.8}", amount).yellow());
 
     // Query node for live fee rate estimate (falls back to mempool minimum / default)
     let estimated_fee = client.estimate_smart_fee(6).await.unwrap_or(0.0001);
     println!(
-        "Estimated Fee: {} NVA",
+        "Estimated Fee: {} SNV",
         format!("{:.8}", estimated_fee).yellow()
     );
     println!(
-        "Total: {} NVA",
+        "Total: {} SNV",
         format!("{:.8}", amount + estimated_fee).yellow().bold()
     );
 

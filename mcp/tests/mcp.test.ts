@@ -75,8 +75,8 @@ describe('Supernova output descriptors & v3 Recovery Vault math', () => {
   });
 });
 
-describe('BTC -> NVA atomic swap planner', () => {
-  it('enforces asymmetric timelocks and computes net NVA output', () => {
+describe('BTC -> SNV atomic swap planner', () => {
+  it('enforces asymmetric timelocks and computes net SNV output', () => {
     const plan = planBtcToNovaAtomicSwap({
       btcAmount: 1,
       novaPerBtcRate: 1000,
@@ -470,7 +470,7 @@ describe('Stateless Streamable HTTP transport (2026-07-28 spec)', () => {
       const rpcJson = (await callRes.json()) as {
         result: { structuredContent: { ticker: string; monetary: { maxSupplyNova: number } } };
       };
-      assert.equal(rpcJson.result.structuredContent.ticker, 'NVA');
+      assert.equal(rpcJson.result.structuredContent.ticker, 'SNV');
       assert.equal(rpcJson.result.structuredContent.monetary.maxSupplyNova, 42_000_000);
       // Blocks untrusted Host headers (DNS-rebinding defense) without crashing
       const badHostStatus = await new Promise<number>((resolve, reject) => {

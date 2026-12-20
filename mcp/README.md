@@ -1,6 +1,6 @@
 # Supernova MCP Server (`@supernova/mcp-server`)
 
-A **non-custodial** [Model Context Protocol (MCP `2026-07-28`)](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro) server that lets AI assistants (Antigravity, Claude Code, Claude Desktop, Cursor, and custom agent runtimes) inspect live Supernova blockchain data, decode post-quantum witness programs, analyze `v3` Timelocked Recovery Vaults, plan trustless BTC → NVA atomic swaps, check formal verification proofs, and generate hardened node/miner configurations.
+A **non-custodial** [Model Context Protocol (MCP `2026-07-28`)](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro) server that lets AI assistants (Antigravity, Claude Code, Claude Desktop, Cursor, and custom agent runtimes) inspect live Supernova blockchain data, decode post-quantum witness programs, analyze `v3` Timelocked Recovery Vaults, plan trustless BTC → SNV atomic swaps, check formal verification proofs, and generate hardened node/miner configurations.
 
 ---
 
@@ -78,7 +78,7 @@ Endpoints:
 | `get_transaction` | Fetch transaction by `txid` and decode all `v0`–`v15` output descriptors |
 | `get_address_info` | Query Bech32m `nova1...`/`tnova1...` address balance and UTXOs |
 | `inspect_recovery_vault` | Decode a 38-byte `v3` Recovery Vault script and check `HotTimelockedSpend` vs `RecoverySweep` eligibility |
-| `quote_btc_to_nova_swap` | Deterministic trustless BTC → NVA SHA-256 HTLC swap planner with asymmetric timelocks |
+| `quote_btc_to_nova_swap` | Deterministic trustless BTC → SNV SHA-256 HTLC swap planner with asymmetric timelocks |
 | `get_network_health` | P2P peer count, node sync status, and multi-node indexer health |
 | `check_miner_readiness` | Inspect local CPU/RAM/OS and local node RPC readiness for mining |
 | `generate_node_config` | Generate a validated `node.toml` (Hybrid PQ P2P, optional SegWit witness pruning, localhost RPC) |
@@ -95,4 +95,4 @@ Endpoints:
 
 - `setup_supernova_miner` — Guided local hardware check + hardened `node.toml` & non-custodial `miner.toml` setup
 - `audit_recovery_vault` — Live `v3` Timelocked Recovery Vault timelock & recovery sweep audit
-- `plan_btc_to_nova_migration` — Trustless 1-Click BTC → NVA HTLC atomic swap planning workflow
+- `plan_btc_to_nova_migration` — Trustless 1-Click BTC → SNV HTLC atomic swap planning workflow

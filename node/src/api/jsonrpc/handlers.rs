@@ -151,7 +151,7 @@ async fn get_info(
             "size": mempool_size,
             "bytes": mempool_bytes,
             "usage": mempool_usage,
-            "minfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
+            "minfee": min_fee_rate as f64 / 100000000.0, // Convert to SNV/kB
         },
         "time": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -904,8 +904,8 @@ async fn get_mempool_info(
                 data: None,
             })?
             .mempool.max_size, // Already in bytes
-        "mempoolminfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
-        "minrelaytxfee": min_fee_rate as f64 / 100000000.0, // Convert to NVA/kB
+        "mempoolminfee": min_fee_rate as f64 / 100000000.0, // Convert to SNV/kB
+        "minrelaytxfee": min_fee_rate as f64 / 100000000.0, // Convert to SNV/kB
     }))
 }
 
@@ -999,8 +999,8 @@ async fn get_network_info(
                 "proxy_randomize_credentials": false
             }
         ],
-        "relayfee": 0.00001000, // Minimum relay fee in NVA/kB
-        "incrementalfee": 0.00001000, // Incremental fee in NVA/kB
+        "relayfee": 0.00001000, // Minimum relay fee in SNV/kB
+        "incrementalfee": 0.00001000, // Incremental fee in SNV/kB
         "localaddresses": [],
         "warnings": ""
     }))
@@ -2382,7 +2382,7 @@ async fn list_unspent(
     Ok(Value::Array(utxos_json))
 }
 
-/// Send NVA to an address
+/// Send SNV to an address
 async fn send_to_address(
     params: Value,
     node: web::Data<Arc<ApiFacade>>,
@@ -2440,11 +2440,11 @@ fn send_to_address_internal(
             data: None,
         })?;
 
-    // Validate finite positive amount within the 42,000,000 NVA hard supply cap (W3-07)
+    // Validate finite positive amount within the 42,000,000 SNV hard supply cap (W3-07)
     if !amount_nova.is_finite() || amount_nova <= 0.0 || amount_nova > 42_000_000.0 {
         return Err(JsonRpcError {
             code: -3, // Invalid amount
-            message: "Amount must be a finite positive value within the 42,000,000 NVA cap".to_string(),
+            message: "Amount must be a finite positive value within the 42,000,000 SNV cap".to_string(),
             data: None,
         });
     }
@@ -2496,7 +2496,7 @@ fn send_to_address_internal(
         return Err(JsonRpcError {
             code: -6, // Insufficient funds
             message: format!(
-                "Insufficient funds: need {} NVA (amount + fee), have {} NVA",
+                "Insufficient funds: need {} SNV (amount + fee), have {} SNV",
                 total_needed as f64 / 100_000_000.0,
                 balance as f64 / 100_000_000.0
             ),
@@ -2582,7 +2582,7 @@ fn send_to_address_internal(
         })?;
 
     tracing::info!(
-        "Sent transaction {} ({} NVA to {}){}",
+        "Sent transaction {} ({} SNV to {}){}",
         hex::encode(&txid[..8]),
         amount_nova,
         address_str,
@@ -2807,7 +2807,7 @@ async fn rescan_wallet(
     let utxo_count = wallet.list_unspent(0, u64::MAX, None).map(|u| u.len()).unwrap_or(0);
     Ok(json!({
         "rescanned": true,
-        "balance_nva": balance_atomic as f64 / 100_000_000.0,
+        "balance_snv": balance_atomic as f64 / 100_000_000.0,
         "utxo_count": utxo_count,
     }))
 }
@@ -2901,7 +2901,7 @@ async fn request_faucet(
             return Err(JsonRpcError {
                 code: -6,
                 message: format!(
-                    "Faucet wallet has insufficient mature balance ({} NVA available, {} NVA needed)",
+                    "Faucet wallet has insufficient mature balance ({} SNV available, {} SNV needed)",
                     balance as f64 / 100_000_000.0,
                     total_needed as f64 / 100_000_000.0
                 ),

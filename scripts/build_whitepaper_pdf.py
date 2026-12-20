@@ -371,7 +371,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 </div>
 
 <div class="abstract">
-  <p><strong>Abstract.</strong> A long-horizon electronic store of value cannot rely indefinitely on elliptic-curve digital signatures, which fall in polynomial time to quantum computers running Shor&rsquo;s algorithm, nor should it stake multi-decade custody on a single structured algebraic assumption. We present Supernova (<code>NVA</code>), a pure-Rust UTXO Proof-of-Work network engineered from genesis with finalized NIST post-quantum cryptography (FIPS 202, 203, 204, and 205). Transactions separate post-quantum witnesses from non-witness transaction identifiers under a 4:1 witness weight discount, enabling sustained base-layer throughput of 13.7&ndash;18.4 transactions per second while permitting full nodes to prune over 97% of historical witness bytes after verification. Versioned output descriptors (<code>v0</code>&ndash;<code>v15</code>) combine lattice-based <code>ML-DSA-87</code> hot spending with hash-only, zero-lattice <code>SLH-DSA-SHAKE-256s</code> cold vaults and consensus-enforced <code>v3</code> timelocked recovery vaults. Supply is strictly capped at 42,000,000 NVA distributed solely through SHA3-512 Proof-of-Work with zero premine and zero mandatory protocol tax, complemented by trustless Bitcoin-to-Supernova atomic swaps, post-quantum payment channels, voluntary verifiable clean-energy accounting, and executable TLA+ state-machine proofs.</p>
+  <p><strong>Abstract.</strong> A long-horizon electronic store of value cannot rely indefinitely on elliptic-curve digital signatures, which fall in polynomial time to quantum computers running Shor&rsquo;s algorithm, nor should it stake multi-decade custody on a single structured algebraic assumption. We present Supernova (<code>SNV</code>), a pure-Rust UTXO Proof-of-Work network engineered from genesis with finalized NIST post-quantum cryptography (FIPS 202, 203, 204, and 205). Transactions separate post-quantum witnesses from non-witness transaction identifiers under a 4:1 witness weight discount, enabling sustained base-layer throughput of 13.7&ndash;18.4 transactions per second while permitting full nodes to prune over 97% of historical witness bytes after verification. Versioned output descriptors (<code>v0</code>&ndash;<code>v15</code>) combine lattice-based <code>ML-DSA-87</code> hot spending with hash-only, zero-lattice <code>SLH-DSA-SHAKE-256s</code> cold vaults and consensus-enforced <code>v3</code> timelocked recovery vaults. Supply is strictly capped at 42,000,000 SNV distributed solely through SHA3-512 Proof-of-Work with zero premine and zero mandatory protocol tax, complemented by trustless Bitcoin-to-Supernova atomic swaps, post-quantum payment channels, voluntary verifiable clean-energy accounting, and executable TLA+ state-machine proofs.</p>
 </div>
 
 <h2>1. Introduction</h2>
@@ -577,7 +577,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 <h2>6. Incentive and Supply Conservation</h2>
 <p>Every coin enters circulation exclusively through open Proof-of-Work mining. The genesis block coinbase is unspendable, there is zero premine, zero foundation or investor allocation, and zero mandatory protocol tax: 100% of every block subsidy and transaction fee accrues directly to the block miner.</p>
 
-<p>Let <span class="math-inline"><span class="math-var">h</span> &ge; 0</span> denote block height, <span class="math-inline"><span class="math-var">S</span><sub>0</sub> = 50 &times; 10<sup>8</sup></span> base units (50 NVA, where <span class="math-inline">1 NVA = 10<sup>8</sup></span> base units), and <span class="math-inline"><span class="math-var">H</span> = 420,000</span> blocks (&approx;2.0 years at <span class="math-inline"><span class="math-var">T</span><sub>block</sub> = 150 s</span>). The consensus block subsidy is:</p>
+<p>Let <span class="math-inline"><span class="math-var">h</span> &ge; 0</span> denote block height, <span class="math-inline"><span class="math-var">S</span><sub>0</sub> = 50 &times; 10<sup>8</sup></span> base units (50 SNV, where <span class="math-inline">1 SNV = 10<sup>8</sup></span> base units), and <span class="math-inline"><span class="math-var">H</span> = 420,000</span> blocks (&approx;2.0 years at <span class="math-inline"><span class="math-var">T</span><sub>block</sub> = 150 s</span>). The consensus block subsidy is:</p>
 
 <div class="math-display">
   <span class="math-inline"><span class="math-var">R</span>(<span class="math-var">h</span>) =</span>
@@ -614,7 +614,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
     <span class="sigma">&sum;</span>
     <span class="lim-bot"><span class="math-var">e</span>=0</span>
   </span>
-  <span>2<sup>&minus;<span class="math-var">e</span></sup> &lt; 2 &middot; 420,000 &middot; 50 NVA = 42,000,000 NVA</span>
+  <span>2<sup>&minus;<span class="math-var">e</span></sup> &lt; 2 &middot; 420,000 &middot; 50 SNV = 42,000,000 SNV</span>
   <span class="eq-num">(3)</span>
 </div>
 
@@ -629,12 +629,12 @@ HTML_CONTENT = r"""<!DOCTYPE html>
   <tbody>
     <tr>
       <td>Maximum Supply Cap</td>
-      <td>42,000,000 NVA (4.2 &times; 10<sup>15</sup> units)</td>
+      <td>42,000,000 SNV (4.2 &times; 10<sup>15</sup> units)</td>
       <td>Checked <code>u64</code>/<code>u128</code> math + <code>MonetarySupplyConservation.tla</code></td>
     </tr>
     <tr>
       <td>Initial Block Subsidy</td>
-      <td>50 NVA</td>
+      <td>50 SNV</td>
       <td>Coinbase validation (<code>coinbase.rs</code>)</td>
     </tr>
     <tr>
@@ -654,7 +654,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
     </tr>
     <tr>
       <td>Non-Miner / Tax Issuance</td>
-      <td>0 NVA (0% premine, 0% tax)</td>
+      <td>0 SNV (0% premine, 0% tax)</td>
       <td><code>ZeroNonMinerIssuance</code> invariant</td>
     </tr>
   </tbody>
@@ -719,7 +719,7 @@ vault_commitment = SHA3-512("supernova-vault-v3" || SHA3-512(hot_pk)[..32] || SH
 </figure>
 
 <h2>8. Cross-Chain Atomic Swaps and Payment Channels</h2>
-<p>To eliminate custodial bridge risk when migrating from Bitcoin to post-quantum custody, Supernova implements a SHA-256 Hash Time-Locked Contract (HTLC) Liquidity Router natively compatible with Bitcoin <code>OP_SHA256</code> P2WSH scripts. The Bitcoin holder generates a 32-byte secret preimage <span class="math-var">S</span> locally, computes <span class="math-inline"><span class="math-var">H</span> = SHA-256(<span class="math-var">S</span>)</span>, and locks BTC under hashlock <span class="math-var">H</span> with refund timelock <span class="math-inline"><span class="math-var">T</span><sub>BTC</sub></span> (e.g., 144 Bitcoin blocks, &approx;24 hours). A liquidity maker locks quoted NVA under identical hashlock <span class="math-var">H</span> with an asymmetric shorter timelock <span class="math-inline"><span class="math-var">T</span><sub>NVA</sub> = <span class="math-var">T</span><sub>BTC</sub> / 2</span> (e.g., 288 Supernova blocks, &approx;12 hours). Claiming NVA reveals <span class="math-var">S</span> on-chain&mdash;optionally settling directly into a <code>v2</code> cold vault or <code>v3</code> recovery vault&mdash;enabling the maker to atomically claim BTC. If either party stalls, both legs refund cleanly after timeout.</p>
+<p>To eliminate custodial bridge risk when migrating from Bitcoin to post-quantum custody, Supernova implements a SHA-256 Hash Time-Locked Contract (HTLC) Liquidity Router natively compatible with Bitcoin <code>OP_SHA256</code> P2WSH scripts. The Bitcoin holder generates a 32-byte secret preimage <span class="math-var">S</span> locally, computes <span class="math-inline"><span class="math-var">H</span> = SHA-256(<span class="math-var">S</span>)</span>, and locks BTC under hashlock <span class="math-var">H</span> with refund timelock <span class="math-inline"><span class="math-var">T</span><sub>BTC</sub></span> (e.g., 144 Bitcoin blocks, &approx;24 hours). A liquidity maker locks quoted SNV under identical hashlock <span class="math-var">H</span> with an asymmetric shorter timelock <span class="math-inline"><span class="math-var">T</span><sub>SNV</sub> = <span class="math-var">T</span><sub>BTC</sub> / 2</span> (e.g., 288 Supernova blocks, &approx;12 hours). Claiming SNV reveals <span class="math-var">S</span> on-chain&mdash;optionally settling directly into a <code>v2</code> cold vault or <code>v3</code> recovery vault&mdash;enabling the maker to atomically claim BTC. If either party stalls, both legs refund cleanly after timeout.</p>
 
 <figure>
   <svg width="590" height="128" viewBox="0 0 590 128" xmlns="http://www.w3.org/2000/svg">
@@ -747,17 +747,17 @@ vault_commitment = SHA3-512("supernova-vault-v3" || SHA3-512(hot_pk)[..32] || SH
 
     <!-- Step 2 -->
     <line x1="518" y1="70" x2="299" y2="70" stroke="#000000" stroke-width="1" marker-end="url(#arr4)" />
-    <text x="408" y="66" font-family="Courier New, monospace" font-size="8" text-anchor="middle">2. Lock NVA (H, T_NOVA=T_BTC/2)</text>
+    <text x="408" y="66" font-family="Courier New, monospace" font-size="8" text-anchor="middle">2. Lock SNV (H, T_NOVA=T_BTC/2)</text>
 
     <!-- Step 3 -->
     <line x1="295" y1="92" x2="76" y2="92" stroke="#000000" stroke-width="1.1" marker-end="url(#arr4)" />
-    <text x="182" y="88" font-family="Courier New, monospace" font-size="8" text-anchor="middle">3. Reveal S &rarr; Claim NVA (v2/v3)</text>
+    <text x="182" y="88" font-family="Courier New, monospace" font-size="8" text-anchor="middle">3. Reveal S &rarr; Claim SNV (v2/v3)</text>
 
     <!-- Step 4 -->
     <line x1="295" y1="114" x2="514" y2="114" stroke="#000000" stroke-width="1.1" marker-end="url(#arr4)" />
     <text x="408" y="110" font-family="Courier New, monospace" font-size="8" text-anchor="middle">4. Use revealed S &rarr; Claim BTC</text>
   </svg>
-  <figcaption><strong>Figure 4.</strong> Non-custodial cross-chain BTC &rarr; NVA SHA-256 HTLC atomic swap with asymmetric refund timelocks.</figcaption>
+  <figcaption><strong>Figure 4.</strong> Non-custodial cross-chain BTC &rarr; SNV SHA-256 HTLC atomic swap with asymmetric refund timelocks.</figcaption>
 </figure>
 
 <p>For high-frequency retail payments, Supernova integrates a native Post-Quantum Lightning Network built atop malleability-free SegWit UTXOs, supporting bi-directional channels, post-quantum HTLCs, onion-routed multi-hop forwarding, and watchtower breach remediation with sub-500 ms settlement and horizontal capacity exceeding 10,000&ndash;100,000+ TPS.</p>
@@ -893,7 +893,7 @@ vault_commitment = SHA3-512("supernova-vault-v3" || SHA3-512(hot_pk)[..32] || SH
   <thead>
     <tr>
       <th>Dimension</th>
-      <th>Supernova (NVA)</th>
+      <th>Supernova (SNV)</th>
       <th>Bitcoin (BTC)</th>
       <th>Ethereum (ETH)</th>
       <th>Quantus (QTC)</th>

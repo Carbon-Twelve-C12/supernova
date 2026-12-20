@@ -1,4 +1,4 @@
-# Supernova (`NVA`)
+# Supernova (`SNV`)
 
 **Quantum-Resistant, Verifiably Green Proof-of-Work Blockchain**
 
@@ -15,15 +15,15 @@
 
 ---
 
-Supernova (`NVA`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain written in Rust. It replaces classical elliptic-curve cryptography at the consensus layer with finalized **NIST post-quantum standards (FIPS 203/204/205)**, combines **SHA3-512 Proof-of-Work** with voluntary **REC/GO verifiable green-mining provenance**, and backs critical protocol state machines with executable **TLA+ formal verification (`everystate`)**.
+Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain written in Rust. It replaces classical elliptic-curve cryptography at the consensus layer with finalized **NIST post-quantum standards (FIPS 203/204/205)**, combines **SHA3-512 Proof-of-Work** with voluntary **REC/GO verifiable green-mining provenance**, and backs critical protocol state machines with executable **TLA+ formal verification (`everystate`)**.
 
 ## Fair Launch & Monetary Policy
 
 | Parameter | Specification |
 |---|---|
-| **Ticker** | `NVA` (`tNVA` on testnet) |
-| **Hard Supply Cap** | `42,000,000 NVA` (`1 NVA = 100,000,000` atomic units) |
-| **Initial Block Subsidy** | `50 NVA` per block |
+| **Ticker** | `SNV` (`tSNV` on testnet) |
+| **Hard Supply Cap** | `42,000,000 SNV` (`1 SNV = 100,000,000` atomic units) |
+| **Initial Block Subsidy** | `50 SNV` per block |
 | **Halving Interval** | Every `420,000` blocks (~2 years at `150s` target block time) |
 | **Difficulty Retarget** | Deterministic 512-bit integer arithmetic every `2,016` blocks (4× clamp, BIP-113 MTP, BIP-94 time-warp guard) |
 | **Coinbase Maturity** | `100` blocks |
@@ -62,21 +62,20 @@ Additional L1 primitives:
 
 ---
 
-## Honest `v1.0` Mainnet vs `v1.1` Roadmap Status
+## Protocol Status
 
-We publish exact subsystem status without marketing inflation:
+Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protocol, wallet custody suite, mining stack, and formal verification harness, with Layer-2 and transport upgrades staged for `v1.1`:
 
-| Subsystem | `v1.0` Mainnet Status | Notes |
+| Component | Release | Scope |
 |---|---|---|
-| **L1 Consensus, SHA3-512 PoW & Atomic Reorgs** | **Ready** | 512-bit integer retarget, 256-bit `Work`, `O(1)` persisted chain-work, atomic multi-tree sled reorgs |
-| **NIST FIPS 204/205 Signatures & `v0`–`v3` Vaults** | **Ready** | Verified by `quantum_validation`; fail-closed authoritative heights; mempool 0-delay `RecoverySweep` RBF |
-| **P2P Networking & Multi-Batch IBD** | **Ready** | Live-verified `0 → 4,752` blocks in `<10s` over libp2p TCP across EU nodes; libp2p Noise XX + PQ-authenticated peer handshake |
-| **PQ BIP39 HD `wallet`, `supernova-cli` & `supernova-miner`** | **Ready** | Multi-address PQ consolidation, Argon2id/AES-256-GCM storage, Bearer API-key RPC auth, `v2`/`v3` vault CLI & RPC |
-| **Public Indexer & `@supernova/mcp-server`** | **Ready** | Live at `https://indexer.supernovanetwork.xyz`; 12 annotated read-only MCP tools (`10/10` tests passing) |
-| **FlyClient / `HeaderMmr` Verifier** | **Library Verified (`v1.1` Soft-Fork)** | Fiat-Shamir work-weighted verifier + consensus `Sha256` SPV Merkle parity verified in `supernova-core`; header commitment activates via soft-fork |
-| **Hybrid PQ P2P Stream Encryption (`ML-KEM-1024`)** | **`v1.1` Upgrade** | `v1.0` runs classical libp2p Noise XX + PQ peer handshake; full `HybridPqSession` wire payload encryption & synchronized `rekey()` ships in `v1.1` |
-| **Lightning Network L2** | **Hard-Gated Off in `v1.0` (`v1.1`)** | `enable_lightning = false` default; `NodeConfig::validate()` refuses `Production && enable_lightning = true` until dedicated L2 audit |
-| **Testnet Faucet Routes** | **Compile-Gated Out of Mainnet** | `/api/v1/faucet/*`, `requestfaucet`, `generate`, and `addtestutxo` require `--features testnet` and are stripped from production binaries |
+| **L1 Consensus & SHA3-512 PoW** | `v1.0` | 512-bit integer difficulty retargeting, 256-bit `Work`, `O(1)` persisted chain-work, atomic multi-tree sled reorgs |
+| **Post-Quantum Signatures & `v0`–`v3` Vaults** | `v1.0` | Finalized NIST FIPS 204 (ML-DSA-65/87) & FIPS 205 (SLH-DSA-256s), SegWit v2 witnesses, fail-closed `v3` Recovery Vaults with atomic 0-delay RBF sweep |
+| **P2P Networking & Header-First IBD** | `v1.0` | libp2p Noise XX transport with PQ-authenticated peer handshake, multi-batch header/block sync, and per-peer DoS rate limiting |
+| **Wallet, CLI & Solo Mining** | `v1.0` | Deterministic 24-word BIP39 PQ HD `wallet` (Argon2id + AES-256-GCM), multi-address `SNIG` consolidation, Bearer-authenticated `supernova-cli`, native SHA3-512 `supernova-miner` |
+| **Indexer, Explorer & MCP Server** | `v1.0` | Live EU testnet cluster, PostgreSQL indexer (`indexer.supernovanetwork.xyz`), block explorer, and `@supernova/mcp-server` |
+| **FlyClient / `HeaderMmr` Light Client** | `v1.1` | Weighted `HeaderMmr` and Fiat-Shamir verifier complete in `supernova-core`; on-chain header commitment scheduled via soft fork |
+| **Hybrid PQ P2P Stream Encryption** | `v1.1` | Full `ML-KEM-1024 + X25519` wire-stream payload encryption and synchronized rekeying built on top of the `v1.0` PQ peer handshake |
+| **Post-Quantum Lightning Network** | `v1.1` | Channel state machine formally verified in `specs/LightningChannel.tla`; L2 activation follows dedicated post-mainnet audit |
 
 ---
 
@@ -160,7 +159,6 @@ supernova/
 
 - **Node Operator Guide:** [docs/RUNNING_A_NODE.md](docs/RUNNING_A_NODE.md)
 - **Verifiable Green Mining & REC/GO Guide:** [docs/ENVIRONMENTAL_FEATURES.md](docs/ENVIRONMENTAL_FEATURES.md)
-- **Exchange & Distribution Integration Plan:** [docs/DISTRIBUTION_AND_LISTING_PLAN.md](docs/DISTRIBUTION_AND_LISTING_PLAN.md)
 - **Exchange & Custody Docker Kit:** [deployments/exchange-kit/README.md](deployments/exchange-kit/README.md)
 - **Engineering & Formal Verification Guide:** [AGENTS.md](AGENTS.md)
 - **Security Policy & Responsible Disclosure:** [SECURITY.md](SECURITY.md)

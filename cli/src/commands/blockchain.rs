@@ -164,7 +164,7 @@ pub async fn mempool(config: &Config) -> Result<()> {
             ]));
             table.add_row(Row::new(vec![
                 Cell::new("Min Fee Rate").style_spec("bFg"),
-                Cell::new(&format!("{:.8} NVA/kB", mempool.mempool_min_fee)),
+                Cell::new(&format!("{:.8} SNV/kB", mempool.mempool_min_fee)),
             ]));
 
             table.printstd();
@@ -201,7 +201,7 @@ pub async fn environmental(config: &Config) -> Result<()> {
             ]));
             table.add_row(Row::new(vec![
                 Cell::new("Carbon Credits Earned").style_spec("bFg"),
-                Cell::new(&format!("{:.4} NVA", metrics.carbon_credits_earned)),
+                Cell::new(&format!("{:.4} SNV", metrics.carbon_credits_earned)),
             ]));
 
             table.printstd();

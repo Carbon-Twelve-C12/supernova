@@ -275,12 +275,12 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
   server.registerPrompt(
     'plan_btc_to_nova_migration',
     {
-      title: 'Plan Trustless BTC → NVA Atomic Swap',
+      title: 'Plan Trustless BTC → SNV Atomic Swap',
       description:
-        'Design a zero-custodian BTC → NVA SHA-256 HTLC atomic swap with asymmetric timelocks and optional sweep into a v2/v3 post-quantum vault.',
+        'Design a zero-custodian BTC → SNV SHA-256 HTLC atomic swap with asymmetric timelocks and optional sweep into a v2/v3 post-quantum vault.',
       argsSchema: {
         btcAmount: z.string().describe('Amount of BTC to migrate (e.g. "0.5")'),
-        novaPerBtcRate: z.string().describe('Agreed NVA per 1 BTC rate (e.g. "1250")'),
+        novaPerBtcRate: z.string().describe('Agreed SNV per 1 BTC rate (e.g. "1250")'),
       },
     },
     async ({ btcAmount, novaPerBtcRate }) => ({
@@ -290,10 +290,10 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
           content: {
             type: 'text',
             text: [
-              `Plan a trustless, non-custodial BTC -> NVA atomic swap for ${btcAmount} BTC at ${novaPerBtcRate} NVA/BTC.`,
+              `Plan a trustless, non-custodial BTC -> SNV atomic swap for ${btcAmount} BTC at ${novaPerBtcRate} SNV/BTC.`,
               `1. Call quote_btc_to_nova_swap with btcAmount=${btcAmount} and novaPerBtcRate=${novaPerBtcRate}.`,
               `2. Explain the asymmetric timelock safety margin (Bitcoin HTLC lock = 2x Supernova maker lock) and how AtomicSwapHTLC.tla guarantees mutual exclusion.`,
-              `3. Recommend sweeping claimed NVA directly into either a v2 SLH-DSA-SHAKE-256s Cold Vault or a v3 Timelocked Recovery Vault.`,
+              `3. Recommend sweeping claimed SNV directly into either a v2 SLH-DSA-SHAKE-256s Cold Vault or a v3 Timelocked Recovery Vault.`,
             ].join('\n'),
           },
         },
@@ -310,7 +310,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
     {
       title: 'Get Protocol Specifications',
       description:
-        'Return canonical Supernova Layer-1 protocol specifications (42M fair-launch supply, NIST FIPS 203/204/205 PQC, SegWit v0-v3 witness programs, BTC->NVA atomic swaps, and non-custodial MCP security model).',
+        'Return canonical Supernova Layer-1 protocol specifications (42M fair-launch supply, NIST FIPS 203/204/205 PQC, SegWit v0-v3 witness programs, BTC->SNV atomic swaps, and non-custodial MCP security model).',
       inputSchema: {},
       outputSchema: {
         name: z.string(),
@@ -673,19 +673,19 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
   server.registerTool(
     'quote_btc_to_nova_swap',
     {
-      title: 'Plan Trustless BTC → NVA Atomic Swap',
+      title: 'Plan Trustless BTC → SNV Atomic Swap',
       description:
-        'Plan a trustless, non-custodial 1-Click BTC -> NVA HTLC atomic swap with asymmetric timelocks, hashlock scheme, and step-by-step settlement verification.',
+        'Plan a trustless, non-custodial 1-Click BTC -> SNV HTLC atomic swap with asymmetric timelocks, hashlock scheme, and step-by-step settlement verification.',
       inputSchema: {
-        btcAmount: z.number().positive().describe('Amount of BTC to swap into NVA'),
-        novaPerBtcRate: z.number().positive().describe('Agreed NVA per 1 BTC exchange rate'),
+        btcAmount: z.number().positive().describe('Amount of BTC to swap into SNV'),
+        novaPerBtcRate: z.number().positive().describe('Agreed SNV per 1 BTC exchange rate'),
         routerSpreadBps: z.number().min(0).max(500).optional().describe('Maker spread in basis points (default 25 = 0.25%)'),
         btcLockHours: z
           .number()
           .min(6)
           .max(168)
           .optional()
-          .describe('Bitcoin HTLC refund timelock in hours (default 24h; NVA lock = half)'),
+          .describe('Bitcoin HTLC refund timelock in hours (default 24h; SNV lock = half)'),
       },
       outputSchema: {
         direction: z.literal('BTC_TO_NOVA'),
@@ -706,7 +706,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
         executionSteps: z.array(z.string()),
       },
       annotations: {
-        title: 'Plan Trustless BTC → NVA Atomic Swap',
+        title: 'Plan Trustless BTC → SNV Atomic Swap',
         ...READONLY_LOCAL_ANNOTATIONS,
       },
     },

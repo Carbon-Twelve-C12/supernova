@@ -1,6 +1,6 @@
 /**
  * Canonical Supernova protocol constants, validators, OutputDescriptor / v3 Recovery Vault
- * binary parser, and trustless BTC -> NVA HTLC atomic swap quote planner.
+ * binary parser, and trustless BTC -> SNV HTLC atomic swap quote planner.
  *
  * Byte layouts strictly match `supernova-core/src/types/witness_program.rs`.
  */
@@ -65,7 +65,7 @@ export interface ProtocolSpecs {
 
 export const PROTOCOL_SPECS: ProtocolSpecs = {
   name: 'Supernova',
-  ticker: 'NVA',
+  ticker: 'SNV',
   launchModel: {
     preminePercent: 0,
     foundationAllocationPercent: 0,
@@ -106,7 +106,7 @@ export const PROTOCOL_SPECS: ProtocolSpecs = {
     'v4..v15': 'Reserved forward-compatible soft-fork upgrade slots (e.g., FIPS 206 FN-DSA, STARK-aggregated witnesses)',
   },
   interoperability: {
-    btcBridge: 'Trustless 1-Click BTC -> NVA Atomic Swap Liquidity Router (SHA-256 HTLC, zero bridge custodians)',
+    btcBridge: 'Trustless 1-Click BTC -> SNV Atomic Swap Liquidity Router (SHA-256 HTLC, zero bridge custodians)',
     layer2: 'Post-Quantum Lightning Payment Channels with Watchtowers & Green-Weighted Routing',
   },
   mcpSecurityModel: {
@@ -336,7 +336,7 @@ export interface AtomicSwapPlan {
 }
 
 /**
- * Compute a deterministic, non-custodial BTC -> NVA HTLC atomic swap plan
+ * Compute a deterministic, non-custodial BTC -> SNV HTLC atomic swap plan
  * matching `supernova-core/src/atomic_swap/liquidity_router.rs`.
  */
 export function planBtcToNovaAtomicSwap(params: {
@@ -362,7 +362,7 @@ export function planBtcToNovaAtomicSwap(params: {
     throw new Error('btcLockHours must be between 6 and 168 hours');
   }
 
-  // Asymmetric timelocks: BTC lock = T, NVA lock = T / 2 so user always has a safe refund/claim window.
+  // Asymmetric timelocks: BTC lock = T, SNV lock = T / 2 so user always has a safe refund/claim window.
   const btcUserLockBlocks = Math.max(36, Math.round(btcLockHours * 6)); // ~10 min/block on BTC
   const novaLockHours = btcLockHours / 2;
   const novaMakerLockBlocks = Math.max(72, Math.round((novaLockHours * 3600) / TARGET_BLOCK_TIME_SECONDS));
@@ -389,8 +389,8 @@ export function planBtcToNovaAtomicSwap(params: {
     executionSteps: [
       '1. User generates a 32-byte cryptographic preimage S locally and computes H = SHA256(S) (never shared until claim).',
       `2. User locks ${btcAmount} BTC in a Bitcoin P2WSH HTLC paying Maker with H, or refunding User after ${btcUserLockBlocks} BTC blocks (~${btcLockHours}h).`,
-      `3. Liquidity Maker verifies BTC confirmation and locks ${estimatedNetNovaAmount} NVA into a Supernova v0/v1/v3 HTLC with the identical hashlock H and shorter refund timelock of ${novaMakerLockBlocks} NVA blocks (~${novaLockHours}h).`,
-      '4. User reveals S on Supernova to claim NVA (optionally sweeping directly into a v2 SLH-DSA-256s Cold Vault or v3 Timelocked Recovery Vault).',
+      `3. Liquidity Maker verifies BTC confirmation and locks ${estimatedNetNovaAmount} SNV into a Supernova v0/v1/v3 HTLC with the identical hashlock H and shorter refund timelock of ${novaMakerLockBlocks} SNV blocks (~${novaLockHours}h).`,
+      '4. User reveals S on Supernova to claim SNV (optionally sweeping directly into a v2 SLH-DSA-256s Cold Vault or v3 Timelocked Recovery Vault).',
       '5. Maker extracts S from the Supernova chain and claims the BTC HTLC; if Maker stalls, User reclaims BTC after timeout with zero loss.',
     ],
   };

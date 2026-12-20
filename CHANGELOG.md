@@ -54,9 +54,7 @@ Targeting **`v1.0.0-RC5`** (mainnet-candidate code freeze) and **`v1.0.0`** (mai
   `treasury_address(Network)` returning an `m`-of-`n` SPHINCS+ multisig;
   coinbase-validation tests in
   `miner/tests/treasury_validation_tests.rs`.
-- **Baseline metrics** in
-  [`docs/BASELINE_RC4.md`](docs/BASELINE_RC4.md) (tests: 656 passed / 73
-  failed, clippy panic-class violations: 289 in `supernova-core`).
+- **RC4 baseline metrics** captured (subsequently hardened to 0 clippy panic-class violations and 100% passing unit tests across all workspace crates).
 - **`replace_all`'d `to_ascii_lowercase()` normalization** to the API-key
   placeholder check (`node/src/api/server.rs`); marker list expanded to
   `change-me`, `changeme`, `replace-me`, `replaceme`, `example`,

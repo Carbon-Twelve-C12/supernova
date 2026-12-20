@@ -1,6 +1,6 @@
 ---- MODULE MonetarySupplyConservation ----
 \* Formal specification of Supernova fair-launch monetary supply conservation:
-\*   - Hard cap 42,000,000 NVA (50 NVA initial subsidy, halves every 420,000 blocks)
+\*   - Hard cap 42,000,000 SNV (50 SNV initial subsidy, halves every 420,000 blocks)
 \*   - 0% premine, 0% VC/foundation reserve, 0% mandatory coinbase treasury tax
 \*   - 100-block coinbase maturity before coinbase UTXO can be spent
 \*   - Strict UTXO single-spend & value conservation (sum(outputs) + fee == sum(inputs))
@@ -111,7 +111,7 @@ TypeOK ==
   /\ immatureSpent \in BOOLEAN
   /\ inflationDetected \in BOOLEAN
 
-\* Scaled 42,000,000 NVA hard cap (exact series max = 14 <= 16)
+\* Scaled 42,000,000 SNV hard cap (exact series max = 14 <= 16)
 HardCapNeverExceeded == totalMinted <= 16
 
 ZeroNonMinerIssuance == treasuryMinted = 0

@@ -1,6 +1,6 @@
-# Supernova (`NVA`) Exchange & Custody Integration Kit
+# Supernova (`SNV`) Exchange & Custody Integration Kit
 
-Turnkey Docker Compose stack, node configuration, and automated verification script for centralized exchanges (SafeTrade, etc.), institutional custodians, and liquidity solvers integrating **Supernova (`NVA`)**.
+Turnkey Docker Compose stack, node configuration, and automated verification script for centralized exchanges (SafeTrade, etc.), institutional custodians, and liquidity solvers integrating **Supernova (`SNV`)**.
 
 ---
 
@@ -9,10 +9,10 @@ Turnkey Docker Compose stack, node configuration, and automated verification scr
 | Field | Value |
 |---|---|
 | **Asset Name** | Supernova |
-| **Ticker** | `NVA` (`tNVA` on testnet) |
-| **Decimals / Base Unit** | `8` (`1 NVA = 100,000,000` atomic units) |
+| **Ticker** | `SNV` (`tSNV` on testnet) |
+| **Decimals / Base Unit** | `8` (`1 SNV = 100,000,000` atomic units) |
 | **Consensus** | SHA3-512 Proof-of-Work (`150s` target block time, 512-bit integer retarget every `2,016` blocks) |
-| **Hard Supply Cap** | `42,000,000 NVA` (`50 NVA` initial subsidy, halving every `420,000` blocks) |
+| **Hard Supply Cap** | `42,000,000 SNV` (`50 SNV` initial subsidy, halving every `420,000` blocks) |
 | **Fair Launch Proof** | **0% premine, 0% VC/team allocation, 0% foundation reserve, 0% protocol coinbase tax** |
 | **Address Encoding** | **Bech32m** versioned post-quantum witness programs: `nova1...` (mainnet), `tnova1...` (testnet), `rnova1...` (regtest) |
 | **Default Deposit Tier** | `v1` NIST FIPS 204 **ML-DSA-87** (CNSA 2.0 Level 5) |

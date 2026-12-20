@@ -6,7 +6,7 @@ Command-line interface for interacting with the Supernova blockchain network.
 
 - **Blockchain Operations**: Check status, view peers, monitor mempool, track environmental metrics
 - **Wallet Management**: Create/import wallets with Supernova addresses, manage addresses, check balances
-- **Transactions**: Send NVA, track transactions, view history
+- **Transactions**: Send SNV, track transactions, view history
 - **Mining**: Start/stop mining, run benchmarks, monitor mining status
 - **Configuration**: Manage settings, switch networks, customize output
 
@@ -46,7 +46,7 @@ Download the latest release from the [releases page](https://github.com/Carbon-T
    supernova balance
    ```
 
-4. **Send NVA**:
+4. **Send SNV**:
    ```bash
    supernova send <address> <amount>
    ```
@@ -94,7 +94,7 @@ supernova wallet export <wallet>
 ### Transaction Commands
 
 ```bash
-# Send NVA
+# Send SNV
 supernova transaction send <to> <amount>
 
 # Get transaction details
@@ -171,7 +171,7 @@ supernova status -f json
 # Create testnet wallet (generates ST... addresses)
 supernova wallet create my-wallet --network testnet
 
-# Send 10 NVA to a Supernova address
+# Send 10 SNV to a Supernova address
 supernova send ST1A2B3C4D5E6F7G8H9I0J 10.0
 
 # Start mining with 4 threads

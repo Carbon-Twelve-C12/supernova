@@ -446,10 +446,9 @@ The Phase 6 external audit is expected to cover, at minimum:
 Audit packet contents:
 - This document
 - `SECURITY_ASSUMPTIONS.md`
-- `PRODUCTION_READINESS_ASSESSMENT.md`
-- `docs/BASELINE_RC4.md` (build/test/clippy snapshot)
-- Current SBOM artifact
-- `docs/adr/` (Phase 4 D4, pending)
+- Formal verification specs (`specs/registry.json` & `./scripts/verify-specs.sh`)
+- Reproducible release manifest & `SHA256SUMS`
+- `docs/adr/`
 
 ---
 

@@ -213,15 +213,15 @@ pub async fn balance(config: &Config, address: Option<String>) -> Result<()> {
                 ]));
                 table.add_row(Row::new(vec![
                     Cell::new("Total Balance").style_spec("bFg"),
-                    Cell::new(&format!("{:.8} NVA", balance.balance)),
+                    Cell::new(&format!("{:.8} SNV", balance.balance)),
                 ]));
                 table.add_row(Row::new(vec![
                     Cell::new("Confirmed").style_spec("bFg"),
-                    Cell::new(&format!("{:.8} NVA", balance.confirmed)),
+                    Cell::new(&format!("{:.8} SNV", balance.confirmed)),
                 ]));
                 table.add_row(Row::new(vec![
                     Cell::new("Unconfirmed").style_spec("bFg"),
-                    Cell::new(&format!("{:.8} NVA", balance.unconfirmed)),
+                    Cell::new(&format!("{:.8} SNV", balance.unconfirmed)),
                 ]));
 
                 table.printstd();

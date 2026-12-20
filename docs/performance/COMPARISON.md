@@ -230,7 +230,7 @@ See `docs/ENVIRONMENTAL_FEATURES.md` for the full design.
 | Years in production | 0 (pre-mainnet) | 17 | 11 |
 | Public network operating record | None yet | Continuous since 2009 | Continuous since 2015 |
 | Number of independent implementations | 1 (this repo) | 1 (Bitcoin Core) + several minority impls (btcd, etc.) | 5+ (Geth, Nethermind, Erigon, Besu, Reth) |
-| Governance | Foundation (Switzerland) per `SuperNova_Foundation.md`; treasury multisig per ADR-0006 | BIP / soft-fork rough consensus | EIP / Foundation roadmap |
+| Governance | Fair-launch open-source consensus (0% premine, 0% foundation reserve, 0% coinbase tax per ADR-0006) | BIP / soft-fork rough consensus | EIP / Foundation roadmap |
 | External audit history | Pending (Phase 6) | Multiple, public | Multiple, Foundation-sponsored |
 | Bug bounty | TBD (Phase 7 prerequisite) | None official; Bitcoin Core has informal channels | Yes — Foundation-run |
 | Time to "trust" | Many years post-mainnet | High | High |

@@ -186,7 +186,7 @@ enum WalletCommands {
 
 #[derive(Subcommand)]
 enum TransactionCommands {
-    /// Send NVA
+    /// Send SNV
     Send {
         /// Recipient address
         to: String,
@@ -314,7 +314,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::GetBalance => rpc_client.call("getbalance", json!([])).await?,
         Commands::SendToAddress { address, amount } => {
             if !amount.is_finite() || amount <= 0.0 || amount > 42_000_000.0 {
-                return Err("Amount must be a finite positive value within the 42M NVA cap".into());
+                return Err("Amount must be a finite positive value within the 42M SNV cap".into());
             }
             rpc_client
                 .call("sendtoaddress", json!([address, amount]))

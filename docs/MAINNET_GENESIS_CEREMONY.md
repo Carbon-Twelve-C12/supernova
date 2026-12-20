@@ -66,6 +66,6 @@ Verify key mainnet limits already hardened in `config/mainnet.toml`:
 
 ## 4. Post-Launch Distribution Sequence (Days 1–90)
 
-1. **Day 1:** Submit live mainnet to **MiningPoolStats**; activate native **1-Click BTC → NVA HTLC Atomic Swap Router**; publish `@supernova/mcp-server` to MCP directories.
-2. **Weeks 2–6 (Once Hashrate & Pools Stabilize):** Submit spot listing application (`NVA/USDT`, `NVA/BTC`) to **SafeTrade** (`support.safetrade.com`) attaching [`docs/EXCHANGE_AND_SOLVER_INTEGRATION.md`](./EXCHANGE_AND_SOLVER_INTEGRATION.md) + live explorer/pool proof; follow immediately with **CoinGecko**, **CoinMarketCap**, and **CoinPaprika** indexing.
-3. **Weeks 4–12:** Apply to **NEAR Intents** (`partners.near-intents.org`) for Solver-Fulfilled 1-Click cross-chain swaps (BTC/ETH/SOL/USDC → NVA) and evaluate wrapped/bridged EVM liquidity (e.g., Base) once organic spot liquidity matures.
+1. **Day 1:** Submit live mainnet to **MiningPoolStats**; activate native **1-Click BTC → SNV HTLC Atomic Swap Router**; publish `@supernova/mcp-server` to MCP directories.
+2. **Weeks 2–6 (Once Hashrate & Pools Stabilize):** Submit spot listing application (`SNV/USDT`, `SNV/BTC`) to **SafeTrade** (`support.safetrade.com`) attaching [`docs/EXCHANGE_AND_SOLVER_INTEGRATION.md`](./EXCHANGE_AND_SOLVER_INTEGRATION.md) + live explorer/pool proof; follow immediately with **CoinGecko**, **CoinMarketCap**, and **CoinPaprika** indexing.
+3. **Weeks 4–12:** Apply to **NEAR Intents** (`partners.near-intents.org`) for Solver-Fulfilled 1-Click cross-chain swaps (BTC/ETH/SOL/USDC → SNV) and evaluate wrapped/bridged EVM liquidity (e.g., Base) once organic spot liquidity matures.

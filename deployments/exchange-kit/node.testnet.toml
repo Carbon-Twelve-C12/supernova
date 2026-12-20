@@ -1,4 +1,4 @@
-# Supernova (NVA) Exchange Integration — Public Testnet Node Config
+# Supernova (SNV) Exchange Integration — Public Testnet Node Config
 # Replace REPLACE_WITH_STRONG_RANDOM_API_KEY before booting.
 # Strict schema matching NodeConfig & ApiConfig (#[serde(deny_unknown_fields)]).
 

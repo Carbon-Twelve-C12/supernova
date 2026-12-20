@@ -1,6 +1,6 @@
-# Supernova (`NVA`) Exchange, Solver & Mining Pool Integration Guide
+# Supernova (`SNV`) Exchange, Solver & Mining Pool Integration Guide
 
-> **Audience:** Spot exchanges (e.g., **SafeTrade**), cross-chain intent solvers (**NEAR Intents**), market makers, custody providers, and Proof-of-Work mining pool operators integrating **Supernova Mainnet (`NVA`)**.
+> **Audience:** Spot exchanges (e.g., **SafeTrade**), cross-chain intent solvers (**NEAR Intents**), market makers, custody providers, and Proof-of-Work mining pool operators integrating **Supernova Mainnet (`SNV`)**.
 
 ---
 
@@ -8,11 +8,11 @@
 
 | Parameter | Mainnet | Testnet |
 |---|---|---|
-| **Asset Name / Ticker** | Supernova / **`NVA`** | Testnet NVA / `tNVA` |
+| **Asset Name / Ticker** | Supernova / **`SNV`** | Testnet SNV / `tSNV` |
 | **Chain ID** | `supernova-mainnet` | `supernova-testnet` |
-| **Decimals / Base Unit** | **8 decimals** (`1 NVA = 100,000,000` base units) | 8 decimals |
-| **Max Supply (Hard Cap)** | **42,000,000 NVA** (formally proved in `MonetarySupplyConservation.tla`) | — |
-| **Emission Schedule** | **50 NVA** initial subsidy · halves every **420,000 blocks** (~2.0 yrs) | Same |
+| **Decimals / Base Unit** | **8 decimals** (`1 SNV = 100,000,000` base units) | 8 decimals |
+| **Max Supply (Hard Cap)** | **42,000,000 SNV** (formally proved in `MonetarySupplyConservation.tla`) | — |
+| **Emission Schedule** | **50 SNV** initial subsidy · halves every **420,000 blocks** (~2.0 yrs) | Same |
 | **Fair-Launch Parameters** | **0% premine · 0% foundation/VC reserve · 0% mandatory protocol tax** | Same |
 | **Consensus / Hash** | Nakamoto Proof-of-Work · **NIST FIPS 202 SHA3-512** · Pure Rust UTXO | Same |
 | **Target Block Time** | **150 seconds** (2.5 minutes) | 150 seconds |
@@ -75,7 +75,7 @@ All RPC requests use `POST http://127.0.0.1:8332/` with `Content-Type: applicati
 | `getnewaddress` | `[label?]` | Generate a new Bech32m receiving address |
 | `getbalance` | `[]` | Confirmed wallet balance |
 | `listunspent` | `[minconf?, maxconf?]` | List unspent UTXOs |
-| `sendtoaddress` | `[address, amount]` | Send `NVA` from hot wallet |
+| `sendtoaddress` | `[address, amount]` | Send `SNV` from hot wallet |
 | `getmempoolinfo` | `[]` | Mempool size, bytes, and min fee rate |
 
 ### Multi-Node Indexer REST API (`supernova-indexer`, default port `3001`)
@@ -90,15 +90,15 @@ All RPC requests use `POST http://127.0.0.1:8332/` with `Content-Type: applicati
 
 ## 5. NEAR Intents Solver Blueprint (`near.org/intents`)
 
-Because Supernova uses finalized **NIST FIPS 204/205** post-quantum signatures rather than `secp256k1`/`ed25519` Chain Signatures, the fastest production route to enable 1-Click cross-chain swaps (BTC, ETH, SOL, USDC, ZEC → `NVA`) on **NEAR Intents** is **Solver-Fulfilled Direct Settlement** (see [`docs/DISTRIBUTION_AND_LISTING_PLAN.md`](./DISTRIBUTION_AND_LISTING_PLAN.md) for the full SafeTrade + NEAR Intents rollout plan):
+Because Supernova uses finalized **NIST FIPS 204/205** post-quantum signatures rather than `secp256k1`/`ed25519` Chain Signatures, the fastest production route to enable 1-Click cross-chain swaps (BTC, ETH, SOL, USDC, ZEC → `SNV`) on **NEAR Intents** is **Solver-Fulfilled Direct Settlement**:
 
 1. **Onboarding:** Register solver entity via `partners.near-intents.org` (KYB/KYC + `PARTNER_JWT`).
 2. **Dual-Side Inventory:** Maintain quote liquidity on the NEAR Verifier contract (`USDC`/`wBTC`/`NEAR`) and a dedicated `supernova-node` hot wallet (`v1` `ML-DSA-87`, backed by `v3` Recovery Vault replenishment).
 3. **Quote & Fill Loop:**
    - Subscribe to `wss://solver-relay-v2.chaindefuser.com/ws` using `Authorization: Bearer <PARTNER_JWT>`.
-   - Price incoming `-> NVA` intent requests off live spot reference (`SafeTrade` `NVA/USDT` / internal book) + Supernova mempool fee (`getmempoolinfo`).
-   - Upon signed intent settlement on NEAR Verifier, broadcast the corresponding `NVA` payout via `sendtoaddress` / `sendrawtransaction` to the user's `nova1...` address and confirm via `getrawtransaction`.
-4. **Companion Native HTLC Roadmap (`v4` Soft Fork):** Native L1 trustless `BTC → NVA` SHA-256 HTLC swaps (`docs/BTC_TO_NOVA_ATOMIC_SWAP.md`) require activating an L1 HTLC witness version (`v4`) post-`v1.0`; Solver-Fulfilled Direct Settlement via NEAR Intents is the live `v1.0` cross-chain settlement path.
+   - Price incoming `-> SNV` intent requests off live spot reference (`SafeTrade` `SNV/USDT` / internal book) + Supernova mempool fee (`getmempoolinfo`).
+   - Upon signed intent settlement on NEAR Verifier, broadcast the corresponding `SNV` payout via `sendtoaddress` / `sendrawtransaction` to the user's `nova1...` address and confirm via `getrawtransaction`.
+4. **Companion Native HTLC Roadmap (`v4` Soft Fork):** Native L1 trustless `BTC → SNV` SHA-256 HTLC swaps (`docs/BTC_TO_NOVA_ATOMIC_SWAP.md`) require activating an L1 HTLC witness version (`v4`) post-`v1.0`; Solver-Fulfilled Direct Settlement via NEAR Intents is the live `v1.0` cross-chain settlement path.
 
 ---
 

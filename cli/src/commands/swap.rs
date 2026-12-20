@@ -44,7 +44,7 @@ pub struct InitSwapArgs {
     #[arg(long)]
     pub btc_amount: u64,
 
-    /// Amount of NVA to receive
+    /// Amount of SNV to receive
     #[arg(long)]
     pub nova_amount: u64,
 
@@ -148,7 +148,7 @@ async fn init_swap(args: InitSwapArgs, config: &crate::config::Config) -> anyhow
         println!("\n{}", "Swap Details:".bold());
         println!("  Swap ID: {}", swap_id.cyan());
         println!("  BTC Amount: {} sats", args.btc_amount);
-        println!("  NVA Amount: {} NVA", args.nova_amount);
+        println!("  SNV Amount: {} SNV", args.nova_amount);
         println!("  State: {}", "Active".yellow());
 
         if let Some(btc_address) = response["bitcoin_htlc_address"].as_str() {
@@ -206,7 +206,7 @@ async fn check_status(args: StatusArgs, config: &crate::config::Config) -> anyho
     }
 
     if let Some(nova_amount) = response["nova_amount"].as_u64() {
-        println!("NVA Amount: {} NVA", nova_amount);
+        println!("SNV Amount: {} SNV", nova_amount);
     }
 
     if let Some(btc_conf) = response["bitcoin_confirmations"].as_u64() {
@@ -314,7 +314,7 @@ async fn list_swaps(args: ListArgs, config: &crate::config::Config) -> anyhow::R
                     };
 
                     println!(
-                        "ID: {} | State: {} | BTC: {} | NVA: {}",
+                        "ID: {} | State: {} | BTC: {} | SNV: {}",
                         &swap_id[..16].cyan(),
                         state_display,
                         swap["bitcoin_amount"].as_u64().unwrap_or(0),

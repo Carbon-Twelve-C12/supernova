@@ -1,12 +1,12 @@
 # Supernova Verified Green Mining & REC/GO Procurement Guide
 
 > **Fair-Launch Monetary Separation (`ADR-0006` Amendment & `MonetarySupplyConservation.tla`):**
-> Supernova launches with **0% premine, 0% foundation reserve, `TREASURY_ALLOCATION_PERCENT = 0`, and zero inflationary green-subsidy bonuses**. `100%` of every block subsidy (`50 NVA` initial, halving every `420,000` blocks, strict `42,000,000 NVA` hard cap) and transaction fee goes directly to the block miner regardless of environmental registration status.
+> Supernova launches with **0% premine, 0% foundation reserve, `TREASURY_ALLOCATION_PERCENT = 0`, and zero inflationary green-subsidy bonuses**. `100%` of every block subsidy (`50 SNV` initial, halving every `420,000` blocks, strict `42,000,000 SNV` hard cap) and transaction fee goes directly to the block miner regardless of environmental registration status.
 >
 > **Why miners still verify clean energy on Supernova:**
-> 1. **Verifiable Green Mining Badges & Public Provenance:** Verified miners and pools display cryptographically signed renewable-energy provenance on the Supernova Explorer and `/testnet/metrics`, enabling ESG-mandated buyers, OTC desks, and institutional custody providers to source verifiably clean `NVA`.
+> 1. **Verifiable Green Mining Badges & Public Provenance:** Verified miners and pools display cryptographically signed renewable-energy provenance on the Supernova Explorer and `/testnet/metrics`, enabling ESG-mandated buyers, OTC desks, and institutional custody providers to source verifiably clean `SNV`.
 > 2. **Regulatory Compliance (EU MiCA Article 109 & Scope 2):** Under ESMA's MiCA sustainability disclosure rules (in force since December 2025) and GHG Protocol / CSRD Scope 2 standards, EU-regulated exchanges and large mining operators must back low-carbon disclosures with legally cancelled Energy Attribute Certificates (EACs).
-> 3. **Voluntary Green-Pool / Fee-Market & Future Protocol Hooks:** Mining pools and users can opt into voluntary fee routing or green-pool preferences without ever compromising L1 consensus neutrality or the 42M `NVA` hard cap.
+> 3. **Voluntary Green-Pool / Fee-Market & Future Protocol Hooks:** Mining pools and users can opt into voluntary fee routing or green-pool preferences without ever compromising L1 consensus neutrality or the 42M `SNV` hard cap.
 
 ---
 
@@ -14,7 +14,7 @@
 
 | Layer | Component | Mainnet `v1.0` Status | What It Does |
 |---|---|---|---|
-| **L1 Consensus** | Block validity, difficulty, subsidy (`42M NVA` cap) | **Live & Neutral** | Completely decoupled from green attestations (`TREASURY_ALLOCATION_PERCENT = 0`). |
+| **L1 Consensus** | Block validity, difficulty, subsidy (`42M SNV` cap) | **Live & Neutral** | Completely decoupled from green attestations (`TREASURY_ALLOCATION_PERCENT = 0`). |
 | **Node Telemetry** | `EnvironmentalMonitor` (`node/src/environmental/mod.rs`) | **Live (Local Telemetry)** | Estimates node power draw & regional grid carbon intensity (`getenvironmentalinfo`, `getenvironmentalmetrics`). |
 | **Local Attestation Store** | `GreenAttestationStore` (`node/src/environmental/green_store.rs`) | **Testnet / Experimental** | Verifies ML-DSA-65 quorum-signed `GreenAttestation` objects with SHA3-512 digest, epoch binding, and nullifier replay protection (formally modeled in `specs/GreenOracleRegistry.tla` & `specs/OracleSlashing.tla`). Currently persisted locally (`green_attestations.json`); **mainnet committee bootstrap & P2P gossip are slated for post-`v1.0` activation.** |
 | **L0 Registry API Adapters** | `OriginRegistryAdapter` (`green-verification/src/registry.rs`) | **Post-`v1.0` Roadmap** | Automated API verification against live registries (Soldera / AIB EECS / Evident I-REC / M-RETS). In `v1.0`, certificate retirement statements are audited off-chain by oracle committee signers prior to signing. |
@@ -57,7 +57,7 @@ Miners operating anywhere in the world can procure and permanently **cancel (ret
 3. **Permanently cancel (retire)** the certificates and include an explicit **Beneficiary / Cancellation Purpose Statement** binding the retirement to your Supernova identity:
    ```text
    Beneficiary: <Your Mining Entity / Operator Name>
-   Purpose: Supernova (NVA) PoW Mining Clean Energy Verification
+   Purpose: Supernova (SNV) PoW Mining Clean Energy Verification
    Supernova Payout/Node ID: <nova1... or libp2p PeerId>
    Reporting Period: <YYYY-MM-DD to YYYY-MM-DD>
    ```
@@ -118,7 +118,7 @@ Mining pools using `miner/src/stratum.rs` can attach an optional `CleanEnergyTag
 
 ## 4. Formal Invariants & Anti-Fraud Safeguards
 
-Even though green attestations never alter L1 monetary supply (`42,000,000 NVA`), the attestation & oracle-registry state machines are formally verified with `everystate` (`./scripts/verify-specs.sh`):
+Even though green attestations never alter L1 monetary supply (`42,000,000 SNV`), the attestation & oracle-registry state machines are formally verified with `everystate` (`./scripts/verify-specs.sh`):
 
 - [`specs/GreenOracleRegistry.tla`](../specs/GreenOracleRegistry.tla):
   - `SlashHistoryMonotonic`: Proven false attestations permanently record oracle slashing history.
@@ -127,4 +127,4 @@ Even though green attestations never alter L1 monetary supply (`42,000,000 NVA`)
 - [`specs/OracleSlashing.tla`](../specs/OracleSlashing.tla):
   - `SlashedAtMostOnce`, `NeverSlashedBeforeGrace`, `OverturnedNeverSlashes`, `StakeAccountingConsistent`.
 - [`specs/MonetarySupplyConservation.tla`](../specs/MonetarySupplyConservation.tla):
-  - `HardCapNeverExceeded` & `ZeroNonMinerIssuance`: Guarantees green verification can **never** mint bonus `NVA` or divert coinbase rewards.
+  - `HardCapNeverExceeded` & `ZeroNonMinerIssuance`: Guarantees green verification can **never** mint bonus `SNV` or divert coinbase rewards.
