@@ -17,7 +17,7 @@ COPY . .
 
 # Build production v1.0 binaries with default features only (never --all-features,
 # which would include mock-oracle or testnet-only helpers).
-RUN cargo build --release --bin supernova-node --bin supernova-wallet --bin supernova-miner
+RUN cargo build --release --locked --bin supernova-node --bin supernova-wallet --bin supernova-miner
 
 ###############################################################################
 # Runtime stage - minimal non-root Debian Trixie image

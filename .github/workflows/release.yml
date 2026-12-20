@@ -74,10 +74,10 @@ jobs:
             os: ubuntu-latest
             cross: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             cross: false
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             cross: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -101,9 +101,9 @@ jobs:
           # Build production binaries with default features only (never --all-features,
           # which would enable mock-oracle / testnet dev code in mainnet releases).
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --workspace --release --target ${{ matrix.target }}
+            cross build --workspace --release --locked --target ${{ matrix.target }}
           else
-            cargo build --workspace --release --target ${{ matrix.target }}
+            cargo build --workspace --release --locked --target ${{ matrix.target }}
           fi
 
       - name: Package archive

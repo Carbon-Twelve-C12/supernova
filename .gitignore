@@ -1,6 +1,6 @@
 /target
 **/*.rs.bk
-Cargo.lock
+# Keep Cargo.lock committed for deterministic, reproducible binary & Docker builds
 .env
 .cursor
 
