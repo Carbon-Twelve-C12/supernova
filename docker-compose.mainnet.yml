@@ -3,8 +3,9 @@
 # Prerequisites before launching:
 #   1. Lock mainnet genesis constants in node/src/blockchain/genesis.rs
 #      (see docs/GENESIS_COORDINATION.md)
-#   2. Copy config/mainnet.toml to ./mainnet.local.toml, populate bootstrap_nodes
-#      and a high-entropy API key (never commit mainnet.local.toml)
+#   2. Copy config/mainnet.docker.toml to ./mainnet.local.toml and set a
+#      high-entropy API key in [api].api_keys (never commit mainnet.local.toml;
+#      seed1-seed3.supernovanetwork.xyz are already pre-wired)
 #   3. Run: docker compose -f docker-compose.mainnet.yml up -d
 
 services:
@@ -27,12 +28,12 @@ services:
       TZ: UTC
     ports:
       # Public P2P swarm port
-      - "8000:8000"
+      - "8333:8333"
       # Loopback-only RPC & Prometheus metrics (expose only via TLS reverse proxy)
       - "127.0.0.1:8332:8332"
       - "127.0.0.1:9000:9000"
     volumes:
-      - ./mainnet.local.toml:/home/supernova/config/mainnet.toml:ro
+      - ./mainnet.local.toml:/home/supernova/config/mainnet.docker.toml:ro
       - supernova_data:/home/supernova/data
       - supernova_checkpoints:/home/supernova/checkpoints
       - supernova_backups:/home/supernova/backups

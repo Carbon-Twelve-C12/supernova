@@ -1,8 +1,8 @@
 name: Deploy to Docker Hub and Kubernetes
 
+# Restricted strictly to manual workflow_dispatch so it never races with
+# docker-image.yml on `v*` tag pushes or overwrites cosign-signed digests.
 on:
-  push:
-    tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
       environment:

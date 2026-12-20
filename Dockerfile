@@ -15,9 +15,9 @@ RUN apt-get update && \
 WORKDIR /usr/src/supernova
 COPY . .
 
-# Build production binaries with default features only (never --all-features,
+# Build production v1.0 binaries with default features only (never --all-features,
 # which would include mock-oracle or testnet-only helpers).
-RUN cargo build --release --bin supernova-node --bin supernova-cli
+RUN cargo build --release --bin supernova-node --bin supernova-wallet --bin supernova-miner
 
 ###############################################################################
 # Runtime stage - minimal non-root Debian Trixie image
@@ -36,7 +36,8 @@ RUN apt-get update && \
 RUN useradd -m -u 10001 -U -s /usr/sbin/nologin supernova
 
 COPY --from=builder /usr/src/supernova/target/release/supernova-node /usr/local/bin/supernova-node
-COPY --from=builder /usr/src/supernova/target/release/supernova-cli /usr/local/bin/supernova-cli
+COPY --from=builder /usr/src/supernova/target/release/supernova-wallet /usr/local/bin/supernova-wallet
+COPY --from=builder /usr/src/supernova/target/release/supernova-miner /usr/local/bin/supernova-miner
 COPY --chown=supernova:supernova config/*.toml /home/supernova/config/
 
 RUN mkdir -p /home/supernova/data \
@@ -48,8 +49,8 @@ RUN mkdir -p /home/supernova/data \
 USER supernova
 WORKDIR /home/supernova
 
-# P2P Swarm (8000), JSON-RPC/API (8332), Prometheus metrics (9000)
-EXPOSE 8000 8332 9000
+# P2P Swarm (8333), JSON-RPC/API (8332), Prometheus metrics (9000)
+EXPOSE 8333 8332 9000
 
 VOLUME ["/home/supernova/data", "/home/supernova/checkpoints", "/home/supernova/backups", "/home/supernova/logs"]
 
@@ -65,4 +66,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8332/health/live || exit 1
 
 ENTRYPOINT ["/usr/local/bin/supernova-node"]
-CMD ["--config", "/home/supernova/config/mainnet.toml"]
+CMD ["--config", "/home/supernova/config/mainnet.docker.toml"]

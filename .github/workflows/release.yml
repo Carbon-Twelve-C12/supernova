@@ -30,6 +30,7 @@ env:
   RUSTFLAGS: >-
     --remap-path-prefix=${{ github.workspace }}=/supernova
     --remap-path-prefix=/home/runner=/builder
+    --remap-path-prefix=/Users/runner=/builder
     -C strip=symbols
 
 jobs:
@@ -115,11 +116,19 @@ jobs:
           TARGET="${{ matrix.target }}"
           STAGE="supernova-${VERSION}-${TARGET}"
           mkdir -p "$STAGE"
-          # Copy every release binary that was actually produced. Note:
-          # `supernova-oracle` is deliberately excluded — it is a mock-only
-          # development binary gated behind the `mock-oracle` feature and
-          # must not be distributed in release artifacts.
-          for bin in supernova-node supernova-cli supernova-miner supernova-banner mine_genesis wallet quantum_validation; do
+          # Required production v1.0 binaries — fail the release build hard if any
+          # required binary failed to compile. Note: legacy `supernova-cli` and
+          # dev-only `supernova-oracle` are deliberately excluded from v1.0 releases.
+          REQUIRED_BINS=(supernova-node supernova-miner supernova-wallet mine_genesis)
+          for bin in "${REQUIRED_BINS[@]}"; do
+            src="target/${TARGET}/release/${bin}"
+            if [ ! -f "$src" ]; then
+              echo "::error::Missing required release binary: ${src}"
+              exit 1
+            fi
+            cp "$src" "$STAGE/"
+          done
+          for bin in wallet supernova-banner quantum_validation; do
             src="target/${TARGET}/release/${bin}"
             if [ -f "$src" ]; then
               cp "$src" "$STAGE/"
@@ -137,7 +146,13 @@ jobs:
               cp "$spec_file" "$STAGE/specs/"
             fi
           done
-          tar --sort=name --mtime="@$(git log -1 --pretty=%ct)" --owner=0 --group=0 --numeric-owner -czf "${STAGE}.tar.gz" "$STAGE" 2>/dev/null || tar -czf "${STAGE}.tar.gz" "$STAGE"
+          # Deterministic tarball + gzip -n (no embedded OS/timestamp headers) on Linux & macOS.
+          SOURCE_EPOCH="$(git log -1 --pretty=%ct)"
+          if tar --version 2>/dev/null | grep -qi gnu; then
+            tar --sort=name --mtime="@${SOURCE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "$STAGE" | gzip -n -9 > "${STAGE}.tar.gz"
+          else
+            COPYFILE_DISABLE=1 tar --uid 0 --gid 0 -cf - "$STAGE" | gzip -n -9 > "${STAGE}.tar.gz"
+          fi
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           echo "archive=${STAGE}.tar.gz" >> "$GITHUB_OUTPUT"
 
@@ -214,16 +229,23 @@ jobs:
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             release/SHA256SUMS
 
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          TAG_INPUT="${{ inputs.tag }}"
+          echo "version=${TAG_INPUT:-${GITHUB_REF_NAME}}" >> "$GITHUB_OUTPUT"
+
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
+          name: ${{ steps.tag.outputs.version }}
+          tag_name: ${{ steps.tag.outputs.version }}
           draft: true
           generate_release_notes: true
           files: release/*
           body: |
-            ## Supernova ${{ github.ref_name }}
+            ## Supernova ${{ steps.tag.outputs.version }}
 
             **This release is a draft.** A maintainer must publish it after
             visually verifying the artifact list and the signed checksum file.
@@ -244,11 +266,11 @@ jobs:
 
             # 3. (Optional) Verify an individual archive directly
             cosign verify-blob \
-              --certificate supernova-${{ github.ref_name }}-<target>.tar.gz.pem \
-              --signature  supernova-${{ github.ref_name }}-<target>.tar.gz.sig \
+              --certificate supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz.pem \
+              --signature  supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz.sig \
               --certificate-identity-regexp "https://github.com/${{ github.repository }}/\.github/workflows/release\.yml@.*" \
               --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-              supernova-${{ github.ref_name }}-<target>.tar.gz
+              supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz
             ```
 
             ### Artifacts
