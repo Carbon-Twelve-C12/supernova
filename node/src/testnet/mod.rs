@@ -229,7 +229,7 @@ impl NodeTestnetManager {
         let txid = format!("test_{}", chrono::Utc::now().timestamp_nanos());
 
         info!(
-            "Faucet distributed {} NOVA to {} (client_ip={:?})",
+            "Faucet distributed {} SNV to {} (client_ip={:?})",
             amount as f64 / 100_000_000.0,
             recipient,
             client_ip,

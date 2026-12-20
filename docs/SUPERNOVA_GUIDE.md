@@ -344,7 +344,7 @@ Enable the built-in miner for solo mining:
 [mining]
 enable = true                     # Enable built-in mining
 threads = 8                       # Number of mining threads
-reward_address = "snova1..."      # Your Supernova reward address
+reward_address = "nova1..."       # Your Supernova Bech32m payout address
 ```
 
 2. **Restart Node**
@@ -363,61 +363,39 @@ curl -s http://localhost:9000/api/v1/mining/status | jq
 curl -s http://localhost:9000/api/v1/mining/stats | jq
 ```
 
-### External Miner Setup
+### Standalone Solo Miner (`supernova-miner`)
 
-For better mining performance, use a dedicated mining application:
+Supernova v1.0 launches with fair-launch SHA3-512 Proof-of-Work solo mining via the bundled `supernova-miner` binary:
 
-1. **Download Miner**
-
-```bash
-git clone https://github.com/Carbon-Twelve-C12/supernova-miner.git
-cd supernova-miner
-cargo build --release
-```
-
-2. **Configure Miner**
+1. **Build `supernova-miner` from the workspace**
 
 ```bash
-nano config.toml
+git clone https://github.com/Carbon-Twelve-C12/supernova.git
+cd supernova
+cargo build --release -p miner --bin supernova-miner
 ```
 
-```toml
-[miner]
-node_address = "http://localhost:9000"  # Your node's API address
-reward_address = "snova1..."            # Your Supernova address
-threads = 8                             # Mining threads
-algorithm = "quantum-resistant-pow"     # Mining algorithm
-
-# Environmental reporting (optional)
-[environmental]
-energy_source = "solar"                 # Energy source type
-renewable_percentage = 100              # Percentage of renewable energy
-region = "US-CA"                        # Your region code
-```
-
-3. **Start Miner**
+2. **Generate a Mainnet (`nova1...`) Payout Address**
 
 ```bash
-./target/release/supernova-miner
+./target/release/supernova-wallet --network mainnet init
 ```
 
-### Mining Pool Configuration
-
-Join a mining pool for more consistent rewards:
-
-1. **Find a Pool**
-
-Choose a reputable Supernova mining pool and register an account.
-
-2. **Configure Pool Mining**
+3. **Start Solo Mining Against Your Node RPC**
 
 ```bash
-./target/release/supernova-miner --pool stratum+tcp://pool.example.com:3333 --user username.worker --pass x
+./target/release/supernova-miner \
+  --rpc-url http://127.0.0.1:8332 \
+  --api-key "$SUPERNOVA_API_KEY" \
+  --address nova1... \
+  --threads 8
 ```
 
-3. **Monitor Rewards**
+`supernova-miner` automatically polls `getbestblockhash` every 2 seconds to abort stale templates immediately when a new network block arrives, and rolls header timestamps safely if fast hardware exhausts a 32-bit nonce slice.
 
-Most pools provide a web dashboard to track your mining statistics and rewards.
+### Pool Mining (Stratum V2)
+
+Dedicated Stratum V2 pool software (`supernova-pool` + `--pool` worker mode) is scheduled for **`v1.0.1`** immediately following the January 3, 2027 fair-launch genesis so launch-day mining remains open and permissionless via solo nodes.
 
 ### Environmental Reporting
 
@@ -503,66 +481,53 @@ Generate and use quantum-resistant addresses:
 2. **List Addresses**
 
 ```bash
-./target/release/wallet list-addresses
+./target/release/supernova-wallet list
 ```
 
 ## Transactions
 
 ### Creating Transactions
 
-Send funds on the Supernova network:
+Send `SNV` on the Supernova network using post-quantum NIST ML-DSA / SLH-DSA signatures:
 
-1. **Basic Transaction**
+1. **Check Balance & UTXOs**
 
 ```bash
-./target/release/wallet send --to snova1... --amount 5.0
+./target/release/supernova-wallet --rpc-url http://127.0.0.1:8332 balance
+./target/release/supernova-wallet --rpc-url http://127.0.0.1:8332 list-unspent
 ```
 
-2. **Advanced Transaction**
+2. **Send SNV**
 
 ```bash
-./target/release/wallet send \
-  --to snova1... \
-  --amount 5.0 \
-  --fee 0.001 \
-  --quantum-protected \
-  --memo "Payment for services"
+./target/release/supernova-wallet \
+  --rpc-url http://127.0.0.1:8332 \
+  send --to nova1... --amount 5.0 --fee-rate 1000
 ```
 
-3. **Batch Transactions**
+3. **Create & Spend a `v3` Timelocked Recovery Vault**
 
 ```bash
-./target/release/wallet batch-send transactions.csv
+# Create vault (576 blocks ~ 24h hot-key delay, 0-delay SLH-DSA-256s recovery sweep)
+./target/release/supernova-wallet create-vault --delay-blocks 576 --label treasury
+
+# Spend via hot ML-DSA-87 key after timelock matures
+./target/release/supernova-wallet spend-vault --vault nova1... --to nova1...
+
+# Emergency 0-delay sweep via offline SLH-DSA-256s key
+./target/release/supernova-wallet recovery-sweep --vault nova1... --to nova1...
 ```
 
 ### Monitoring Transaction Status
 
-Track your transactions on the network:
-
-1. **Check Transaction**
-
-```bash
-./target/release/wallet tx-status <TRANSACTION_ID>
-```
-
-2. **Using the Explorer**
-
-Visit the Supernova block explorer at `https://explorer.supernovanetwork.xyz` and enter your transaction ID.
+Inspect confirmations, witness descriptors, and UTXO status in the live block explorer at `https://supernovanetwork.xyz/testnet/explorer` (or query `gettransaction` / `getrawtransaction` via node JSON-RPC).
 
 ### Fee Optimization
 
-Optimize transaction fees:
-
-1. **Check Recommended Fees**
+Pass `--fee-rate <base_units_per_vbyte>` to `send`, `spend-vault`, or `recovery-sweep`:
 
 ```bash
-./target/release/wallet recommended-fee
-```
-
-2. **Set Custom Fee**
-
-```bash
-./target/release/wallet send --to snova1... --amount 5.0 --fee 0.00075
+./target/release/supernova-wallet send --to nova1... --amount 5.0 --fee-rate 1500
 ```
 
 ## Lightning Network

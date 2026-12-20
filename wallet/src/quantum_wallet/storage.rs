@@ -67,6 +67,18 @@ pub struct WalletMetadata {
     pub network: String,
 }
 
+/// Persisted metadata for a `v3` Timelocked Recovery Vault owned by this wallet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryVaultRecord {
+    pub vault_address: String,
+    pub script_pubkey_hex: String,
+    pub delay_blocks: u32,
+    pub hot_address: String,
+    pub recovery_address: String,
+    pub label: String,
+    pub created_at: u64,
+}
+
 impl WalletStorage {
     /// Open wallet storage with restricted directory permissions (`0o700` on Unix).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
@@ -425,6 +437,98 @@ impl WalletStorage {
         plaintext.zeroize();
         res.map(Some)
     }
+
+    /// Persist the optional BIP39 passphrase encrypted with AAD inside the wallet DB so
+    /// restoring with `--bip39-passphrase` never silently falls back to `""` on reopen.
+    pub fn store_hd_bip39_passphrase(&self, bip39_passphrase: &str) -> Result<(), StorageError> {
+        if self.cipher.is_none() {
+            return Err(StorageError::EncryptionError("Wallet locked".to_string()));
+        }
+        const PASS_KEY: &[u8] = b"__hd_bip39_passphrase__";
+        let mut plaintext = bincode::serialize(&bip39_passphrase)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let encrypted_res = self.encrypt_data_with_aad(&plaintext, PASS_KEY);
+        plaintext.zeroize();
+        let encrypted = encrypted_res?;
+        let serialized = bincode::serialize(&encrypted)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .insert(PASS_KEY, serialized)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load the encrypted BIP39 passphrase if persisted (defaults to `""` for older wallets).
+    pub fn load_hd_bip39_passphrase(&self) -> Result<String, StorageError> {
+        if self.cipher.is_none() {
+            return Err(StorageError::DecryptionError("Wallet locked".to_string()));
+        }
+        const PASS_KEY: &[u8] = b"__hd_bip39_passphrase__";
+        let Some(bytes) = self
+            .db
+            .get(PASS_KEY)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        else {
+            return Ok(String::new());
+        };
+        let encrypted: EncryptedData = bincode::deserialize(&bytes)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        let mut plaintext = self.decrypt_data_with_aad(&encrypted, PASS_KEY)?;
+        let res = bincode::deserialize::<String>(&plaintext)
+            .map_err(|e| StorageError::SerializationError(e.to_string()));
+        plaintext.zeroize();
+        res
+    }
+
+    /// Persist a `v3` Timelocked Recovery Vault record durably so wallet scanning and
+    /// `spend-vault` / `recovery-sweep` commands can resolve its keys and timelock delay.
+    pub fn store_recovery_vault(&self, vault: &RecoveryVaultRecord) -> Result<(), StorageError> {
+        let key = format!("vault_{}", vault.vault_address);
+        let serialized = bincode::serialize(vault)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .insert(key.as_bytes(), serialized)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load a persisted `v3` Recovery Vault record by its Bech32m vault address.
+    pub fn load_recovery_vault(
+        &self,
+        vault_address: &str,
+    ) -> Result<Option<RecoveryVaultRecord>, StorageError> {
+        let key = format!("vault_{}", vault_address);
+        match self
+            .db
+            .get(key.as_bytes())
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        {
+            Some(bytes) => {
+                let rec = bincode::deserialize(&bytes)
+                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// List all persisted `v3` Recovery Vault records in this wallet database.
+    pub fn list_recovery_vaults(&self) -> Result<Vec<RecoveryVaultRecord>, StorageError> {
+        let mut vaults = Vec::new();
+        for item in self.db.scan_prefix(b"vault_") {
+            let (_, val) = item.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if let Ok(rec) = bincode::deserialize::<RecoveryVaultRecord>(&val) {
+                vaults.push(rec);
+            }
+        }
+        Ok(vaults)
+    }
     
     // Helper methods for encryption
     
@@ -714,6 +818,46 @@ mod tests {
 
         reopened.unlock("correct_passphrase").unwrap();
         assert!(reopened.is_unlocked());
+    }
+
+    #[test]
+    fn hd_bip39_passphrase_and_recovery_vault_roundtrip_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("wallet.db");
+
+        let vault = RecoveryVaultRecord {
+            vault_address: "tnova1qvaulttest".to_string(),
+            script_pubkey_hex: "03deadbeef".to_string(),
+            delay_blocks: 144,
+            hot_address: "tnova1qhot".to_string(),
+            recovery_address: "tnova1qrecovery".to_string(),
+            label: "treasury".to_string(),
+            created_at: 1_798_000_000,
+        };
+
+        {
+            let mut storage = WalletStorage::open(&db_path).unwrap();
+            storage.unlock("wallet_unlock_pass").unwrap();
+            storage
+                .store_hd_bip39_passphrase("optional_bip39_25th_word")
+                .unwrap();
+            storage.store_recovery_vault(&vault).unwrap();
+            storage.flush().unwrap();
+        }
+
+        let mut reopened = WalletStorage::open(&db_path).unwrap();
+        reopened.unlock("wallet_unlock_pass").unwrap();
+        assert_eq!(
+            reopened.load_hd_bip39_passphrase().unwrap(),
+            "optional_bip39_25th_word"
+        );
+        let loaded_vault = reopened
+            .load_recovery_vault(&vault.vault_address)
+            .unwrap()
+            .expect("vault must persist across reopen");
+        assert_eq!(loaded_vault.delay_blocks, 144);
+        assert_eq!(loaded_vault.recovery_address, "tnova1qrecovery");
+        assert_eq!(reopened.list_recovery_vaults().unwrap().len(), 1);
     }
 }
 

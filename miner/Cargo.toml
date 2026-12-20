@@ -1,6 +1,6 @@
 [package]
 name = "miner"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT"
 description = "Standalone multi-threaded NIST FIPS 202 SHA3-512 PoW miner for Supernova"

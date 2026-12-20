@@ -172,6 +172,7 @@ fn mine_header_parallel(
     threads: usize,
     timeout: Duration,
     global_stop: Arc<AtomicBool>,
+    round_abort: Arc<AtomicBool>,
 ) -> (Option<BlockHeader>, u64) {
     let found = Arc::new(AtomicBool::new(false));
     let winner: Arc<Mutex<Option<BlockHeader>>> = Arc::new(Mutex::new(None));
@@ -180,6 +181,8 @@ fn mine_header_parallel(
 
     let worker_count = threads.max(1);
     let stride = (u32::MAX as u64 / worker_count as u64).max(1);
+    // Keep rolled timestamps strictly below the +2h consensus future ceiling
+    let max_rolled_ts = base_header.timestamp.saturating_add(600);
 
     let mut handles = Vec::with_capacity(worker_count);
     for worker_id in 0..worker_count {
@@ -195,12 +198,16 @@ fn mine_header_parallel(
         let winner_cl = Arc::clone(&winner);
         let hashes_cl = Arc::clone(&total_hashes);
         let stop_cl = Arc::clone(&global_stop);
+        let abort_cl = Arc::clone(&round_abort);
 
         handles.push(std::thread::spawn(move || {
             let mut local_hashes: u64 = 0;
             let mut nonce = start_nonce;
             loop {
-                if found_cl.load(Ordering::Relaxed) || stop_cl.load(Ordering::Relaxed) {
+                if found_cl.load(Ordering::Relaxed)
+                    || stop_cl.load(Ordering::Relaxed)
+                    || abort_cl.load(Ordering::Relaxed)
+                {
                     break;
                 }
                 header.nonce = nonce;
@@ -219,7 +226,19 @@ fn mine_header_parallel(
                     }
                 }
                 if nonce == end_nonce {
-                    break;
+                    // 32-bit nonce slice exhausted before timeout: roll header timestamp forward
+                    // (bounded well below +2h consensus limit) so fast rigs never re-hash identical work.
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let next_ts = header.timestamp.max(now_unix).saturating_add(1);
+                    if next_ts > max_rolled_ts {
+                        break;
+                    }
+                    header.timestamp = next_ts;
+                    nonce = start_nonce;
+                    continue;
                 }
                 nonce = nonce.wrapping_add(1);
             }
@@ -246,6 +265,17 @@ async fn main() {
         cli.rpc_url, threads
     );
     if let Some(ref addr) = cli.address {
+        let lower = addr.trim().to_ascii_lowercase();
+        if !(lower.starts_with("nova1")
+            || lower.starts_with("tnova1")
+            || lower.starts_with("rnova1"))
+        {
+            error!(
+                "Invalid payout address '{}': expected Bech32m prefix nova1 (mainnet), tnova1 (testnet), or rnova1 (regtest)",
+                addr
+            );
+            std::process::exit(1);
+        }
         info!("Payout address: {}", addr);
     }
 
@@ -329,18 +359,64 @@ async fn main() {
         let header_for_mining = candidate.header().clone();
         let refresh = Duration::from_secs(cli.template_refresh_secs.max(5));
         let stop_for_round = Arc::clone(&stop_flag);
+        let round_abort = Arc::new(AtomicBool::new(false));
 
+        // Fast 2s chain-tip watcher: immediately aborts stale work if a peer solves this height.
+        let watcher_abort = Arc::clone(&round_abort);
+        let watcher_stop = Arc::clone(&stop_flag);
+        let watcher_client = client.clone();
+        let watcher_url = cli.rpc_url.clone();
+        let watcher_key = cli.api_key.clone();
+        let expected_prev = tpl.previousblockhash.clone();
+        let watcher_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await; // skip immediate tick
+            while !watcher_abort.load(Ordering::Relaxed) && !watcher_stop.load(Ordering::Relaxed) {
+                interval.tick().await;
+                if let Ok(Value::String(tip_hash)) = rpc_call(
+                    &watcher_client,
+                    &watcher_url,
+                    watcher_key.as_deref(),
+                    "getbestblockhash",
+                    json!([]),
+                )
+                .await
+                {
+                    if !tip_hash.eq_ignore_ascii_case(&expected_prev) {
+                        info!(
+                            "Chain tip advanced ({} -> {}); refreshing template immediately",
+                            &expected_prev[..expected_prev.len().min(12)],
+                            &tip_hash[..tip_hash.len().min(12)]
+                        );
+                        watcher_abort.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let abort_for_round = Arc::clone(&round_abort);
         let (solved, hashes) = match tokio::task::spawn_blocking(move || {
-            mine_header_parallel(header_for_mining, threads, refresh, stop_for_round)
+            mine_header_parallel(
+                header_for_mining,
+                threads,
+                refresh,
+                stop_for_round,
+                abort_for_round,
+            )
         })
         .await
         {
             Ok(r) => r,
             Err(e) => {
+                round_abort.store(true, Ordering::SeqCst);
+                watcher_handle.abort();
                 error!("Mining worker join error: {}", e);
                 continue;
             }
         };
+        round_abort.store(true, Ordering::SeqCst);
+        watcher_handle.abort();
 
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let hps = hashes as f64 / elapsed;

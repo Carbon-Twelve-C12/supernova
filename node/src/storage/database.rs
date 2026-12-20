@@ -1458,6 +1458,50 @@ impl BlockchainDB {
         }
     }
 
+    /// Scan live UTXOs matching any script in `target_scripts`, returning
+    /// `(txid, vout, output, confirm_height)` for standalone wallets and explorers.
+    pub fn find_utxos_by_scripts(
+        &self,
+        target_scripts: &[Vec<u8>],
+    ) -> Result<
+        Vec<(
+            [u8; 32],
+            u32,
+            supernova_core::types::transaction::TransactionOutput,
+            u64,
+        )>,
+        StorageError,
+    > {
+        if target_scripts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut matched = Vec::new();
+        for item in self.utxos.iter() {
+            let (key, val) = item?;
+            if key.len() != 36 {
+                continue;
+            }
+            let output: supernova_core::types::transaction::TransactionOutput =
+                match bincode::deserialize(&val) {
+                    Ok(o) => o,
+                    Err(_) => continue,
+                };
+            if target_scripts
+                .iter()
+                .any(|s| s.as_slice() == output.script_pubkey())
+            {
+                let mut txid = [0u8; 32];
+                txid.copy_from_slice(&key[..32]);
+                let mut vout_bytes = [0u8; 4];
+                vout_bytes.copy_from_slice(&key[32..36]);
+                let vout = u32::from_be_bytes(vout_bytes);
+                let confirm_height = self.get_utxo_height(&txid, vout)?.unwrap_or(0);
+                matched.push((txid, vout, output, confirm_height));
+            }
+        }
+        Ok(matched)
+    }
+
     /// Execute a batch operation atomically
     pub fn execute_batch(&self, batch: BatchOperation) -> Result<(), StorageError> {
         if batch.is_empty() {

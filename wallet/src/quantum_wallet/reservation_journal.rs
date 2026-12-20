@@ -295,6 +295,32 @@ impl ReservationJournal {
             })
     }
 
+    /// Convenience helper for chain scanners: mark every `SubmittedUncertain` reservation
+    /// referencing `outpoint` (`"<txid_hex>:<vout>"`) as terminally `ConfirmedSpent`.
+    pub fn confirm_spent_by_outpoint(
+        &mut self,
+        outpoint: &str,
+        height: u64,
+        now_unix: u64,
+    ) -> Result<usize, ReservationError> {
+        let matching_ids: Vec<String> = self
+            .records
+            .iter()
+            .filter(|(_, rec)| {
+                rec.state == ReservationState::SubmittedUncertain
+                    && rec.outpoints.iter().any(|op| op == outpoint)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        let mut confirmed = 0usize;
+        for id in matching_ids {
+            self.confirm_spent(&id, height, now_unix)?;
+            confirmed += 1;
+        }
+        Ok(confirmed)
+    }
+
     /// Step 3b: Mark a non-confirmed reservation as `AbandonedTombstone`.
     /// Outpoints remain locked as tombstones until verified unspent after reorg safety depth.
     pub fn abandon(
@@ -430,5 +456,32 @@ mod tests {
             .expect("confirm spent");
         assert!(recovered.abandon("res-1", 111).is_err());
         assert!(recovered.release_abandoned_tombstone("res-1").is_err());
+    }
+
+    #[test]
+    fn confirm_spent_by_outpoint_settles_uncertain_reservation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut journal = ReservationJournal::open(tmp.path().join("res.json")).expect("open");
+
+        journal
+            .reserve("res-op", vec!["aa".repeat(32) + ":0"], 100)
+            .expect("reserve");
+        journal
+            .mark_submitted_uncertain("res-op", "tx999", 101)
+            .expect("mark uncertain");
+
+        let outpoint = "aa".repeat(32) + ":0";
+        let settled = journal
+            .confirm_spent_by_outpoint(&outpoint, 500, 102)
+            .expect("confirm by outpoint");
+        assert_eq!(settled, 1);
+        assert_eq!(
+            journal.get("res-op").map(|r| r.state),
+            Some(ReservationState::ConfirmedSpent)
+        );
+        // ConfirmedSpent is terminal: outpoint remains permanently locked against re-spending
+        assert!(journal.is_outpoint_locked(&outpoint));
+        assert!(journal.abandon("res-op", 103).is_err());
+        assert!(journal.reserve("res-dup", vec![outpoint], 104).is_err());
     }
 }

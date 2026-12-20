@@ -79,9 +79,9 @@ pub struct BuilderConfig {
 impl Default for BuilderConfig {
     fn default() -> Self {
         Self {
-            fee_rate: 1000, // 1000 attonovas per byte
+            fee_rate: 1000, // 1000 attonovas per vbyte
             min_fee: 10000, // Minimum 10000 attonovas
-            max_tx_size: 100_000, // 100 KB max (quantum signatures are large)
+            max_tx_size: 400_000, // 400 KB max (supports multi-address ML-DSA-87 & SLH-DSA-256s consolidation)
             coin_selection: CoinSelectionStrategy::BranchAndBound,
             dust_threshold: 546,
         }
@@ -333,8 +333,7 @@ impl TransactionBuilder {
             .iter()
             .try_fold(0u64, |acc, o| acc.checked_add(o.value))
             .ok_or_else(|| TransactionError::InvalidAmount("Output amount overflow".to_string()))?;
-        let scheme = self.inputs[0].keypair.scheme;
-        let fee = self.estimate_fee_for_scheme(self.inputs.len(), self.outputs.len() + 1, scheme)?;
+        let fee = self.estimate_fee_for_selected_inputs(self.outputs.len() + 1)?;
         
         // Calculate change
         let total_spent = output_total.checked_add(fee)
@@ -527,7 +526,31 @@ impl TransactionBuilder {
         Self::estimate_transaction_size_for_scheme(num_inputs, num_outputs, KeyScheme::default())
     }
 
-    /// Estimate full serialized byte size for a given PQ signing scheme (including pubkey + sig).
+    /// Estimate fee accurately across heterogeneous selected inputs (e.g. mixed ML-DSA-87 + SLH-DSA-256s).
+    fn estimate_fee_for_selected_inputs(&self, num_outputs: usize) -> Result<u64, TransactionError> {
+        const BASE_SIZE: usize = 32;
+        const INPUT_SIZE: usize = 32 + 4 + 16 + 4;
+        const OUTPUT_SIZE: usize = 8 + 42;
+        let base = BASE_SIZE + (self.inputs.len() * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE);
+        let witness_bytes: usize = self
+            .inputs
+            .iter()
+            .map(|inp| Self::witness_bytes_for_scheme(inp.keypair.scheme))
+            .sum();
+        let vbytes = base.saturating_add(witness_bytes.saturating_add(3) / 4);
+        let fee = (vbytes as u64).saturating_mul(self.config.fee_rate);
+        Ok(fee.max(self.config.min_fee))
+    }
+
+    fn witness_bytes_for_scheme(scheme: KeyScheme) -> usize {
+        match scheme {
+            KeyScheme::MlDsa87 => 4627 + 2592 + 64,
+            KeyScheme::MlDsa65 => 3309 + 1952 + 64,
+            KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 64,
+        }
+    }
+
+    /// Estimate full serialized byte size for a given PQ signing scheme (scales witness by `num_inputs`).
     pub fn estimate_transaction_size_for_scheme(
         num_inputs: usize,
         num_outputs: usize,
@@ -536,15 +559,11 @@ impl TransactionBuilder {
         const BASE_SIZE: usize = 32;
         const INPUT_SIZE: usize = 32 + 4 + 16 + 4; // txid + vout + empty script_sig/overhead + sequence
         const OUTPUT_SIZE: usize = 8 + 42; // value + 34B versioned script_pubkey + bincode len
-        let witness_bytes = match scheme {
-            KeyScheme::MlDsa87 => 4627 + 2592 + 32,
-            KeyScheme::MlDsa65 => 3309 + 1952 + 32,
-            KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 32,
-        };
+        let witness_bytes = Self::witness_bytes_for_scheme(scheme).saturating_mul(num_inputs.max(1));
         BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE) + witness_bytes
     }
 
-    /// Estimate SegWit virtual bytes (`base_bytes + ceil(witness_bytes / 4)`).
+    /// Estimate SegWit virtual bytes (`base_bytes + ceil(witness_bytes / 4)`), scaling per-input `SNIG` witnesses.
     pub fn estimate_transaction_vbytes_for_scheme(
         num_inputs: usize,
         num_outputs: usize,
@@ -554,11 +573,7 @@ impl TransactionBuilder {
         const INPUT_SIZE: usize = 32 + 4 + 16 + 4;
         const OUTPUT_SIZE: usize = 8 + 42;
         let base = BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE);
-        let witness_bytes: usize = match scheme {
-            KeyScheme::MlDsa87 => 4627 + 2592 + 32,
-            KeyScheme::MlDsa65 => 3309 + 1952 + 32,
-            KeyScheme::SlhDsa256sColdVault => 29792 + 64 + 32,
-        };
+        let witness_bytes = Self::witness_bytes_for_scheme(scheme).saturating_mul(num_inputs.max(1));
         base.saturating_add(witness_bytes.saturating_add(3) / 4)
     }
     
@@ -746,5 +761,79 @@ mod tests {
 
         tx.verify_authorization_with_heights(200, &get_prevout)
             .expect("multi-address per-input PQ witness consolidation must verify against consensus");
+    }
+
+    #[test]
+    fn test_multi_input_pq_fee_scales_per_input_witness() {
+        let keystore = Keystore::new();
+        let ml_kp = KeyPair::generate_with_scheme_and_hrp(KeyScheme::MlDsa87, Some("ml".to_string()), "nova").unwrap();
+        let slh_kp = KeyPair::generate_with_scheme_and_hrp(
+            KeyScheme::SlhDsa256sColdVault,
+            Some("slh".to_string()),
+            "nova",
+        )
+        .unwrap();
+
+        let one_ml = TransactionBuilder::estimate_transaction_size_for_scheme(1, 2, KeyScheme::MlDsa87);
+        let three_ml = TransactionBuilder::estimate_transaction_size_for_scheme(3, 2, KeyScheme::MlDsa87);
+        assert!(
+            three_ml > one_ml + 2 * 6_000,
+            "3-input ML-DSA-87 size ({}) must include per-input witness overhead beyond 1-input ({})",
+            three_ml,
+            one_ml
+        );
+
+        let u_ml = Utxo {
+            txid: [1u8; 32],
+            vout: 0,
+            address: ml_kp.address.to_string(),
+            script_pubkey: ml_kp.address.to_script_pubkey(),
+            value: 5_000_000,
+            block_height: 10,
+            confirmations: 10,
+            spendable: true,
+            solvable: true,
+            is_coinbase: false,
+            label: None,
+        };
+        let u_slh = Utxo {
+            txid: [2u8; 32],
+            vout: 0,
+            address: slh_kp.address.to_string(),
+            script_pubkey: slh_kp.address.to_script_pubkey(),
+            value: 5_000_000,
+            block_height: 10,
+            confirmations: 10,
+            spendable: true,
+            solvable: true,
+            is_coinbase: false,
+            label: None,
+        };
+
+        let ks = Arc::new(keystore);
+        let mut b_ml = TransactionBuilder::new(ks.clone(), BuilderConfig::default());
+        b_ml.inputs.push(SelectedInput {
+            utxo: u_ml.clone(),
+            keypair: ml_kp.clone(),
+        });
+        let ml_only_fee = b_ml.estimate_fee_for_selected_inputs(2).unwrap();
+
+        let mut b_mixed = TransactionBuilder::new(ks, BuilderConfig::default());
+        b_mixed.inputs.push(SelectedInput {
+            utxo: u_ml,
+            keypair: ml_kp,
+        });
+        b_mixed.inputs.push(SelectedInput {
+            utxo: u_slh,
+            keypair: slh_kp,
+        });
+        let mixed_fee = b_mixed.estimate_fee_for_selected_inputs(2).unwrap();
+
+        assert!(
+            mixed_fee > ml_only_fee * 4,
+            "mixed ML-DSA + SLH-DSA-256s fee ({}) must reflect SLH-DSA ~30 KB witness vs ML-only ({})",
+            mixed_fee,
+            ml_only_fee
+        );
     }
 }

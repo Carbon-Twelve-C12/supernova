@@ -31,6 +31,7 @@ pub async fn dispatch(
         "gettransaction" => get_transaction_rpc(params, node).await,
         "getrawtransaction" => get_raw_transaction_rpc(params, node).await,
         "sendrawtransaction" => send_raw_transaction(params, node).await,
+        "getaddressutxos" => get_address_utxos(params, node).await,
 
         // Mempool methods
         "getmempoolinfo" => get_mempool_info(params, node).await,
@@ -2710,6 +2711,117 @@ async fn create_recovery_vault(
         "hot_address": hot_address,
         "recovery_address": recovery_address,
     }))
+}
+
+/// Query live unspent UTXOs for one or more Supernova Bech32m addresses (v0-v3) directly
+/// from the node's authoritative UTXO set. Works on walletless seed/RPC nodes too.
+async fn get_address_utxos(
+    params: Value,
+    node: web::Data<Arc<ApiFacade>>,
+) -> Result<Value, JsonRpcError> {
+    let raw_addresses: Vec<String> = match params {
+        Value::Array(ref arr) => {
+            if let Some(Value::Array(inner)) = arr.first() {
+                inner
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            }
+        }
+        Value::Object(ref obj) => {
+            if let Some(Value::Array(inner)) = obj.get("addresses") {
+                inner
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(addr) = obj.get("address").and_then(|v| v.as_str()) {
+                vec![addr.trim().to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        Value::String(ref s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    };
+
+    if raw_addresses.is_empty() || raw_addresses.len() > 256 {
+        return Err(JsonRpcError {
+            code: ErrorCode::InvalidParams as i32,
+            message: "Provide between 1 and 256 Bech32m addresses".to_string(),
+            data: None,
+        });
+    }
+
+    let mut script_to_addr: std::collections::HashMap<Vec<u8>, String> =
+        std::collections::HashMap::new();
+    let mut target_scripts: Vec<Vec<u8>> = Vec::new();
+    for addr_str in &raw_addresses {
+        if let Ok((_hrp, desc)) =
+            supernova_core::types::witness_program::OutputDescriptor::from_bech32m(addr_str)
+        {
+            let spk = desc.to_script_pubkey();
+            script_to_addr.insert(spk.clone(), addr_str.clone());
+            target_scripts.push(spk);
+            if desc.program.len() == 32 {
+                script_to_addr.insert(desc.program.clone(), addr_str.clone());
+                target_scripts.push(desc.program);
+            }
+        } else if let Ok(addr) = wallet::quantum_wallet::Address::from_str(addr_str) {
+            let spk = addr.to_script_pubkey();
+            script_to_addr.insert(spk.clone(), addr_str.clone());
+            target_scripts.push(spk);
+            let h_vec = addr.pubkey_hash().to_vec();
+            script_to_addr.insert(h_vec.clone(), addr_str.clone());
+            target_scripts.push(h_vec);
+        } else {
+            return Err(JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: format!("Invalid Supernova Bech32m address: {}", addr_str),
+                data: None,
+            });
+        }
+    }
+
+    let storage = node.storage();
+    let tip_height = storage.get_height().unwrap_or(0);
+    let matches = storage
+        .find_utxos_by_scripts(&target_scripts)
+        .map_err(|e| JsonRpcError {
+            code: ErrorCode::BlockchainError as i32,
+            message: format!("Failed to scan UTXO set: {}", e),
+            data: None,
+        })?;
+
+    let mut out = Vec::with_capacity(matches.len());
+    for (txid, vout, output, confirm_height) in matches {
+        let spk = output.script_pubkey().to_vec();
+        let address = script_to_addr.get(&spk).cloned().unwrap_or_default();
+        let confirmations = if confirm_height > 0 && tip_height >= confirm_height {
+            tip_height.saturating_sub(confirm_height).saturating_add(1)
+        } else if tip_height > 0 {
+            1
+        } else {
+            0
+        };
+        out.push(json!({
+            "address": address,
+            "txid": hex::encode(txid),
+            "vout": vout,
+            "value": output.value(),
+            "height": confirm_height,
+            "confirmations": confirmations,
+            "script_pubkey": hex::encode(&spk),
+        }));
+    }
+
+    Ok(json!(out))
 }
 
 /// Decode any Supernova Bech32m address or hex `script_pubkey` (`v0`–`v3` and reserved soft-forks).

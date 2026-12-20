@@ -462,6 +462,19 @@ impl WalletManager {
         storage
             .store_keypair(&rec_kp.address.to_string(), &rec_kp)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = storage.store_recovery_vault(&wallet::quantum_wallet::storage::RecoveryVaultRecord {
+            vault_address: vault_addr.clone(),
+            script_pubkey_hex: script_hex.clone(),
+            delay_blocks,
+            hot_address: hot_kp.address.to_string(),
+            recovery_address: rec_kp.address.to_string(),
+            label: base_label,
+            created_at: now_unix,
+        });
         if self.keystore.is_hd_enabled() {
             if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
                 let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
@@ -487,18 +500,24 @@ impl WalletManager {
             .map_err(|e| WalletManagerError::UtxoError(e.to_string()))
     }
     
-    /// List unspent outputs
+    /// List unspent outputs (filtering out outpoints locked by active reservations)
     pub fn list_unspent(
         &self,
         min_conf: u64,
         max_conf: u64,
         addresses: Option<Vec<String>>,
     ) -> Result<Vec<Utxo>, WalletManagerError> {
-        self.utxo_index.list_unspent(
-            min_conf,
-            max_conf,
-            addresses.as_deref(),
-        ).map_err(|e| WalletManagerError::UtxoError(e.to_string()))
+        let mut utxos = self
+            .utxo_index
+            .list_unspent(min_conf, max_conf, addresses.as_deref())
+            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
+        if let Ok(journal) = self.reservation_journal.read() {
+            utxos.retain(|u| {
+                let outpoint = format!("{}:{}", hex::encode(u.txid), u.vout);
+                !journal.is_outpoint_locked(&outpoint)
+            });
+        }
+        Ok(utxos)
     }
     
     /// Scan a block for transactions relevant to wallet
@@ -538,68 +557,95 @@ impl WalletManager {
     ) -> Result<(), WalletManagerError> {
         let tx_hash = tx.hash();
         
-        // Check outputs for any to our addresses
+        // Also match any persisted `v3` Recovery Vault scripts owned by this wallet.
+        let owned_vaults: Vec<(String, Vec<u8>)> = self
+            .storage
+            .read()
+            .ok()
+            .and_then(|s| s.list_recovery_vaults().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| hex::decode(&v.script_pubkey_hex).ok().map(|spk| (v.vault_address, spk)))
+            .collect();
+
+        // Check outputs for any to our addresses or owned v3 Recovery Vaults
         for (vout, output) in tx.outputs().iter().enumerate() {
-            // Try to match output script to wallet addresses
-            // For now, simplified matching by script_pubkey
             let script_pubkey = output.script_pubkey();
-            
-            // Check if this output belongs to any of our addresses (matches both
-            // canonical 34-byte versioned OutputDescriptors `v0`/`v1`/`v2` AND legacy 32-byte hashes)
+            let mut matched_addr: Option<String> = None;
+
             for wallet_addr in wallet_addresses {
                 if let Ok(addr) = wallet::quantum_wallet::Address::from_str(wallet_addr) {
                     if script_pubkey == addr.to_script_pubkey().as_slice()
                         || script_pubkey == addr.pubkey_hash()
                     {
-                        // This output is ours!
-                        let utxo = Utxo {
-                            txid: tx_hash,
-                            vout: vout as u32,
-                            address: wallet_addr.clone(),
-                            value: output.value(),
-                            script_pubkey: script_pubkey.to_vec(),
-                            block_height,
-                            confirmations: 1, // Will be updated
-                            spendable: true,
-                            solvable: true,
-                            label: None,
-                            is_coinbase: tx.is_coinbase(),
-                        };
-                        
-                        // Add UTXO to index
-                        self.utxo_index.add_utxo(utxo.clone())
-                            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-                        
-                        // Save UTXO to storage
-                        self.storage.read()
-                            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-                            .store_utxo(&utxo)
-                            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-                        
-                        tracing::info!("Found wallet UTXO: {} NOVA at {}:{}",
-                            utxo.value as f64 / 100_000_000.0,
-                            hex::encode(&tx_hash[..8]),
-                            vout
-                        );
+                        matched_addr = Some(wallet_addr.clone());
                         break;
                     }
                 }
             }
+            if matched_addr.is_none() {
+                for (vault_addr, vault_spk) in &owned_vaults {
+                    if script_pubkey == vault_spk.as_slice() {
+                        matched_addr = Some(vault_addr.clone());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(owner_addr) = matched_addr {
+                let utxo = Utxo {
+                    txid: tx_hash,
+                    vout: vout as u32,
+                    address: owner_addr,
+                    value: output.value(),
+                    script_pubkey: script_pubkey.to_vec(),
+                    block_height,
+                    confirmations: 1, // Will be updated
+                    spendable: true,
+                    solvable: true,
+                    label: None,
+                    is_coinbase: tx.is_coinbase(),
+                };
+
+                self.utxo_index
+                    .add_utxo(utxo.clone())
+                    .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
+
+                self.storage
+                    .read()
+                    .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
+                    .store_utxo(&utxo)
+                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+
+                tracing::info!(
+                    "Found wallet UTXO: {} SNV at {}:{}",
+                    utxo.value as f64 / 100_000_000.0,
+                    hex::encode(&tx_hash[..8]),
+                    vout
+                );
+            }
         }
         
-        // Check inputs to mark spent UTXOs
+        // Check inputs to mark spent UTXOs and settle reservation journal entries
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         for input in tx.inputs() {
             let prev_txid = input.prev_tx_hash();
             let prev_vout = input.prev_output_index();
-            
-            // Check if this spends one of our UTXOs (always prune from disk even if
-            // already marked pending-spent in memory during broadcast).
+            let outpoint = format!("{}:{}", hex::encode(prev_txid), prev_vout);
+
             if !self.utxo_index.is_spent(&prev_txid, prev_vout) {
                 if let Ok(_utxo) = self.utxo_index.get_utxo(&prev_txid, prev_vout) {
-                    self.utxo_index.mark_spent(&prev_txid, prev_vout)
+                    self.utxo_index
+                        .mark_spent(&prev_txid, prev_vout)
                         .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
                     tracing::info!("UTXO spent: {}:{}", hex::encode(&prev_txid[..8]), prev_vout);
                 }
+            }
+            if let Ok(mut journal) = self.reservation_journal.write() {
+                let _ = journal.confirm_spent_by_outpoint(&outpoint, block_height, now_unix);
             }
             if let Ok(storage_guard) = self.storage.read() {
                 let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
@@ -843,7 +889,7 @@ impl WalletManager {
             .store_utxo(&utxo)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
         
-        tracing::info!("Added test UTXO: {} NOVA to address {}", 
+        tracing::info!("Added test UTXO: {} SNV to address {}", 
             amount as f64 / 100_000_000.0, address);
         
         Ok(())

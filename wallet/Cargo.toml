@@ -1,8 +1,16 @@
 [package]
 name = "wallet"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT"
+
+[[bin]]
+name = "supernova-wallet"
+path = "src/main.rs"
+
+[[bin]]
+name = "wallet"
+path = "src/bin/wallet.rs"
 
 [dependencies]
 # Core blockchain dependencies
@@ -41,7 +49,7 @@ tracing-subscriber = "0.3"
 tokio = { version = "1.0", features = ["full"] }
 
 # HTTP client for network communication
-reqwest = { version = "0.11", features = ["blocking"] }
+reqwest = { version = "0.11", features = ["blocking", "json"] }
 
 # Bitcoin and HD wallet
 bitcoin = { version = "0.31.0", features = ["rand", "serde"] }
@@ -51,7 +59,7 @@ chrono = { version = "0.4.31", features = ["serde"] }
 # UI and CLI
 ratatui = "0.25.0"
 crossterm = "0.27.0"
-clap = { version = "4.4", features = ["derive"] }
+clap = { version = "4.4", features = ["derive", "env"] }
 shellexpand = "3.1.0"
 anyhow = "1.0"
 log = "0.4"
