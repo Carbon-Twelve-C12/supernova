@@ -78,7 +78,15 @@ jobs:
         
       - name: Generate SBOM (CycloneDX format)
         run: |
-          cargo cyclonedx --format json --override-filename sbom
+          set -euo pipefail
+          cargo cyclonedx --format json --override-filename sbom --manifest-path node/Cargo.toml
+          if [ -f node/sbom.cdx.json ]; then
+            cp node/sbom.cdx.json sbom.json
+          elif [ -f node/sbom.json ]; then
+            cp node/sbom.json sbom.json
+          else
+            cp "$(find . -maxdepth 3 -name 'sbom*.json' | head -n 1)" sbom.json
+          fi
           echo "SBOM generated: $(wc -c < sbom.json) bytes"
           
       - name: Upload SBOM artifact

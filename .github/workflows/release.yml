@@ -51,13 +51,30 @@ jobs:
         run: cargo install --locked cargo-cyclonedx
 
       - name: Generate workspace SBOM
-        run: cargo cyclonedx --format json --override-filename supernova-sbom
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --format json --override-filename supernova-sbom --manifest-path node/Cargo.toml
+          if [ -f node/supernova-sbom.cdx.json ]; then
+            cp node/supernova-sbom.cdx.json supernova-sbom.json
+          elif [ -f node/supernova-sbom.json ]; then
+            cp node/supernova-sbom.json supernova-sbom.json
+          else
+            FOUND="$(find . -maxdepth 3 -name 'supernova-sbom*.json' | head -n 1)"
+            if [ -z "$FOUND" ]; then
+              echo "::error::cargo-cyclonedx did not produce supernova-sbom*.json"
+              exit 1
+            fi
+            cp "$FOUND" supernova-sbom.json
+          fi
+          test -s supernova-sbom.json
+          echo "Generated supernova-sbom.json ($(wc -c < supernova-sbom.json) bytes)"
 
       - name: Upload SBOM
         uses: actions/upload-artifact@v4
         with:
           name: sbom
           path: supernova-sbom.json
+          if-no-files-found: error
           retention-days: 90
 
   build:
