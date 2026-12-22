@@ -9,23 +9,24 @@ use std::net::IpAddr;
 fn test_rate_limit_at_exact_boundary() {
     // EDGE CASE: Exactly at rate limit boundary
     let limit = ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE;
-    assert_eq!(limit, 60, "Exactly 60 requests per minute");
-    
+    assert_eq!(limit, 240, "Exactly 240 requests per minute");
+    let per_endpoint = ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE;
+
     let limiter = ApiRateLimiter::new();
     let ip: IpAddr = "192.168.1.1".parse().unwrap();
-    
-    // Make exactly 30 requests (per-endpoint limit is 30, not 60)
-    for _ in 0..30 {
+
+    // Make exactly `per_endpoint` requests (180/min per endpoint < 240/min per IP)
+    for _ in 0..per_endpoint {
         let result = limiter.check_rate_limit(ip, "test", false);
         assert!(result.is_ok(), "Requests up to endpoint limit should succeed");
         limiter.complete_request(ip);
     }
-    
-    // 31st request should fail (per-endpoint limit)
+
+    // Next request should fail (per-endpoint limit)
     let over_limit = limiter.check_rate_limit(ip, "test", false);
     assert!(over_limit.is_err(), "Request over endpoint limit should fail");
-    
-    println!("✓ Rate limit exact boundary (60 requests)");
+
+    println!("✓ Rate limit exact boundary ({} req/min, {} per-endpoint)", limit, per_endpoint);
 }
 
 #[test]
@@ -44,9 +45,9 @@ fn test_rate_limit_zero_requests() {
 fn test_concurrent_request_limit_exactly() {
     // EDGE CASE: Exactly at concurrent request limit
     let max_concurrent = ApiRateLimitConfig::MAX_CONCURRENT_REQUESTS_PER_IP;
-    assert_eq!(max_concurrent, 5, "Max 5 concurrent requests");
-    
-    println!("✓ Concurrent limit exactly 5");
+    assert_eq!(max_concurrent, 24, "Max 24 concurrent requests");
+
+    println!("✓ Concurrent limit exactly {}", max_concurrent);
 }
 
 #[test]
@@ -54,12 +55,12 @@ fn test_expensive_endpoint_multiplier_boundary() {
     // EDGE CASE: Expensive endpoint cost calculation
     let multiplier = ApiRateLimitConfig::EXPENSIVE_ENDPOINT_MULTIPLIER;
     assert_eq!(multiplier, 10, "Expensive endpoints count as 10x");
-    
-    // With 60 req/min limit, can only make 6 expensive requests
+
+    // With 240 req/min limit, can make 24 expensive requests per minute
     let max_expensive = ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE / multiplier;
-    assert_eq!(max_expensive, 6, "Can make 6 expensive requests per minute");
-    
-    println!("✓ Expensive endpoint math: 6 requests max");
+    assert_eq!(max_expensive, 24, "Can make 24 expensive requests per minute");
+
+    println!("✓ Expensive endpoint math: {} requests max", max_expensive);
 }
 
 #[test]
@@ -75,12 +76,12 @@ fn test_batch_size_limit() {
 fn test_rate_limit_per_endpoint_boundary() {
     // EDGE CASE: Per-endpoint limit boundary
     let per_endpoint = ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE;
-    assert_eq!(per_endpoint, 30, "Max 30 requests per endpoint");
-    
-    // Per-endpoint is more restrictive than global (60)
+    assert_eq!(per_endpoint, 180, "Max 180 requests per endpoint");
+
+    // Per-endpoint is more restrictive than global (240)
     assert!(per_endpoint < ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE);
-    
-    println!("✓ Per-endpoint limit (30) more restrictive than global (60)");
+
+    println!("✓ Per-endpoint limit (180) more restrictive than global (240)");
 }
 
 #[test]
@@ -146,8 +147,8 @@ fn test_api_rate_limit_config_validation() {
     
     // Per-endpoint should be more restrictive
     assert!(endpoint_limit < global_limit, "Endpoint limit should be more restrictive");
-    assert_eq!(endpoint_limit, 30);
-    assert_eq!(global_limit, 60);
+    assert_eq!(endpoint_limit, 180);
+    assert_eq!(global_limit, 240);
     
     println!("✓ Rate limit configuration internally consistent");
 }

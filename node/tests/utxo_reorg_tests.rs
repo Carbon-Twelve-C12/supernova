@@ -34,11 +34,15 @@ fn test_owner() -> &'static (QuantumKeyPair, Vec<u8>) {
     })
 }
 
-/// Mine a regtest block until it satisfies full `block.validate()` PoW & structural checks.
+/// Mine a regtest block until it satisfies PoW, then verify full structural validation once.
 fn mine(mut block: Block) -> Block {
-    while !block.validate() {
+    while !block.verify_proof_of_work() {
         block.increment_nonce();
     }
+    assert!(
+        block.validate(),
+        "mined regtest block failed full consensus structural validation"
+    );
     block
 }
 
@@ -56,8 +60,34 @@ fn unique_coinbase(tag: u64) -> Transaction {
 }
 
 /// Build a validly mined regtest block containing `transactions` (first must be coinbase).
-fn mined_block(prev_hash: [u8; 32], transactions: Vec<Transaction>) -> Block {
-    let block = Block::new_with_params(1, prev_hash, transactions, REGTEST_BITS);
+/// Automatically attaches the canonical BIP-141 SegWit witness commitment to the coinbase
+/// whenever any non-coinbase transaction carries PQ signatures or witnesses.
+fn mined_block(prev_hash: [u8; 32], mut transactions: Vec<Transaction>) -> Block {
+    let provisional = Block::new_with_params(1, prev_hash, transactions.clone(), REGTEST_BITS);
+    let block = if provisional.has_witness_transactions() {
+        let witness_nonce = [0u8; 32];
+        let commitment_script = provisional.witness_commitment_script(&witness_nonce);
+        let old_cb = &transactions[0];
+        let old_in = &old_cb.inputs()[0];
+        let mut new_outputs = old_cb.outputs().to_vec();
+        new_outputs.push(TransactionOutput::new(0, commitment_script));
+        let new_cb = Transaction::new(
+            2,
+            vec![TransactionInput::new_with_witness(
+                old_in.prev_tx_hash(),
+                old_in.prev_output_index(),
+                old_in.script_sig().to_vec(),
+                old_in.sequence(),
+                vec![witness_nonce.to_vec()],
+            )],
+            new_outputs,
+            old_cb.lock_time(),
+        );
+        transactions[0] = new_cb;
+        Block::new_with_params(2, prev_hash, transactions, REGTEST_BITS)
+    } else {
+        provisional
+    };
     mine(block)
 }
 
@@ -445,21 +475,21 @@ async fn test_reorg_preserves_wallet_balance() -> Result<(), Box<dyn std::error:
 async fn test_reorg_exceeds_max_depth() -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp, _db, mut chain_state, a1) = setup_regtest_chain()?;
 
-    // Advance Chain A 8 blocks past a1 (height 9 -> fork off a1 has distance 8 > MAX_FORK_DISTANCE=6)
+    // Advance Chain A 102 blocks past a1 (height 103 -> fork off a1 has distance 102 > MAX_FORK_DISTANCE=100)
     let mut prev = a1.clone();
-    for i in 0..8u64 {
+    for i in 0..102u64 {
         let block = mined_block(prev.hash(), vec![unique_coinbase(1700 + i)]);
         chain_state.add_block(&block).await?;
         prev = block;
     }
     let tip_before = chain_state.get_best_block_hash();
-    assert_eq!(chain_state.get_height(), 9);
+    assert_eq!(chain_state.get_height(), 103);
 
-    // A fork block branching off a1 exceeds MAX_FORK_DISTANCE (6) and must be rejected
-    let deep_fork_block = mined_block(a1.hash(), vec![unique_coinbase(1800)]);
+    // A fork block branching off a1 exceeds MAX_FORK_DISTANCE (100) and must be rejected
+    let deep_fork_block = mined_block(a1.hash(), vec![unique_coinbase(1900)]);
     let result = chain_state.add_block(&deep_fork_block).await;
     assert!(result.is_err(), "fork exceeding MAX_FORK_DISTANCE must be rejected");
-    assert_eq!(chain_state.get_height(), 9);
+    assert_eq!(chain_state.get_height(), 103);
     assert_eq!(chain_state.get_best_block_hash(), tip_before);
 
     Ok(())

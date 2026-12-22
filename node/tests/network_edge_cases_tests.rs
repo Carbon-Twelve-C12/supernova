@@ -136,7 +136,7 @@ fn test_network_message_size_limits() {
     // EDGE CASE: Message size boundaries
     use node::network::message::MessageSizeLimits;
     
-    assert_eq!(MessageSizeLimits::MAX_MESSAGE_SIZE, 4 * 1024 * 1024);
+    assert_eq!(MessageSizeLimits::MAX_MESSAGE_SIZE, 16 * 1024 * 1024);
     assert_eq!(MessageSizeLimits::MAX_TRANSACTION_SIZE, 1 * 1024 * 1024);
     assert_eq!(MessageSizeLimits::MAX_INVENTORY_SIZE, 512 * 1024);
     

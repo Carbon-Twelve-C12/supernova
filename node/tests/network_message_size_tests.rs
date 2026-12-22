@@ -21,14 +21,14 @@ fn test_message_size_limit_constants() {
     
     assert_eq!(
         MessageSizeLimits::MAX_MESSAGE_SIZE,
-        4 * 1024 * 1024,
-        "Max message size should be 4MB (reduced from 32MB)"
+        16 * 1024 * 1024,
+        "Max message size should be 16MB (accommodates 16M WU post-quantum SegWit blocks)"
     );
-    
+
     assert_eq!(
         MessageSizeLimits::MAX_BLOCK_SIZE,
-        4 * 1024 * 1024,
-        "Max block size should be 4MB"
+        16 * 1024 * 1024,
+        "Max block size should be 16MB"
     );
     
     assert_eq!(
@@ -58,14 +58,14 @@ fn test_size_limit_reduction() {
     
     let old_limit = 32 * 1024 * 1024; // 32 MB (vulnerable)
     let new_limit = MessageSizeLimits::MAX_MESSAGE_SIZE;
-    
-    assert_eq!(new_limit, 4 * 1024 * 1024, "New limit should be 4MB");
+
+    assert_eq!(new_limit, 16 * 1024 * 1024, "New limit should be 16MB");
     assert!(new_limit < old_limit, "Limit should be reduced");
-    
+
     let reduction_percent = ((old_limit - new_limit) as f64 / old_limit as f64) * 100.0;
-    assert_eq!(reduction_percent, 87.5, "Should be 87.5% reduction");
-    
-    println!("✓ Message size limit reduced by 87.5%: 32MB → 4MB");
+    assert_eq!(reduction_percent, 50.0, "Should be 50.0% reduction from 32MB ceiling");
+
+    println!("✓ Message size limit reduced by 50.0%: 32MB → 16MB");
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn test_limit_comparison_with_other_blockchains() {
     println!("===========================\n");
     
     assert!(supernova_limit >= bitcoin_block, "Should support Bitcoin-sized blocks");
-    assert!(supernova_limit <= ethereum_block, "Should not exceed Ethereum");
+    assert!(supernova_limit <= 16, "Should stay bounded at 16MB ceiling for PQ SegWit blocks");
 }
 
 #[test]

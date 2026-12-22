@@ -24,20 +24,20 @@ fn test_rate_limit_config_constants() {
     
     assert_eq!(
         ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE,
-        60,
-        "Max requests per IP should be 60/minute"
+        240,
+        "Max requests per IP should be 240/minute"
     );
-    
+
     assert_eq!(
         ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE,
-        30,
-        "Max requests per endpoint should be 30/minute"
+        180,
+        "Max requests per endpoint should be 180/minute"
     );
-    
+
     assert_eq!(
         ApiRateLimitConfig::MAX_CONCURRENT_REQUESTS_PER_IP,
-        5,
-        "Max concurrent requests should be 5"
+        24,
+        "Max concurrent requests should be 24"
     );
     
     assert_eq!(
@@ -62,11 +62,11 @@ fn test_per_ip_rate_limiting() {
     let rate_limiter = ApiRateLimiter::new();
     let test_ip: IpAddr = "192.168.1.100".parse().unwrap();
     
-    // Try to make 70 requests (exceeds limits)
+    // Try to make 220 requests (exceeds 180/min per-endpoint limit)
     let mut accepted = 0;
     let mut rejected = 0;
-    
-    for _ in 0..70 {
+
+    for _ in 0..220 {
         match rate_limiter.check_rate_limit(test_ip, "getinfo", false) {
             Ok(_) => {
                 accepted += 1;
@@ -75,36 +75,36 @@ fn test_per_ip_rate_limiting() {
             Err(_) => rejected += 1,
         }
     }
-    
-    // Per-endpoint limit (30) is more restrictive than global (60)
-    // So we expect 30 accepted, 40 rejected
-    assert_eq!(accepted, 30, "Should accept exactly 30 requests (per-endpoint limit)");
+
+    // Per-endpoint limit (180) is more restrictive than global (240)
+    // So we expect 180 accepted, 40 rejected
+    assert_eq!(accepted, 180, "Should accept exactly 180 requests (per-endpoint limit)");
     assert_eq!(rejected, 40, "Should reject 40 requests over endpoint limit");
-    
-    println!("✓ Per-IP rate limit: {}/70 accepted, {}/70 rejected (endpoint limit more restrictive)", accepted, rejected);
+
+    println!("✓ Per-IP rate limit: {}/220 accepted, {}/220 rejected (endpoint limit more restrictive)", accepted, rejected);
 }
 
 #[test]
 fn test_per_endpoint_rate_limiting() {
     // SECURITY TEST: Per-endpoint rate limit enforced
-    
+
     let rate_limiter = ApiRateLimiter::new();
     let test_ip: IpAddr = "192.168.1.101".parse().unwrap();
-    
-    // Try to make 40 requests to same endpoint (exceeds 30/endpoint limit)
+
+    // Try to make 200 requests to same endpoint (exceeds 180/endpoint limit)
     let mut accepted = 0;
-    
-    for _ in 0..40 {
+
+    for _ in 0..200 {
         if rate_limiter.check_rate_limit(test_ip, "getblock", false).is_ok() {
             accepted += 1;
             rate_limiter.complete_request(test_ip);
         }
     }
-    
-    // Should accept at most 30 per endpoint
-    assert!(accepted <= 30, "Should not exceed 30 requests per endpoint: {}", accepted);
-    
-    println!("✓ Per-endpoint rate limit: {}/40 requests to 'getblock' accepted", accepted);
+
+    // Should accept at most 180 per endpoint
+    assert!(accepted <= 180, "Should not exceed 180 requests per endpoint: {}", accepted);
+
+    println!("✓ Per-endpoint rate limit: {}/200 requests to 'getblock' accepted", accepted);
 }
 
 #[test]
@@ -157,55 +157,55 @@ fn test_multiple_ips_independent_limits() {
         let handle = thread::spawn(move || {
             let mut count = 0;
             
-            for _ in 0..60 {
+            for _ in 0..240 {
                 if limiter.check_rate_limit(ip, "getinfo", false).is_ok() {
                     count += 1;
                     limiter.complete_request(ip);
                 }
             }
-            
+
             count
         });
         handles.push(handle);
     }
-    
+
     // Collect results
     let results: Vec<_> = handles
         .into_iter()
         .map(|h| h.join().expect("Thread panicked"))
         .collect();
-    
-    // Each IP hits per-endpoint limit (30) before global limit (60)
+
+    // Each IP hits per-endpoint limit (180) before global limit (240)
     for (i, count) in results.iter().enumerate() {
-        assert_eq!(*count, 30, "IP {} should accept 30 requests (endpoint limit)", i);
+        assert_eq!(*count, 180, "IP {} should accept 180 requests (endpoint limit)", i);
     }
-    
-    println!("✓ Independent rate limits: 3 IPs × 30 requests = 90 total (endpoint-limited)");
+
+    println!("✓ Independent rate limits: 3 IPs × 180 requests = 540 total (endpoint-limited)");
 }
 
 #[test]
 fn test_concurrent_request_limiting() {
     // SECURITY TEST: Concurrent request limit prevents queue saturation
-    
+
     let rate_limiter = ApiRateLimiter::new();
     let test_ip: IpAddr = "192.168.1.103".parse().unwrap();
-    
-    // Try to start 10 concurrent requests (max is 5)
+
+    // Try to start 40 concurrent requests (max is 24)
     let mut accepted_concurrent = 0;
     let mut rejected_concurrent = 0;
-    
-    for _ in 0..10 {
+
+    for _ in 0..40 {
         match rate_limiter.check_rate_limit(test_ip, "getblock", false) {
             Ok(_) => accepted_concurrent += 1,
             Err(_) => rejected_concurrent += 1,
         }
     }
-    
-    // Should accept first 5, reject the rest
-    assert!(accepted_concurrent <= 5, "Should not exceed 5 concurrent: {}", accepted_concurrent);
-    assert!(rejected_concurrent >= 5, "Should reject at least 5: {}", rejected_concurrent);
-    
-    println!("✓ Concurrent limit: {}/10 concurrent requests accepted", accepted_concurrent);
+
+    // Should accept first 24, reject the rest
+    assert!(accepted_concurrent <= 24, "Should not exceed 24 concurrent: {}", accepted_concurrent);
+    assert!(rejected_concurrent >= 16, "Should reject at least 16: {}", rejected_concurrent);
+
+    println!("✓ Concurrent limit: {}/40 concurrent requests accepted", accepted_concurrent);
 }
 
 #[test]
@@ -250,13 +250,13 @@ fn test_flood_attack_resistance() {
         }
     }
     
-    // Per-endpoint limit is 30
-    assert_eq!(accepted, 30, "Flood attack limited to 30 requests (per-endpoint limit)");
-    
+    // Per-endpoint limit is 180
+    assert_eq!(accepted, 180, "Flood attack limited to 180 requests (per-endpoint limit)");
+
     let stats = rate_limiter.get_stats();
-    assert_eq!(stats.rate_limited_requests, 970, "Should reject 970 flood requests");
-    
-    println!("✓ Flood attack mitigated: 30/1000 requests accepted, 970 rejected");
+    assert_eq!(stats.rate_limited_requests, 820, "Should reject 820 flood requests");
+
+    println!("✓ Flood attack mitigated: 180/1000 requests accepted, 820 rejected");
 }
 
 #[test]

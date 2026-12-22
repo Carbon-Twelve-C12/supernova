@@ -260,14 +260,33 @@ async fn test_wallet_faucet_and_lightning_routes_extract_api_facade() {
         );
     }
 
-    // Faucet & Lightning routes must never return 500 (200 when enabled, 503 when disabled)
-    for path in ["/api/v1/faucet/status", "/api/v1/lightning/info"] {
-        let req = test::TestRequest::get().uri(path).to_request();
-        let resp = test::call_service(&app, req).await;
+    // Lightning route must never return 500 (200 when enabled, 503 when disabled)
+    let req = test::TestRequest::get()
+        .uri("/api/v1/lightning/info")
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert!(
+        resp.status().is_success() || resp.status().as_u16() == 503,
+        "endpoint /api/v1/lightning/info must extract ApiFacade cleanly (expected 200 or 503, got {})",
+        resp.status()
+    );
+
+    // Faucet route is compiled ONLY under `--features testnet`; production builds must return 404
+    let req = test::TestRequest::get()
+        .uri("/api/v1/faucet/status")
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    if cfg!(feature = "testnet") {
         assert!(
             resp.status().is_success() || resp.status().as_u16() == 503,
-            "endpoint {} must extract ApiFacade cleanly (expected 200 or 503, got {})",
-            path,
+            "testnet faucet endpoint must extract ApiFacade cleanly (expected 200 or 503, got {})",
+            resp.status()
+        );
+    } else {
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "production build must not expose /api/v1/faucet/status (got {})",
             resp.status()
         );
     }
