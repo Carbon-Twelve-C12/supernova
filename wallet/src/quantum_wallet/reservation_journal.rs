@@ -167,6 +167,11 @@ impl ReservationJournal {
         self.outpoint_index.contains_key(outpoint)
     }
 
+    /// All reservations, in no particular order.
+    pub fn records(&self) -> impl Iterator<Item = &ReservationRecord> {
+        self.records.values()
+    }
+
     /// Look up the current reservation record for `reservation_id`.
     pub fn get(&self, reservation_id: &str) -> Option<&ReservationRecord> {
         self.records.get(reservation_id)

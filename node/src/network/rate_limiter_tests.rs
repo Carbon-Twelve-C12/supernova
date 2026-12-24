@@ -30,6 +30,7 @@ mod tests {
             exponential_backoff_enabled: true,
             base_backoff_duration: Duration::from_secs(1),
             max_backoff_duration: Duration::from_secs(3600),
+            ..Default::default()
         };
 
         let limiter = NetworkRateLimiter::new(config);

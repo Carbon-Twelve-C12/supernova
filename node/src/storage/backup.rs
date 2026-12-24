@@ -99,7 +99,16 @@ pub struct BackupManager {
     max_backups: usize,
     backup_interval: Duration,
     metrics: BackupMetrics,
+    include_keys: bool,
 }
+
+/// Files and directories under the database directory that hold private keys.
+const KEY_ENTRIES: [&str; 2] = ["wallet", "peer_id.key"];
+/// Name prefix of backups that contain only `KEY_ENTRIES`.
+const KEY_BACKUP_PREFIX: &str = "supernova_keys_";
+/// The database is copied while the node writes to it, so a copy can turn out torn.
+const MAX_COPY_ATTEMPTS: usize = 3;
+const COPY_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 impl BackupManager {
     pub fn new(
@@ -114,7 +123,120 @@ impl BackupManager {
             max_backups,
             backup_interval,
             metrics: BackupMetrics::new(),
+            include_keys: true,
         }
+    }
+
+    /// Whether `create_backup` includes the wallet and the node's network identity.
+    pub fn with_keys(mut self, include_keys: bool) -> Self {
+        self.include_keys = include_keys;
+        self
+    }
+
+    /// Copy the wallet and network identity now and at every `backup_interval`.
+    ///
+    /// Only keys are copied. They cannot be recovered from anywhere else, they are small, and
+    /// their files are replaced atomically, so a copy is always usable. The chain can be
+    /// downloaded again, and hourly copies of it would fill the disk.
+    ///
+    /// Runs until `stop` fires or its sender is gone. A backup in progress is finished first,
+    /// because half of one would look like a usable backup.
+    pub async fn run_key_backups(&self, mut stop: tokio::sync::oneshot::Receiver<()>) {
+        let mut interval = tokio::time::interval(self.backup_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                _ = interval.tick() => {}
+            }
+            match self.create_key_backup().await {
+                Ok(path) => info!("Backed up wallet and node keys to {:?}", path),
+                Err(e) => {
+                    error!("Backup of wallet and node keys failed: {}", e);
+                    self.metrics.record_backup_failure();
+                }
+            }
+        }
+    }
+
+    /// Copy the wallet and network identity, then delete the oldest such copies.
+    pub async fn create_key_backup(&self) -> Result<PathBuf, StorageError> {
+        let target = self.new_backup_dir(KEY_BACKUP_PREFIX).await?;
+        let db_path = self.db.path().to_path_buf();
+        let result = async {
+            for name in KEY_ENTRIES {
+                let source = db_path.join(name);
+                match fs::metadata(&source).await {
+                    Ok(meta) if meta.is_dir() => {
+                        create_private_dir(&target.join(name)).await?;
+                        self.copy_tree(source, target.join(name), false).await?;
+                    }
+                    Ok(_) => {
+                        fs::copy(&source, target.join(name)).await?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(StorageError::Io(e)),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = fs::remove_dir_all(&target).await;
+            return Err(e);
+        }
+        self.remove_old(KEY_BACKUP_PREFIX).await?;
+        Ok(target)
+    }
+
+    /// Create an empty directory for a new backup, readable only by the node's user.
+    async fn new_backup_dir(&self, prefix: &str) -> Result<PathBuf, StorageError> {
+        create_private_dir(&self.backup_dir).await?;
+        // Millisecond timestamp to prevent collisions on back-to-back backups.
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let path = self.backup_dir.join(format!("{prefix}{timestamp_ms}.db"));
+        create_private_dir(&path).await?;
+        Ok(path)
+    }
+
+    /// Copy the files below `source` to the existing directory `target`. Backups are skipped
+    /// (`backup_dir` may be inside the database directory), and keys if `skip_keys` is set.
+    async fn copy_tree(
+        &self,
+        source: PathBuf,
+        target: PathBuf,
+        skip_keys: bool,
+    ) -> Result<(), StorageError> {
+        let backup_dir = fs::canonicalize(&self.backup_dir).await?;
+        let root = source.clone();
+        let mut pending_dirs = vec![(source, target)];
+        while let Some((src_dir, dst_dir)) = pending_dirs.pop() {
+            let mut entries = fs::read_dir(&src_dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let src_path = entry.path();
+                let name = entry.file_name();
+                let is_key = src_dir == root && KEY_ENTRIES.iter().any(|k| name == *k);
+                if skip_keys && is_key {
+                    continue;
+                }
+                let dest_path = dst_dir.join(&name);
+                let file_type = entry.file_type().await?;
+                if file_type.is_dir() {
+                    if fs::canonicalize(&src_path).await? == backup_dir {
+                        continue;
+                    }
+                    create_private_dir(&dest_path).await?;
+                    pending_dirs.push((src_path, dest_path));
+                } else if file_type.is_file() {
+                    fs::copy(&src_path, &dest_path).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn verify_existing_backups(&self) -> Result<(), StorageError> {
@@ -201,81 +323,65 @@ impl BackupManager {
     }
 
     pub async fn create_backup(&self) -> Result<PathBuf, StorageError> {
-        // Ensure backup directory exists
-        fs::create_dir_all(&self.backup_dir)
-            .await
-            .map_err(StorageError::Io)?;
-
-        // Create backup filename with millisecond timestamp to prevent collisions
-        // on back-to-back backups within the same second.
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-
-        let backup_filename = format!("supernova_backup_{}.db", timestamp_ms);
-        let backup_path = self.backup_dir.join(backup_filename);
-
-        // Flush database to ensure all writes are committed
-        self.db.flush()?;
-
-        // Get the source database directory
-        let db_path = self.db.path().to_path_buf();
-
-        // Create destination directory and recursively copy sled files & subdirs (e.g. `blobs/`)
-        fs::create_dir_all(&backup_path)
-            .await
-            .map_err(StorageError::Io)?;
-
-        let mut pending_dirs: Vec<(PathBuf, PathBuf)> = vec![(db_path, backup_path.clone())];
-        while let Some((src_dir, dst_dir)) = pending_dirs.pop() {
-            let mut entries = fs::read_dir(&src_dir).await.map_err(StorageError::Io)?;
-            while let Some(entry) = entries.next_entry().await.map_err(StorageError::Io)? {
-                let src_path = entry.path();
-                let file_name = src_path
-                    .file_name()
-                    .ok_or_else(|| StorageError::DatabaseError("Invalid file name".to_string()))?;
-                let dest_path = dst_dir.join(file_name);
-                let file_type = entry.file_type().await.map_err(StorageError::Io)?;
-
-                if file_type.is_dir() {
-                    fs::create_dir_all(&dest_path)
-                        .await
-                        .map_err(StorageError::Io)?;
-                    pending_dirs.push((src_path, dest_path));
-                } else if file_type.is_file() {
-                    fs::copy(&src_path, &dest_path)
-                        .await
-                        .map_err(StorageError::Io)?;
+        for attempt in 1..=MAX_COPY_ATTEMPTS {
+            let backup_path = self.new_backup_dir("supernova_backup_").await?;
+            let verification = self.metrics.record_verification_start();
+            let result = self.copy_database(&backup_path).await;
+            verification.complete();
+            match result {
+                Ok(true) => {
+                    self.metrics.record_verification_success();
+                    return Ok(backup_path);
+                }
+                Ok(false) => {
+                    self.metrics.record_verification_failure();
+                    fs::remove_dir_all(&backup_path).await?;
+                    warn!("Backup copy was not consistent (attempt {})", attempt);
+                }
+                Err(e) => {
+                    // Do not leave a partial copy that looks like a backup.
+                    self.metrics.record_verification_failure();
+                    let _ = fs::remove_dir_all(&backup_path).await;
+                    // The running database deletes files that it has replaced. If that happens
+                    // between listing and copying one, the next attempt sees the new files.
+                    let vanished = matches!(
+                        &e,
+                        StorageError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if !vanished || attempt == MAX_COPY_ATTEMPTS {
+                        return Err(e);
+                    }
+                    warn!("A database file changed during the backup (attempt {})", attempt);
                 }
             }
+            // Let the database finish what it was doing.
+            tokio::time::sleep(COPY_RETRY_DELAY).await;
         }
+        Err(StorageError::BackupVerificationFailed)
+    }
 
-        // Verify the backup
-        let verification = self.metrics.record_verification_start();
-        match self.verify_backup(&backup_path).await {
-            Ok(true) => {
-                self.metrics.record_verification_success();
-                verification.complete();
-                Ok(backup_path)
-            }
-            Ok(false) => {
-                self.metrics.record_verification_failure();
-                verification.complete();
-                fs::remove_dir_all(&backup_path)
-                    .await
-                    .map_err(StorageError::Io)?;
-                Err(StorageError::BackupVerificationFailed)
-            }
-            Err(e) => {
-                self.metrics.record_verification_failure();
-                verification.complete();
-                Err(e)
-            }
-        }
+    /// Copy the database to `backup_path` and check the copy.
+    async fn copy_database(&self, backup_path: &Path) -> Result<bool, StorageError> {
+        // Flush database to ensure all writes are committed
+        self.db.flush()?;
+        // A copy that ends earlier than this has lost data; an empty one would pass otherwise.
+        // A reorg to a shorter chain in the meantime costs one more attempt.
+        let min_height = self.db.get_height()?;
+        self.copy_tree(
+            self.db.path().to_path_buf(),
+            backup_path.to_path_buf(),
+            !self.include_keys,
+        )
+        .await?;
+        self.verify_backup_from(backup_path, min_height).await
     }
 
     async fn cleanup_old_backups(&self) -> Result<(), StorageError> {
+        self.remove_old("supernova_backup_").await
+    }
+
+    /// Delete all but the newest `max_backups` backups whose names start with `prefix`.
+    async fn remove_old(&self, prefix: &str) -> Result<(), StorageError> {
         let mut backups = vec![];
         let mut entries = fs::read_dir(&self.backup_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -284,7 +390,7 @@ impl BackupManager {
             let is_backup_entry = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("supernova_backup_"))
+                .map(|n| n.starts_with(prefix))
                 .unwrap_or(false);
             if is_backup_entry && (file_type.is_dir() || file_type.is_file()) {
                 if let Ok(metadata) = entry.metadata().await {
@@ -308,32 +414,49 @@ impl BackupManager {
         Ok(())
     }
 
+    /// Whether the backup opens and contains an intact chain tip.
     async fn verify_backup(&self, backup_path: &Path) -> Result<bool, StorageError> {
-        // For verification, just make sure the directory exists and contains database files
-        if !backup_path.exists() {
+        self.verify_backup_from(backup_path, 0).await
+    }
+
+    /// Like [`Self::verify_backup`], and whether the chain in it has at least this height.
+    async fn verify_backup_from(
+        &self,
+        backup_path: &Path,
+        min_height: u64,
+    ) -> Result<bool, StorageError> {
+        // `conf` is written when the database is created; without it sled would create a new,
+        // empty database here and report success.
+        if !backup_path.join("conf").is_file() {
             return Ok(false);
         }
-
-        // Verify it's a directory after our changes
-        if !backup_path.is_dir() {
-            return Ok(false);
-        }
-
-        // Check for the presence of sled database files
-        let mut entries = fs::read_dir(backup_path).await.map_err(StorageError::Io)?;
-
-        let mut has_db_files = false;
-
-        while let Some(entry) = entries.next_entry().await.map_err(StorageError::Io)? {
-            if entry.file_type().await.map_err(StorageError::Io)?.is_file() {
-                // Found at least one file, assume it's a valid backup
-                has_db_files = true;
-                break;
+        let path = backup_path.to_path_buf();
+        let checked =
+            tokio::task::spawn_blocking(move || BlockchainDB::verify_copy(&path, min_height)).await;
+        match checked {
+            Ok(Ok(intact)) => Ok(intact),
+            Ok(Err(e)) => {
+                warn!("Backup {:?} cannot be read: {}", backup_path, e);
+                Ok(false)
+            }
+            // sled may panic on a damaged file; the copy is unusable either way.
+            Err(e) => {
+                warn!("Backup {:?} cannot be opened: {}", backup_path, e);
+                Ok(false)
             }
         }
-
-        Ok(has_db_files)
     }
+}
+
+/// Create a directory that only the node's user can read.
+async fn create_private_dir(path: &Path) -> Result<(), StorageError> {
+    fs::create_dir_all(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    Ok(())
 }
 
 impl RecoveryManager {
@@ -909,6 +1032,7 @@ async fn verify_blockchain_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::mempool_chain_regressions::{mine, Harness};
     use supernova_core::storage::chain_state::ChainStateConfig;
     use supernova_core::storage::utxo_set::UtxoSet;
     use tempfile::tempdir;
@@ -996,6 +1120,72 @@ mod tests {
         assert!(backup_manager.verify_backup(&backup_path).await?);
 
         Ok(())
+    }
+
+    fn manager(h: &Harness, backup_dir: &Path) -> BackupManager {
+        BackupManager::new(
+            Arc::clone(&h.db),
+            backup_dir.to_path_buf(),
+            5,
+            Duration::from_secs(3600),
+        )
+    }
+
+    /// An empty database opens without errors, so a copy that lost everything looked fine.
+    #[tokio::test]
+    async fn copy_without_the_chain_is_not_a_backup() {
+        let h = Harness::new(0);
+        let backups = tempdir().unwrap();
+        let block = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![]);
+        assert!(h.chain.write().unwrap().add_block_checked(&block).await.unwrap());
+        let path = manager(&h, backups.path()).create_backup().await.unwrap();
+        assert_eq!(BlockchainDB::new(&path).unwrap().get_height().unwrap(), 1);
+        fs::remove_dir_all(&path).await.unwrap();
+
+        // The open files move along, and the copy finds a valid database without any blocks.
+        let moved = h.db.path().with_extension("moved");
+        std::fs::rename(h.db.path(), &moved).unwrap();
+        drop(sled::open(h.db.path()).unwrap());
+        assert!(manager(&h, backups.path()).create_backup().await.is_err());
+        assert_eq!(std::fs::read_dir(backups.path()).unwrap().count(), 0, "left a bad copy");
+        std::fs::remove_dir_all(h.db.path()).unwrap();
+        std::fs::rename(&moved, h.db.path()).unwrap();
+    }
+
+    /// The running database deletes files that it has replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_that_vanishes_during_the_copy_is_no_failure() {
+        let h = Harness::new(0);
+        let (backups, elsewhere) = (tempdir().unwrap(), tempdir().unwrap());
+        let (old, gone) = (h.db.path().join("old"), elsewhere.path().join("old"));
+        loop {
+            std::fs::create_dir(&old).unwrap();
+            for i in 0..200 {
+                std::fs::write(old.join(i.to_string()), b"old").unwrap();
+            }
+            let (copies, from, to) = (backups.path().to_path_buf(), old.clone(), gone.clone());
+            let database = std::thread::spawn(move || {
+                let copy_has_begun = || {
+                    std::fs::read_dir(&copies).unwrap().flatten().any(|copy| {
+                        std::fs::read_dir(copy.path().join("old"))
+                            .is_ok_and(|mut files| files.next().is_some())
+                    })
+                };
+                while !copy_has_begun() {
+                    std::thread::yield_now();
+                }
+                std::fs::rename(from, to).unwrap();
+            });
+            let backup = manager(&h, backups.path()).create_backup().await.unwrap();
+            database.join().unwrap();
+            std::fs::remove_dir_all(&gone).unwrap();
+            if !backup.join("old").exists() {
+                break; // The first copy had some of the files, so this is another one.
+            }
+            // The files vanished too late to matter. Try again.
+            std::fs::remove_dir_all(backup).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(backups.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1104,5 +1294,63 @@ mod tests {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod backup_safety_tests {
+    use super::*;
+
+    fn manager(db: &Arc<BlockchainDB>, dir: PathBuf) -> BackupManager {
+        BackupManager::new(Arc::clone(db), dir, 2, Duration::from_secs(3600))
+    }
+
+    /// Five shipped testnet configs kept backups inside the database directory. Each backup
+    /// then copied itself, level by level, until the disk was full.
+    #[tokio::test]
+    async fn backup_inside_the_database_does_not_copy_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(dir.path()).unwrap());
+        let backup = manager(&db, dir.path().join("backups")).create_backup().await.unwrap();
+        assert!(!backup.join("backups").exists(), "the backup contains itself");
+    }
+
+    /// Wallet keys must be copied automatically, and old copies removed.
+    #[tokio::test]
+    async fn key_backups_hold_only_keys_and_are_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(dir.path()).unwrap());
+        std::fs::create_dir(dir.path().join("wallet")).unwrap();
+        std::fs::write(dir.path().join("wallet/keystore"), b"sealed").unwrap();
+        std::fs::write(dir.path().join("peer_id.key"), b"identity").unwrap();
+        let backups = dir.path().join("backups");
+        let manager = manager(&db, backups.clone());
+        let mut last = PathBuf::new();
+        for _ in 0..4 {
+            last = manager.create_key_backup().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 2);
+        assert_eq!(std::fs::read(last.join("wallet/keystore")).unwrap(), b"sealed");
+        assert_eq!(std::fs::read_dir(&last).unwrap().count(), 2);
+    }
+
+    /// "Verified" must mean that the copy opens and holds the chain tip.
+    #[tokio::test]
+    async fn unreadable_backup_is_not_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(dir.path()).unwrap());
+        db.store_metadata(b"height", &7u64.to_be_bytes()).unwrap();
+        let manager = manager(&db, backups.path().to_path_buf());
+        let backup = manager.create_backup().await.unwrap();
+        assert!(manager.verify_backup(&backup).await.unwrap());
+        for entry in std::fs::read_dir(&backup).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::write(path, b"torn").unwrap();
+            }
+        }
+        assert!(!manager.verify_backup(&backup).await.unwrap_or(false));
     }
 }

@@ -9,6 +9,7 @@ use clap::Parser;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use supernova_core::consensus::capabilities::NetworkProfile;
 use supernova_core::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel, SlhDsaVaultKeyPair};
 use supernova_core::types::transaction::{
     SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
@@ -23,7 +24,7 @@ use std::time::Duration;
 struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:8332")]
     rpc_url: String,
-    #[arg(long, env = "SUPERNOVA_API_KEY")]
+    #[arg(long, env = "SUPERNOVA_API_KEY", hide_env_values = true)]
     api_key: String,
 }
 
@@ -53,6 +54,12 @@ async fn rpc(
         .send()
         .await
         .map_err(|e| format!("HTTP error ({method}): {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(format!(
+            "{url} answered with a redirect (HTTP {}), which is not followed; pass the final --rpc-url",
+            resp.status()
+        ));
+    }
     let body = resp
         .text()
         .await
@@ -88,6 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        // The API key is meant for the configured server only.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let mut seed_hot = [0u8; 32];
@@ -158,6 +167,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (vout_a, val_a) = find_vout_for_script(&raw_a, &vault_script)?;
     let (vout_b, val_b) = find_vout_for_script(&raw_b, &vault_script)?;
+    let spent_a = [TransactionOutput::new(val_a, vault_script.clone())];
+    let spent_b = [TransactionOutput::new(val_b, vault_script.clone())];
+    let chain = rpc(&client, &cli.rpc_url, &cli.api_key, "getblockchaininfo", json!([])).await?;
+    let chain = chain["chain"].as_str().ok_or("missing chain name")?;
+    // Like the node, treat every private chain as a regtest network.
+    let network = NetworkProfile::from_chain_id(chain).unwrap_or(NetworkProfile::Regtest);
     let txid_a = decode_txid(&fund_a_txid_str)?;
     let txid_b = decode_txid(&fund_b_txid_str)?;
 
@@ -170,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         0,
     );
     let premature_sig = hot_kp
-        .sign(&vault_hot_sighash(&premature_hot_tx.signature_hash()))
+        .sign(&vault_hot_sighash(&premature_hot_tx.signature_hash(network, &spent_b)?))
         .map_err(|e| format!("hot sign: {e}"))?;
     let premature_witness = VaultSpendWitness {
         path: VaultSpendPath::HotTimelockedSpend {
@@ -201,7 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![TransactionOutput::new(val_b - 15_000_000, cold_dest_desc.to_script_pubkey())],
         0,
     );
-    let rec_sighash = vault_recovery_sighash(&rec_tx.signature_hash());
+    let rec_sighash = vault_recovery_sighash(&rec_tx.signature_hash(network, &spent_b)?);
     let rec_sig = rec_kp
         .sign(&rec_sighash)
         .map_err(|e| format!("slh-dsa sign: {e}"))?;
@@ -234,7 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         0,
     );
     let hot_sig = hot_kp
-        .sign(&vault_hot_sighash(&hot_tx.signature_hash()))
+        .sign(&vault_hot_sighash(&hot_tx.signature_hash(network, &spent_a)?))
         .map_err(|e| format!("hot sign: {e}"))?;
     let hot_witness = VaultSpendWitness {
         path: VaultSpendPath::HotTimelockedSpend {

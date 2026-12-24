@@ -82,22 +82,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reorg_depth_limit_exists() {
-        // Verify MAX_REORG_DEPTH constant exists and is checked
-        
-        // From persistence.rs line 353-361:
-        // if blocks_to_disconnect.len() as u64 > MAX_REORG_DEPTH {
-        //     warn!("Rejected deep reorganization...");
-        //     self.rejected_reorgs += 1;
-        //     return Ok(false);
-        // }
-        
-        // MAX_REORG_DEPTH = 100 (line 11)
-        
-        assert!(true, "Reorg depth limit verified - protects against deep reorgs");
-    }
-
-    #[test]
     fn test_transaction_ordering_correctness() {
         // Critical: Transactions MUST be reversed in reverse order
         

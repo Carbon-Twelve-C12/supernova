@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
+use super::client_ip::TrustedProxies;
 use super::docs::ApiDoc;
 use super::middleware::auth::ApiAuth;
 use super::middleware::auth_rate_limiter::{AuthRateLimiter, AuthRateLimiterConfig};
@@ -30,7 +31,7 @@ const MIN_API_KEY_LEN: usize = 32;
 /// be rejected. The input is lowercased before comparison, so case variants
 /// like `Change-Me-…` / `REPLACE-ME-…` / `Example-…` are caught too — a
 /// byte-exact check was trivially bypassed by case-swapping README strings.
-const PLACEHOLDER_KEY_MARKERS: &[&str] = &[
+pub(crate) const PLACEHOLDER_KEY_MARKERS: &[&str] = &[
     "change-me",
     "changeme",
     "replace-me",
@@ -43,6 +44,8 @@ const PLACEHOLDER_KEY_MARKERS: &[&str] = &[
     "test",
     "secret",
     "demo",
+    // Written by earlier versions of the MCP server's config generator.
+    "before_start",
 ];
 
 /// Configuration options for the API server.
@@ -71,6 +74,11 @@ pub struct ApiConfig {
     /// API keys (only used if enable_auth is true; never serialized in responses)
     #[serde(default, skip_serializing)]
     pub api_keys: Option<Vec<String>>,
+    /// Reverse proxies (addresses or ranges such as `172.18.0.0/16`) whose `X-Real-IP`
+    /// header gives the client's address. Loopback is always trusted. Without this, all
+    /// clients of a proxy in another container share one rate limit.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     /// Detailed logging
     pub detailed_logging: bool,
     /// Maximum JSON payload size in megabytes
@@ -103,8 +111,11 @@ impl Default for ApiConfig {
             // ran production with a known credential. The server now
             // refuses to start unless the operator supplies a real key.
             api_keys: None,
+            trusted_proxies: Vec::new(),
             detailed_logging: true,
-            max_json_payload_size: 5, // 5 MB
+            // `submitblock` carries a block of up to 16 MiB as hex (32 MiB). A lower limit
+            // refuses the miner's own full blocks.
+            max_json_payload_size: 36,
             request_timeout: 30,      // 30 seconds
         }
     }
@@ -289,6 +300,14 @@ impl ApiServer {
             None
         };
 
+        let trusted_proxies = web::Data::new(
+            TrustedProxies::parse(&config.trusted_proxies).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("api.trusted_proxies: {e}"),
+                )
+            })?,
+        );
         let allowed_origins = config.cors_allowed_origins.clone();
         let enable_docs = config.enable_docs;
         let max_json_payload_bytes = config
@@ -394,6 +413,7 @@ impl ApiServer {
 
             let app = App::new()
                 .app_data(node_data.clone())
+                .app_data(trusted_proxies.clone())
                 .app_data(env_data.clone())
                 .app_data(metrics_data.clone())
                 .app_data(api_rate_limiter.clone())
@@ -505,6 +525,7 @@ mod tests {
         // byte-exact check only caught `CHANGE-ME` and `changeme`, so a
         // simple case-swap of any other placeholder slipped through.
         let placeholder_prefixes = [
+            "SET_32_BYTE_HEX_API_KEY_BEFORE_START",
             "CHANGE-ME-",
             "change-me-",
             "Change-Me-",

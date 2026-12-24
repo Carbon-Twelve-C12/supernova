@@ -10,11 +10,14 @@ use crate::api::error::ApiError;
 use crate::api_facade::ApiFacade;
 use supernova_core::testnet::faucet::FaucetError;
 
-/// Extract the peer IP for rate-limit attribution. Uses the TCP peer address
-/// (Actix-Web's `HttpRequest::peer_addr`) rather than `X-Forwarded-For`; reverse
-/// proxies should terminate at a trusted hop and rewrite the peer address.
+/// Address that faucet requests are counted under.
 fn client_ip(req: &HttpRequest) -> Option<String> {
-    req.peer_addr().map(|addr| addr.ip().to_string())
+    crate::api::client_ip::client_ip(
+        req.peer_addr().map(|addr| addr.ip()),
+        req.headers(),
+        req.app_data::<web::Data<crate::api::client_ip::TrustedProxies>>(),
+    )
+    .map(|ip| ip.to_string())
 }
 
 /// Faucet status response
@@ -316,5 +319,29 @@ pub async fn get_recent_transactions(
                 e
             ))),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::client_ip::TrustedProxies;
+    use actix_web::test::TestRequest;
+
+    /// Behind a reverse proxy, all visitors would otherwise share one faucet limit.
+    #[test]
+    fn visitors_behind_a_trusted_proxy_are_told_apart() {
+        let trusted = web::Data::new(TrustedProxies::parse(&["172.18.0.0/16".into()]).unwrap());
+        let seen = |peer: &str, real_ip: &str| {
+            let req = TestRequest::default()
+                .app_data(trusted.clone())
+                .peer_addr(format!("{peer}:1000").parse().unwrap())
+                .insert_header(("x-real-ip", real_ip))
+                .to_http_request();
+            client_ip(&req).unwrap()
+        };
+        assert_eq!(seen("172.18.0.1", "203.0.113.9"), "203.0.113.9");
+        assert_eq!(seen("172.18.0.1", "203.0.113.10"), "203.0.113.10");
+        assert_eq!(seen("198.51.100.1", "203.0.113.9"), "198.51.100.1");
     }
 }

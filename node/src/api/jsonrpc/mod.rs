@@ -3,33 +3,25 @@
 //! This module implements the JSON-RPC 2.0 API for supernova blockchain.
 
 mod handlers;
+pub(crate) use handlers::network_hrp;
 mod types;
 
 use actix_web::{web, HttpRequest, HttpResponse, Responder, http::header};
 use serde_json::Value;
 use std::sync::Arc;
+use crate::api::client_ip::{client_ip, TrustedProxies};
 use crate::api_facade::ApiFacade;
 use crate::api::rate_limiter::{ApiRateLimiter, ApiRateLimitConfig, is_expensive_endpoint};
 use types::{JsonRpcRequest, JsonRpcResponse, ErrorCode};
 
-/// Extract the client IP for rate limiting. Honors `X-Real-IP` only when the
-/// direct TCP peer is loopback (trusted local reverse proxy such as nginx).
+/// Extract the client IP for rate limiting (see `client_ip`).
 fn extract_client_ip(http_req: &HttpRequest) -> std::net::IpAddr {
-    let peer_ip = http_req
-        .peer_addr()
-        .map(|addr| addr.ip())
-        .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    if peer_ip.is_loopback() {
-        if let Some(real_ip) = http_req
-            .headers()
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-        {
-            return real_ip;
-        }
-    }
-    peer_ip
+    client_ip(
+        http_req.peer_addr().map(|addr| addr.ip()),
+        http_req.headers(),
+        http_req.app_data::<web::Data<TrustedProxies>>(),
+    )
+    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
 /// RAII guard ensuring `ApiRateLimiter::complete_request(client_ip)` always runs
@@ -64,7 +56,7 @@ pub async fn handle_jsonrpc(
     let is_expensive = is_expensive_endpoint(&req.method);
 
     // CRITICAL SECURITY CHECK: Rate limiting
-    if let Err(reason) = rate_limiter.check_rate_limit(client_ip, &req.method, is_expensive) {
+    if let Err(reason) = rate_limiter.check_rate_limit(client_ip, handlers::limiter_key(&req.method), is_expensive) {
         return HttpResponse::TooManyRequests().json(JsonRpcResponse::error(
             id,
             ErrorCode::RateLimitExceeded,
@@ -167,7 +159,7 @@ pub async fn handle_jsonrpc_batch(
         // CRITICAL SECURITY CHECK: Rate limit every sub-request individually so
         // a batch cannot amplify load past the per-request ceilings.
         let is_expensive = is_expensive_endpoint(&req.method);
-        if let Err(reason) = rate_limiter.check_rate_limit(client_ip, &req.method, is_expensive) {
+        if let Err(reason) = rate_limiter.check_rate_limit(client_ip, handlers::limiter_key(&req.method), is_expensive) {
             responses.push(JsonRpcResponse::error(
                 id,
                 ErrorCode::RateLimitExceeded,

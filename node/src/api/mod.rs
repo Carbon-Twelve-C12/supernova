@@ -4,6 +4,7 @@
 //! providing endpoints for blocks, transactions, wallet operations, network information,
 //! environmental data, and Lightning Network functionality.
 
+pub mod client_ip;
 pub mod docs;
 mod error;
 pub mod middleware;
@@ -26,6 +27,7 @@ pub mod jsonrpc;         // JSON-RPC 2.0 API enabled
 
 pub use error::{ApiError, Result};
 pub use server::{ApiConfig, ApiServer};
+pub(crate) use server::PLACEHOLDER_KEY_MARKERS;
 pub use types::*;
 pub use rate_limiter::{ApiRateLimiter, ApiRateLimitConfig, ApiRateLimitStats};
 

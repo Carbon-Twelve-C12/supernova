@@ -41,6 +41,7 @@ mod tests {
     }
 
     fn create_test_transaction(prev_hash: [u8; 32], value: u64) -> Transaction {
+        use supernova_core::consensus::capabilities::NetworkProfile;
         use supernova_core::types::transaction::SignatureSchemeType;
         let mut tx = Transaction::new(
             1,
@@ -49,8 +50,16 @@ mod tests {
             0,
         );
         let kp = test_signing_keypair();
-        tx.sign(&kp.secret_key, &kp.public_key, SignatureSchemeType::Dilithium, 2)
-            .expect("test tx signing");
+        // The pool leaves checking the signature to its callers, so any spent output will do.
+        tx.sign(
+            NetworkProfile::Regtest,
+            &[TransactionOutput::new(value, vec![])],
+            &kp.secret_key,
+            &kp.public_key,
+            SignatureSchemeType::Dilithium,
+            2,
+        )
+        .expect("test tx signing");
         tx
     }
 

@@ -163,6 +163,11 @@ impl OutputDescriptor {
                 actual: public_key.len(),
             });
         }
+        if crate::crypto::quantum::is_degenerate_mldsa_pubkey(public_key) {
+            return Err(WitnessProgramError::MalformedScript(
+                "degenerate ML-DSA-65 public key (all-zero t1 vector)".to_string(),
+            ));
+        }
         Ok(Self {
             version: WitnessVersion::V0MlDsa65,
             program: pq_pubkey_commitment(public_key).to_vec(),
@@ -176,6 +181,11 @@ impl OutputDescriptor {
                 expected: ML_DSA_87_PK_LEN,
                 actual: public_key.len(),
             });
+        }
+        if crate::crypto::quantum::is_degenerate_mldsa_pubkey(public_key) {
+            return Err(WitnessProgramError::MalformedScript(
+                "degenerate ML-DSA-87 public key (all-zero t1 vector)".to_string(),
+            ));
         }
         Ok(Self {
             version: WitnessVersion::V1MlDsa87,
@@ -197,11 +207,14 @@ impl OutputDescriptor {
         })
     }
 
-    /// Build a `v3` opt-in Timelocked Recovery Vault descriptor (`OP_VAULT`-style).
+    /// Build a `v3` opt-in Timelocked Recovery Vault descriptor.
     ///
-    /// Normal hot-key spends must wait `delay_blocks` blocks, while the committed
+    /// Normal hot-key spends enforce a deposit-relative delay
+    /// (`current_height >= utxo_confirm_height + delay_blocks`), while the committed
     /// `recovery_pubkey` (recommended: offline SLH-DSA-256s key) can immediately
-    /// sweep funds to cold storage with zero delay if coercion or compromise occurs.
+    /// sweep funds to cold storage with zero delay (including atomic mempool displacement).
+    /// Note: once a funded vault UTXO has aged past `delay_blocks`, the hot key can spend
+    /// immediately; wallets should generate a fresh `hot_pubkey` per vault.
     pub fn p2pq_recovery_vault(
         delay_blocks: u32,
         hot_pubkey: &[u8],
@@ -218,11 +231,23 @@ impl OutputDescriptor {
                 actual: hot_pubkey.len(),
             });
         }
+        if crate::crypto::quantum::is_degenerate_mldsa_pubkey(hot_pubkey) {
+            return Err(WitnessProgramError::MalformedScript(
+                "degenerate ML-DSA hot public key (all-zero t1 vector)".to_string(),
+            ));
+        }
         if !matches!(recovery_pubkey.len(), SLH_DSA_256S_PK_LEN | ML_DSA_87_PK_LEN) {
             return Err(WitnessProgramError::InvalidPublicKeyLength {
                 expected: SLH_DSA_256S_PK_LEN,
                 actual: recovery_pubkey.len(),
             });
+        }
+        if recovery_pubkey.len() == ML_DSA_87_PK_LEN
+            && crate::crypto::quantum::is_degenerate_mldsa_pubkey(recovery_pubkey)
+        {
+            return Err(WitnessProgramError::MalformedScript(
+                "degenerate ML-DSA recovery public key (all-zero t1 vector)".to_string(),
+            ));
         }
         let commitment = recovery_vault_commitment(hot_pubkey, recovery_pubkey);
         let mut program = Vec::with_capacity(36);
@@ -399,6 +424,11 @@ impl OutputDescriptor {
                         security_level,
                     });
                 }
+                if crate::crypto::quantum::is_degenerate_mldsa_pubkey(public_key) {
+                    return Err(WitnessProgramError::MalformedScript(
+                        "degenerate ML-DSA-65 public key (all-zero t1 vector)".to_string(),
+                    ));
+                }
                 if pq_pubkey_commitment(public_key).as_slice() != self.program.as_slice() {
                     return Err(WitnessProgramError::CommitmentMismatch);
                 }
@@ -414,6 +444,11 @@ impl OutputDescriptor {
                         scheme,
                         security_level,
                     });
+                }
+                if crate::crypto::quantum::is_degenerate_mldsa_pubkey(public_key) {
+                    return Err(WitnessProgramError::MalformedScript(
+                        "degenerate ML-DSA-87 public key (all-zero t1 vector)".to_string(),
+                    ));
                 }
                 if pq_pubkey_commitment(public_key).as_slice() != self.program.as_slice() {
                     return Err(WitnessProgramError::CommitmentMismatch);
@@ -908,6 +943,7 @@ mod tests {
 
     #[test]
     fn test_v3_recovery_vault_full_spend_paths_and_anti_coercion() {
+        use crate::consensus::capabilities::NetworkProfile::Regtest;
         use crate::types::transaction::{Transaction, TransactionInput, TransactionOutput};
 
         let hot_kp = MLDSAPrivateKey::from_seed(&[0xA1u8; 32], MLDSASecurityLevel::Level3);
@@ -923,6 +959,7 @@ mod tests {
         )
         .unwrap();
         let vault_prevout = TransactionOutput::new(500_000, vault_desc.to_script_pubkey());
+        let spent = [vault_prevout.clone()];
         let dest_desc = OutputDescriptor::p2pq_slhdsa_cold_vault(&recovery_kp.public_key).unwrap();
 
         // 1. Hot-key timelocked spend attempt
@@ -932,7 +969,7 @@ mod tests {
             vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
             0,
         );
-        let hot_sighash = vault_hot_sighash(&hot_tx.signature_hash());
+        let hot_sighash = vault_hot_sighash(&hot_tx.signature_hash(Regtest, &spent).unwrap());
         let hot_sig = hot_kp.sign(&hot_sighash).unwrap();
         let hot_witness = VaultSpendWitness {
             path: VaultSpendPath::HotTimelockedSpend {
@@ -960,16 +997,16 @@ mod tests {
 
         // P0-4 fail-closed: missing authoritative UTXO confirmation height MUST be rejected
         // even when the witness-claimed height appears elapsed.
-        assert!(hot_tx.verify_authorization_at_height(1144, lookup).is_err());
+        assert!(hot_tx.verify_authorization_at_height(Regtest, 1144, lookup).is_err());
 
         // Premature hot spend at height 1143 (< 1000 + 144) MUST fail closed!
         assert!(hot_tx
-            .verify_authorization_with_heights(1143, lookup_with_height)
+            .verify_authorization_with_heights(Regtest, 1143, lookup_with_height)
             .is_err());
 
         // Hot spend once timelock elapses at height 1144 MUST succeed with authoritative height!
         assert!(hot_tx
-            .verify_authorization_with_heights(1144, lookup_with_height)
+            .verify_authorization_with_heights(Regtest, 1144, lookup_with_height)
             .is_ok());
 
         // W1-05 regression: forged `utxo_confirm_height = 0` in witness MUST be rejected
@@ -980,7 +1017,7 @@ mod tests {
             vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
             0,
         );
-        let forged_sig = hot_kp.sign(&vault_hot_sighash(&forged_hot_tx.signature_hash())).unwrap();
+        let forged_sig = hot_kp.sign(&vault_hot_sighash(&forged_hot_tx.signature_hash(Regtest, &spent).unwrap())).unwrap();
         let forged_witness = VaultSpendWitness {
             path: VaultSpendPath::HotTimelockedSpend {
                 utxo_confirm_height: 0, // Forged! Real DB confirm height is 1000
@@ -993,20 +1030,20 @@ mod tests {
         };
         forged_hot_tx.inputs_mut()[0].set_witness(vec![forged_witness.encode().unwrap()]);
         assert!(forged_hot_tx
-            .verify_authorization_with_heights(1050, |txid, vout| {
+            .verify_authorization_with_heights(Regtest, 1050, |txid, vout| {
                 lookup(txid, vout).map(|o| (o, Some(confirm_height)))
             })
             .is_err());
 
         // 2. Emergency 0-delay SLH-DSA-256s Recovery Sweep succeeds IMMEDIATELY at height 1000
-        //    AND passes mempool/relay `verify_signature_only()` without `tx.signature_data`!
+        //    AND passes mempool/relay `check_authorization_format()` without `tx.signature_data`!
         let mut rec_tx = Transaction::new(
             2,
             vec![TransactionInput::new([0x11u8; 32], 0, vec![], 0xffffffff)],
             vec![TransactionOutput::new(499_000, dest_desc.to_script_pubkey())],
             0,
         );
-        let rec_sighash = vault_recovery_sighash(&rec_tx.signature_hash());
+        let rec_sighash = vault_recovery_sighash(&rec_tx.signature_hash(Regtest, &spent).unwrap());
         let rec_sig = recovery_kp.sign(&rec_sighash).unwrap();
         let rec_witness = VaultSpendWitness {
             path: VaultSpendPath::RecoverySweep,
@@ -1017,8 +1054,8 @@ mod tests {
             signature: rec_sig,
         };
         rec_tx.inputs_mut()[0].set_witness(vec![rec_witness.encode().unwrap()]);
-        assert!(rec_tx.verify_signature_only().is_ok());
-        assert!(rec_tx.verify_authorization_at_height(confirm_height, lookup).is_ok());
+        assert!(rec_tx.check_authorization_format().is_ok());
+        assert!(rec_tx.verify_authorization_at_height(Regtest, confirm_height, lookup).is_ok());
 
         // 3. Key-substitution attack (attacker swaps recovery_pubkey) MUST fail CommitmentMismatch
         let bad_sig = attacker_kp.sign(&rec_sighash).unwrap();
@@ -1031,7 +1068,7 @@ mod tests {
             signature: bad_sig,
         };
         assert!(matches!(
-            vault_desc.verify_v3_vault_spend(&rec_tx.signature_hash(), &bad_witness, confirm_height),
+            vault_desc.verify_v3_vault_spend(&rec_tx.signature_hash(Regtest, &spent).unwrap(), &bad_witness, confirm_height),
             Err(WitnessProgramError::CommitmentMismatch)
         ));
 

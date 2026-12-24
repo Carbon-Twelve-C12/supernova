@@ -3,6 +3,7 @@ use super::reorg::{
     block_undo_meta_key, block_work_meta_key, coinbase_height_meta_key, utxo_height_meta_key,
     BlockUndoRecord, ReorgChangeSet, SpentUtxoUndo,
 };
+use supernova_core::consensus::chain_params::ChainParams;
 use supernova_core::consensus::chainwork::{self, Work};
 use supernova_core::consensus::difficulty_retarget::{self, RetargetParams};
 use supernova_core::types::block::{Block, MAX_BLOCK_SIZE, MAX_BLOCK_WEIGHT};
@@ -11,17 +12,27 @@ use supernova_core::types::transaction::{Transaction, TransactionOutput};
 use crate::blockchain::checkpoint::{validate_checkpoint, can_reorganize_below};
 use crate::blockchain::invalidation::{InvalidBlockTracker, InvalidBlockTrackerConfig, InvalidationReason};
 use std::cell::RefCell;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-const MAX_REORG_DEPTH: u64 = 100;
-/// Aligned with `MAX_REORG_DEPTH` so valid multi-block forks up to 100 blocks
-/// are not falsely permanently blacklisted before reorg evaluation.
-const MAX_FORK_DISTANCE: u64 = MAX_REORG_DEPTH;
+/// A block that neither extends the tip nor was requested is stored only if its chain has at
+/// least the work ours had this many blocks ago. This keeps strangers from filling the disk
+/// with cheap branches. It never decides which chain wins: a heavier chain is announced by
+/// its headers, and its blocks are then requested.
+const UNREQUESTED_FORK_DEPTH: u64 = 100;
+/// Retarget boundaries remembered by `period_boundary_timestamps`.
+const MAX_CACHED_BOUNDARIES: usize = 64;
+/// Reorgs that undo more blocks than this are reported as errors: payments that most people
+/// consider final were undone.
+const REORG_ALERT_DEPTH: u64 = 6;
+/// A reorg writes what it has so far whenever its pending changes reach this size, so its
+/// memory use does not depend on its depth.
+const REORG_STEP_BYTES: usize = 32 * 1024 * 1024;
+/// Metadata key of an unfinished reorg: the hash it leads to, then the hash it started from.
+const REORG_JOURNAL_KEY: &[u8] = b"reorg_in_progress";
 const FORK_CHOICE_WINDOW: u64 = 10;
 const STALE_TIP_THRESHOLD: Duration = Duration::from_secs(3600);
 /// Maximum seconds a block's timestamp may lead local time (#2.2). Enforced as a
@@ -102,6 +113,38 @@ impl From<&'static str> for StorageError {
     }
 }
 
+/// Hashes of the blocks that left and joined the active chain since the last report.
+///
+/// Both lists are in application order: `disconnected` runs from the old tip down
+/// to the fork point, `connected` from the fork point up to the new tip. Consumers
+/// (mempool, wallet) need the whole set, because a reorg activates blocks that
+/// were first received as side branches.
+#[derive(Clone, Debug, Default)]
+pub struct TipChange {
+    pub disconnected: Vec<[u8; 32]>,
+    pub connected: Vec<[u8; 32]>,
+}
+
+/// Changes of a reorg that are not written yet.
+#[derive(Default)]
+struct ReorgStep {
+    overlay: UtxoOverlay,
+    changes: ReorgChangeSet,
+    /// Approximate memory of the first `measured` changes.
+    size: usize,
+    measured: usize,
+}
+
+impl ReorgStep {
+    /// Whether the changes take at least `limit` bytes. Looks only at what was added since the
+    /// last call.
+    fn is_full(&mut self, limit: usize) -> bool {
+        self.size = self.size.saturating_add(self.changes.size_from(self.measured));
+        self.measured = self.changes.len();
+        self.size >= limit
+    }
+}
+
 #[derive(Clone)]
 pub struct ChainState {
     db: Arc<BlockchainDB>,
@@ -112,12 +155,21 @@ pub struct ChainState {
     last_reorg_time: SystemTime,
     reorg_count: u64,
     active_forks: HashMap<[u8; 32], ForkInfo>,
+    /// First and last timestamps of the retarget period ending at a block, by its hash.
+    boundary_timestamps: Arc<std::sync::Mutex<HashMap<[u8; 32], (u64, u64)>>>,
+    /// See [`ChainState::acceptance_lock`].
+    acceptance: Arc<std::sync::Mutex<()>>,
     last_block_time: SystemTime,
     rejected_reorgs: u64,
     invalid_block_tracker: Arc<InvalidBlockTracker>,
-    /// Per-network consensus parameters (difficulty floor, retarget interval,
-    /// block time) — the validator's source of truth for required difficulty.
-    retarget_params: RetargetParams,
+    /// Consensus parameters of the network this chain belongs to.
+    params: ChainParams,
+    /// Tip that [`ChainState::take_tip_change`] reported last.
+    reported_tip: [u8; 32],
+    /// Blocks undone by the deepest reorg since the node started.
+    max_reorg_depth: u64,
+    /// See [`REORG_STEP_BYTES`].
+    reorg_step_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -172,51 +224,13 @@ impl ChainState {
     /// choice: a caller that forgets to pass network params still enforces real
     /// difficulty rather than silently dropping to the easy regtest floor.
     pub fn new(db: Arc<BlockchainDB>) -> Result<Self, StorageError> {
-        Self::with_params(db, RetargetParams::testnet())
+        Self::with_params(db, ChainParams::testnet())
     }
 
-    /// Open chain state with explicit per-network consensus parameters (tests use
-    /// `RetargetParams::regtest()` for the easy floor; a future multi-network node
-    /// passes the configured network's params here).
-    pub fn with_params(
-        db: Arc<BlockchainDB>,
-        retarget_params: RetargetParams,
-    ) -> Result<Self, StorageError> {
-        // Read height as big-endian bytes (to match how we write it)
-        let current_height = match db.get_metadata(b"height")? {
-            Some(height_bytes) => {
-                if height_bytes.len() >= 8 {
-                    u64::from_be_bytes(height_bytes[..8].try_into()
-                        .map_err(|_| {
-                            // ENHANCED ERROR CONTEXT: Height metadata conversion failure during persistence load
-                            // This is the FINAL error context enhancement for P2-001!
-                            StorageError::DatabaseError(format!(
-                                "Invalid height metadata during persistence initialization. \
-                                 Expected 8 bytes for u64 blockchain height, got {} bytes. \
-                                 This indicates database corruption of the 'height' metadata key. \
-                                 Cannot determine blockchain state. Database recovery required. \
-                                 Raw bytes: {}",
-                                height_bytes.len(),
-                                hex::encode(&height_bytes[..height_bytes.len().min(16)])
-                            ))
-                        })?)
-                } else {
-                    0
-                }
-            }
-            None => 0,
-        };
-
-        let best_block_hash = match db.get_metadata(b"best_hash")? {
-            Some(hash_bytes) => {
-                let mut hash = [0u8; 32];
-                if hash_bytes.len() >= 32 {
-                    hash.copy_from_slice(&hash_bytes[..32]);
-                }
-                hash
-            }
-            None => [0u8; 32],
-        };
+    /// Open chain state for the network that `params` describes. Finishes a reorg that was
+    /// interrupted by a crash, so callers never see a half-way tip.
+    pub fn with_params(db: Arc<BlockchainDB>, params: ChainParams) -> Result<Self, StorageError> {
+        let (current_height, best_block_hash) = Self::read_tip(&db)?;
 
         // One-time height->hash index backfill (#5 migration). Older databases
         // never populated `block_height_index` (its writer had no callers), so
@@ -243,7 +257,7 @@ impl ChainState {
             hex::encode(&best_block_hash[..8])
         );
 
-        Ok(Self {
+        let mut state = Self {
             db,
             current_height,
             best_block_hash,
@@ -252,11 +266,43 @@ impl ChainState {
             last_reorg_time: SystemTime::now(),
             reorg_count: 0,
             active_forks: HashMap::new(),
+            boundary_timestamps: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            acceptance: Arc::default(),
             last_block_time: SystemTime::now(),
             rejected_reorgs: 0,
             invalid_block_tracker: Arc::new(InvalidBlockTracker::new(InvalidBlockTrackerConfig::default())),
-            retarget_params,
-        })
+            params,
+            reported_tip: best_block_hash,
+            max_reorg_depth: 0,
+            reorg_step_bytes: REORG_STEP_BYTES,
+        };
+        state.resume_reorganization()?;
+        state.reported_tip = state.best_block_hash;
+        Ok(state)
+    }
+
+    /// Height and hash of the tip as stored.
+    fn read_tip(db: &BlockchainDB) -> Result<(u64, [u8; 32]), StorageError> {
+        // A damaged value must stop the node. Treating it as "height 0" would make it rebuild
+        // or fork from the wrong tip.
+        let damaged = |key: &str, len: usize| {
+            StorageError::DatabaseError(format!(
+                "Damaged '{key}' metadata ({len} bytes): the chain tip is unknown. \
+                 Restore a backup or resynchronise."
+            ))
+        };
+        // Read height as big-endian bytes (to match how we write it)
+        let height = match db.get_metadata(b"height")? {
+            Some(bytes) => u64::from_be_bytes(
+                bytes[..].try_into().map_err(|_| damaged("height", bytes.len()))?,
+            ),
+            None => 0,
+        };
+        let hash = match db.get_metadata(b"best_hash")? {
+            Some(bytes) => bytes[..].try_into().map_err(|_| damaged("best_hash", bytes.len()))?,
+            None => [0u8; 32],
+        };
+        Ok((height, hash))
     }
 
     pub fn get_height(&self) -> u64 {
@@ -271,7 +317,12 @@ impl ChainState {
     /// floor, retarget interval, block time). The miner and the difficulty gate
     /// both read these so they agree on the required difficulty.
     pub fn retarget_params(&self) -> RetargetParams {
-        self.retarget_params
+        self.params.retarget
+    }
+
+    /// Consensus parameters of the network this chain belongs to.
+    pub fn chain_params(&self) -> ChainParams {
+        self.params
     }
 
     /// Get the invalid block tracker
@@ -318,6 +369,7 @@ impl ChainState {
         self.best_block_hash = genesis_hash;
         self.current_height = 0;
         self.chain_work.insert(genesis_hash, Work::zero());
+        self.reported_tip = genesis_hash;
 
         tracing::info!("Genesis block initialized atomically");
         Ok(())
@@ -332,13 +384,88 @@ impl ChainState {
     /// Add a block and return `Ok(true)` only if it extended or reorganized the active best chain
     /// (returns `Ok(false)` for duplicates, lower-work forks, or rejected reorgs).
     pub async fn add_block_checked(&mut self, block: &Block) -> Result<bool, StorageError> {
-        let block_clone = block.clone();
-        self.process_block(block_clone).await
+        self.process_block(block.clone()).await
+    }
+
+    /// Like [`Self::add_block_checked`], for a block this node asked for because its headers
+    /// belong to a chain with more work. Such a block is stored even while its branch is
+    /// still behind.
+    pub async fn add_requested_block(&mut self, block: &Block) -> Result<bool, StorageError> {
+        self.process(block.clone(), true)
+    }
+
+    /// Held while a block is added and the mempool and wallet follow, so that they see the
+    /// changes of the chain in order. Take it before the lock around the chain state.
+    pub(crate) fn acceptance_lock(&self) -> Arc<std::sync::Mutex<()>> {
+        Arc::clone(&self.acceptance)
+    }
+
+    /// Height of `block` by its parent, or `None` if the parent is unknown.
+    pub(crate) fn height_of(&self, block: &Block) -> Option<u64> {
+        if self.best_block_hash == block.hash() {
+            return Some(self.current_height);
+        }
+        self.expected_height(block)
+    }
+
+    /// Blocks that left and joined the active chain since the last call. Call it while still
+    /// holding the chain write guard, also after a failed `process_block`: the tip may have
+    /// moved before the failure.
+    pub fn take_tip_change(&mut self) -> Option<TipChange> {
+        if self.reported_tip == self.best_block_hash {
+            return None;
+        }
+        match self.tip_change_since(self.reported_tip) {
+            Ok(change) => {
+                self.reported_tip = self.best_block_hash;
+                Some(change)
+            }
+            Err(e) => {
+                // Kept for the next call.
+                error!("Cannot determine how the active chain changed: {}", e);
+                None
+            }
+        }
+    }
+
+    fn tip_change_since(&self, old_tip: [u8; 32]) -> Result<TipChange, StorageError> {
+        let (first_new, disconnected) = if old_tip == [0u8; 32] {
+            (0, Vec::new())
+        } else {
+            let (fork_height, disconnected) = self.branch_off_active_chain(old_tip)?;
+            (fork_height.saturating_add(1), disconnected)
+        };
+        let connected = (first_new..=self.current_height)
+            .map(|height| {
+                self.db.get_block_hash_by_height(height)?.ok_or_else(|| {
+                    StorageError::DatabaseError(format!("height {height} is not indexed"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(TipChange { disconnected, connected })
     }
 
     /// Get a block by hash
     pub fn get_block(&self, hash: &[u8; 32]) -> Option<Block> {
         self.db.get_block(hash).ok().flatten()
+    }
+
+    /// Whether a block is stored, without reading its body. A storage error counts as
+    /// "no": callers then ask for the block again.
+    pub fn has_block(&self, hash: &[u8; 32]) -> bool {
+        self.db.has_block(hash).unwrap_or(false)
+    }
+
+    /// Header of the active-chain block at `height`, without reading its body.
+    pub fn get_header_at_height(
+        &self,
+        height: u64,
+    ) -> Option<supernova_core::types::block::BlockHeader> {
+        let hash = self.db.get_block_hash_by_height(height).ok().flatten()?;
+        match self.db.get_block_header(&hash) {
+            Ok(Some(header)) => Some(header),
+            _ => self.get_block(&hash).map(|block| block.header().clone()),
+        }
     }
 
     /// Get the genesis block hash
@@ -415,7 +542,28 @@ impl ChainState {
         // miner never produces a block the validator would reject. Falls back to
         // the network floor only if the tip can't be read.
         self.next_required_bits()
-            .unwrap_or(self.retarget_params.pow_limit_bits)
+            .unwrap_or(self.params.retarget.pow_limit_bits)
+    }
+
+    /// The earliest timestamp `validate_block` accepts for the next block on the current tip:
+    /// above the median time past and, at a retarget boundary, at most
+    /// `TIME_WARP_GRACE_SECS` before the parent.
+    pub fn next_block_min_time(&self) -> Result<u64, StorageError> {
+        let Some(tip) = self.db.get_block(&self.best_block_hash)? else {
+            return Ok(0);
+        };
+        let mtp = self.median_time_past(&tip)?;
+        if self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
+            return Ok(mtp);
+        }
+        let interval = self.params.retarget.interval;
+        let is_boundary = interval > 0 && self.current_height.saturating_add(1) % interval == 0;
+        let boundary_min = if is_boundary {
+            tip.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
+        } else {
+            0
+        };
+        Ok(mtp.saturating_add(1).max(boundary_min))
     }
 
     /// The required `bits` for the block at `current_height + 1`, derived from the
@@ -423,7 +571,7 @@ impl ChainState {
     /// boundary it is the retargeted value. Shared with `validate_block` via
     /// `difficulty_retarget::required_bits` so miner and validator cannot diverge.
     fn next_required_bits(&self) -> Result<u32, StorageError> {
-        let params = self.retarget_params;
+        let params = self.params.retarget;
         // No tip yet -> the next block is genesis-level, mined at the floor.
         if self.best_block_hash == [0u8; 32] {
             return Ok(params.pow_limit_bits);
@@ -482,7 +630,13 @@ impl ChainState {
         max_target / current_target
     }
 
-    pub async fn process_block(&mut self, mut block: Block) -> Result<bool, StorageError> {
+    pub async fn process_block(&mut self, block: Block) -> Result<bool, StorageError> {
+        self.process(block, false)
+    }
+
+    fn process(&mut self, mut block: Block, requested: bool) -> Result<bool, StorageError> {
+        self.resume_reorganization()?;
+
         // Stamp the authoritative height DERIVED from the parent (#5 height
         // reliability). The wire height is attacker-controlled yet feeds the
         // subsidy cap (`check_block_value`), chain-work accumulation, the
@@ -505,139 +659,62 @@ impl ChainState {
         }
 
         let block_hash = block.hash();
-        let prev_hash = block.prev_block_hash();
+        let prev_hash = *block.prev_block_hash();
 
         // Update last block time even if we don't accept the block
         self.last_block_time = SystemTime::now();
 
-        if !self.validate_block(&block).await? {
+        // A block we already hold was judged when it arrived. Validating it again could only
+        // fail for the wrong reason (its own outputs are now in the UTXO set) and count
+        // towards blacklisting it.
+        if !self.invalid_block_tracker.is_permanently_invalid(&block_hash)
+            && self.has_block(&block_hash)
+        {
+            debug!("Block already exists in database");
+            // It may be the end of a heavier branch that was stored but not activated, for
+            // example because the node stopped in between.
+            if self.stored_chain_work(&block_hash)? > self.tip_work()? {
+                return self.activate(block_hash);
+            }
+            return Ok(false);
+        }
+
+        // A second genesis block can never join this chain.
+        let is_other_genesis = prev_hash == [0u8; 32] && self.best_block_hash != [0u8; 32];
+        if is_other_genesis
+            || (prev_hash != self.best_block_hash && !requested && self.is_cheap_branch(&block)?)
+        {
+            debug!(
+                "Not storing unrequested block {}: its branch has too little work",
+                hex::encode(&block_hash[..8])
+            );
+            return Err(StorageError::UnrequestedFork);
+        }
+
+        if !self.validate_block(&block)? {
             tracing::warn!("Block validation failed for block at height {}", block.height());
             return Err(StorageError::InvalidBlock);
         }
 
-        if self.db.get_block(&block_hash)?.is_some() {
-            tracing::debug!("Block already exists in database");
-            // Block already exists, but still update fork info
-            self.update_fork_info(&block)?;
-            return Ok(false);
-        }
-
         let new_chain_work = self.calculate_chain_work(&block)?;
         tracing::debug!("Calculated chain work: {}", new_chain_work);
-        
-        if *prev_hash != self.best_block_hash {
+
+        if prev_hash != self.best_block_hash {
             tracing::info!(
                 "Block on fork detected: prev={}, best={}",
                 hex::encode(prev_hash),
-                hex::encode(&self.best_block_hash)
+                hex::encode(self.best_block_hash)
             );
-            let current_work = match self.chain_work.get(&self.best_block_hash) {
-                Some(work) => *work,
-                None => {
-                    // If we don't have work for current tip, calculate it
-                    if let Ok(Some(block)) = self.db.get_block(&self.best_block_hash) {
-                        let work = self.calculate_chain_work(&block)?;
-                        self.chain_work.insert(self.best_block_hash, work);
-                        work
-                    } else {
-                        Work::zero()
-                    }
-                }
-            };
-
-            // Update or create fork info regardless of whether we accept the block
+            // Stored first, so that a crash during the switch loses nothing.
+            self.store_block(&block)?;
             self.update_fork_info(&block)?;
 
-            // Determine if we should switch to the new fork
-            match new_chain_work.cmp(&current_work) {
-                Ordering::Greater => {
-                    // New chain has more work, attempt reorganization
-                    let (fork_point, blocks_to_apply, blocks_to_disconnect) =
-                        self.find_fork_point(&block)?;
-
-                    // Check if reorganization is allowed below checkpoint height
-                    if let Err(e) = can_reorganize_below(fork_point.height()) {
-                        warn!(
-                            "Rejected reorganization below checkpoint: {}",
-                            e
-                        );
-                        self.rejected_reorgs += 1;
-                        return Ok(false);
-                    }
-
-                    if blocks_to_disconnect.len() as u64 > MAX_REORG_DEPTH {
-                        warn!(
-                            "Rejected deep reorganization: {} blocks (max: {})",
-                            blocks_to_disconnect.len(),
-                            MAX_REORG_DEPTH
-                        );
-                        self.rejected_reorgs += 1;
-                        return Ok(false);
-                    }
-
-                    let fork_choice_reason = ForkChoiceReason::HigherChainWork;
-                    self.handle_chain_reorganization(
-                        &block,
-                        fork_point,
-                        blocks_to_apply,
-                        blocks_to_disconnect,
-                        fork_choice_reason,
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-                Ordering::Equal => {
-                    // Equal chain work - use secondary metrics to decide
-                    // Look at the fork info to see which fork we saw first
-                    let current_fork = self.active_forks.get(&self.best_block_hash).cloned();
-                    let new_fork = self.active_forks.get(&block_hash).cloned();
-
-                    if let (Some(current), Some(new)) = (current_fork, new_fork) {
-                        // Prefer the fork we saw first
-                        if new.first_seen < current.first_seen {
-                            let (fork_point, blocks_to_apply, blocks_to_disconnect) =
-                                self.find_fork_point(&block)?;
-
-                            // Check if reorganization is allowed below checkpoint height
-                            if let Err(e) = can_reorganize_below(fork_point.height()) {
-                                warn!(
-                                    "Rejected reorganization below checkpoint: {}",
-                                    e
-                                );
-                                self.rejected_reorgs += 1;
-                                return Ok(false);
-                            }
-
-                            if blocks_to_disconnect.len() as u64 > MAX_REORG_DEPTH {
-                                warn!(
-                                    "Rejected deep reorganization with equal work: {} blocks",
-                                    blocks_to_disconnect.len()
-                                );
-                                self.rejected_reorgs += 1;
-                                return Ok(false);
-                            }
-
-                            let fork_choice_reason = ForkChoiceReason::FirstSeen;
-                            self.handle_chain_reorganization(
-                                &block,
-                                fork_point,
-                                blocks_to_apply,
-                                blocks_to_disconnect,
-                                fork_choice_reason,
-                            )
-                            .await?;
-                            return Ok(true);
-                        }
-                    }
-
-                    // Add to our fork set, but don't switch
-                    self.fork_points.insert(*prev_hash);
-                }
-                Ordering::Less => {
-                    // Current chain has more work, just track this as a fork
-                    self.fork_points.insert(*prev_hash);
-                }
+            // The chain with the most work wins, at any depth. With equal work the current
+            // tip stays, so nobody can make nodes flip between two chains.
+            if new_chain_work > self.tip_work()? {
+                return self.activate(block_hash);
             }
+            self.fork_points.insert(prev_hash);
         } else {
             // Direct extension of current chain: commit block bytes, UTXO diffs,
             // authoritative UTXO confirmation heights, coinbase maturity metadata,
@@ -665,7 +742,11 @@ impl ChainState {
             changes.put_meta(block_work_meta_key(&block_hash), work_bytes.to_vec());
 
             // Atomic commit + flush before touching any in-memory chain tip fields
-            self.db.apply_reorg_atomically(&changes)?;
+            if let Err(e) = self.db.apply_reorg_atomically(&changes) {
+                // The write may have happened even so, for example if only the flush failed.
+                (self.current_height, self.best_block_hash) = Self::read_tip(&self.db)?;
+                return Err(e);
+            }
             // Refresh bloom filter / block cache (idempotent content-addressed write)
             self.db.store_block(&block_hash, &block_data)?;
 
@@ -677,15 +758,47 @@ impl ChainState {
 
             // Update fork info for direct extension
             self.update_fork_info(&block)?;
-
             return Ok(true);
         }
 
-        // Store the block in our database, but don't update best chain
-        self.store_block(block)?;
-        self.chain_work.insert(block_hash, new_chain_work);
-
         Ok(false)
+    }
+
+    /// Whether an unrequested block is on a branch with too little work to be worth storing.
+    /// An unknown parent is not judged here: validation reports it as a retryable orphan.
+    fn is_cheap_branch(&self, block: &Block) -> Result<bool, StorageError> {
+        if !self.has_block(block.prev_block_hash()) {
+            return Ok(false);
+        }
+        let Some(height) = self.current_height.checked_sub(UNREQUESTED_FORK_DEPTH) else {
+            return Ok(false);
+        };
+        let Some(reference) = self.db.get_block_hash_by_height(height)? else {
+            return Ok(false);
+        };
+        Ok(self.calculate_chain_work(block)? < self.stored_chain_work(&reference)?)
+    }
+
+    /// Work of the chain that ends in a stored block.
+    pub fn stored_chain_work(&self, hash: &[u8; 32]) -> Result<Work, StorageError> {
+        match self.load_persisted_chain_work(hash)? {
+            Some(work) => Ok(work),
+            None => self.calculate_chain_work(&self.stored_block(hash)?),
+        }
+    }
+
+    /// Work of the active chain.
+    pub fn tip_work(&self) -> Result<Work, StorageError> {
+        if self.best_block_hash == [0u8; 32] {
+            return Ok(Work::zero());
+        }
+        self.stored_chain_work(&self.best_block_hash)
+    }
+
+    fn stored_block(&self, hash: &[u8; 32]) -> Result<Block, StorageError> {
+        self.db.get_block(hash)?.ok_or_else(|| {
+            StorageError::DatabaseError(format!("Block {} not found", hex::encode(hash)))
+        })
     }
 
     /// The authoritative height a block should have, DERIVED from its parent
@@ -694,16 +807,18 @@ impl ChainState {
     /// plus one. Returns `None` when the parent is unknown (an orphan), since the
     /// height cannot be derived without it.
     ///
-    /// Consensus already trusts `block.height()` for the subsidy cap
-    /// (`check_block_value`) and the fork-distance gate; making height
-    /// parent-derived is what lets those checks be trustworthy. A later commit
-    /// enforces `block.height() == expected_height` and stamps the derived value.
+    /// The subsidy cap (`check_block_value`) and the retarget schedule depend on the height,
+    /// so `process` replaces the claimed one with this value.
     fn expected_height(&self, block: &Block) -> Option<u64> {
         let prev = block.prev_block_hash();
         if *prev == [0u8; 32] {
             return Some(0); // genesis
         }
-        self.db.get_block(prev).ok().flatten().map(|p| p.height() + 1)
+        self.db
+            .get_block(prev)
+            .ok()
+            .flatten()
+            .and_then(|p| p.height().checked_add(1))
     }
 
     /// Validate a block's difficulty `bits` against what the chain requires
@@ -712,7 +827,7 @@ impl ChainState {
     /// `Err` when the parent is not yet known (a retryable orphan — do NOT mark it
     /// permanently invalid).
     fn check_block_difficulty(&self, block: &Block) -> Result<bool, StorageError> {
-        let params = self.retarget_params;
+        let params = self.params.retarget;
 
         // Floor + mineability: reject any target easier than `pow_limit` or zero
         // (over-range bits). This is a cheap pre-filter independent of the parent.
@@ -783,6 +898,17 @@ impl ChainState {
         parent: &Block,
         interval: u64,
     ) -> Result<(u64, u64), StorageError> {
+        // The walk reads a whole period of blocks, and every template request repeats it
+        // while the next block is a boundary block. The result depends only on the parent.
+        let parent_hash = parent.hash();
+        if let Some(cached) = self
+            .boundary_timestamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&parent_hash)
+        {
+            return Ok(*cached);
+        }
         let last_ts = parent.header().timestamp();
         let mut cursor = parent.clone();
         for _ in 0..interval.saturating_sub(1) {
@@ -794,7 +920,16 @@ impl ChainState {
                 ))
             })?;
         }
-        Ok((cursor.header().timestamp(), last_ts))
+        let timestamps = (cursor.header().timestamp(), last_ts);
+        let mut cache = self
+            .boundary_timestamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_BOUNDARIES {
+            cache.clear();
+        }
+        cache.insert(parent_hash, timestamps);
+        Ok(timestamps)
     }
 
     /// Median-time-past: the median timestamp of up to the last 11 blocks ending
@@ -825,7 +960,7 @@ impl ChainState {
         Ok(timestamps[timestamps.len() / 2])
     }
 
-    async fn validate_block(&self, block: &Block) -> Result<bool, StorageError> {
+    fn validate_block(&self, block: &Block) -> Result<bool, StorageError> {
         let block_hash = block.hash();
 
         // Check if block is already marked as invalid
@@ -870,17 +1005,22 @@ impl ChainState {
                 MAX_BLOCK_SIZE,
                 MAX_BLOCK_WEIGHT
             );
-            self.invalid_block_tracker.mark_invalid(
-                block_hash,
-                InvalidationReason::InvalidStructure("Block exceeds MAX_BLOCK_SIZE or MAX_BLOCK_WEIGHT".to_string()),
-                Some(*block.prev_block_hash()),
-                Some(block.height()),
-            ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+            // Not recorded against the hash: coinbase padding inflates the size
+            // without changing the hash, so the honest block may still arrive.
             return Ok(false);
         }
 
         if !block.validate() {
             tracing::warn!("Block failed basic validation: height={}", block.height());
+            // Record the hash as invalid only when the header commits to the body that
+            // failed. Otherwise anyone could pair an honest header with a corrupted body
+            // and get the honest block, which has the same hash, blacklisted.
+            if !(block.verify_proof_of_work()
+                && block.verify_merkle_root()
+                && block.verify_witness_commitment())
+            {
+                return Ok(false);
+            }
             self.invalid_block_tracker.mark_invalid(
                 block_hash,
                 InvalidationReason::InvalidStructure("Basic validation failed".to_string()),
@@ -916,7 +1056,7 @@ impl ChainState {
         // rejected WITHOUT being blacklisted. Genesis has no ancestors to median.
         let ts_prev_hash = *block.prev_block_hash();
         let is_regtest =
-            self.retarget_params.pow_limit_bits == RetargetParams::regtest().pow_limit_bits;
+            self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits;
         if ts_prev_hash != [0u8; 32] {
             if let Some(ts_parent) = self.db.get_block(&ts_prev_hash)? {
                 let mtp = self.median_time_past(&ts_parent)?;
@@ -950,8 +1090,8 @@ impl ChainState {
                 // 600s behind its immediate parent, neutralizing epoch-boundary time-warp.
                 if !is_regtest
                     && block.height() > 0
-                    && self.retarget_params.interval > 0
-                    && block.height() % self.retarget_params.interval == 0
+                    && self.params.retarget.interval > 0
+                    && block.height() % self.params.retarget.interval == 0
                     && block.timestamp() < ts_parent.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
                 {
                     tracing::warn!(
@@ -1002,20 +1142,34 @@ impl ChainState {
             return Ok(false);
         }
 
-        if block.height() != self.current_height + 1
-            && *block.prev_block_hash() != self.best_block_hash
-        {
-            let fork_distance = self.calculate_fork_distance(block)?;
-            tracing::debug!("Fork block at height {}, distance={}", block.height(), fork_distance);
-            
-            if fork_distance > MAX_FORK_DISTANCE {
-                tracing::warn!("Fork distance {} exceeds maximum {}", fork_distance, MAX_FORK_DISTANCE);
-                self.invalid_block_tracker.mark_invalid(
-                    block_hash,
-                    InvalidationReason::ForkTooDeep,
-                    Some(*block.prev_block_hash()),
-                    Some(block.height()),
-                ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
+        // BIP-34 (P-10): Every non-genesis block's coinbase MUST commit to its exact
+        // consensus height using canonical minimal little-endian push encoding (2..=100 bytes).
+        if block.height() > 0 {
+            let cb_height = block
+                .transactions()
+                .first()
+                .and_then(supernova_core::types::coinbase::extract_height);
+            if cb_height != Some(block.height()) {
+                tracing::warn!(
+                    "Block {} coinbase height {:?} does not match expected height {} (BIP-34)",
+                    hex::encode(&block_hash[..8]),
+                    cb_height,
+                    block.height()
+                );
+                self.invalid_block_tracker
+                    .mark_invalid(
+                        block_hash,
+                        InvalidationReason::InvalidStructure(format!(
+                            "Coinbase height mismatch (BIP-34): got {:?}, expected {}",
+                            cb_height,
+                            block.height()
+                        )),
+                        Some(*block.prev_block_hash()),
+                        Some(block.height()),
+                    )
+                    .map_err(|e| {
+                        StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e))
+                    })?;
                 return Ok(false);
             }
         }
@@ -1071,8 +1225,8 @@ impl ChainState {
         // - For blocks extending the active tip (or genesis), validate immediately against
         //   the live DB UTXO set.
         // - For side-branch fork blocks (`*prev != best_block_hash`), defer contextual UTXO
-        //   validation to `handle_chain_reorganization`, where each block in `blocks_to_apply`
-        //   is validated sequentially against the exact post-disconnect UTXO overlay. This
+        //   validation to `move_tip`, where each block of the branch is validated
+        //   sequentially against the exact post-disconnect UTXO overlay. This
         //   prevents BOTH (a) false permanent blacklisting of honest forks sharing mempool txs
         //   and (b) 2-block reorg double-spend / inflation attacks.
         let is_direct_extension =
@@ -1080,8 +1234,7 @@ impl ChainState {
         if is_direct_extension {
             let empty_overlay = UtxoOverlay::default();
             if let Err(reason) = self
-                .validate_block_context_with_overlay(block, &empty_overlay)
-                .await?
+                .validate_block_context_with_overlay(block, &empty_overlay)?
             {
                 self.invalid_block_tracker
                     .mark_invalid(
@@ -1106,7 +1259,7 @@ impl ChainState {
     ///
     /// Returns `Ok(Ok(()))` if valid, `Ok(Err(InvalidationReason))` if consensus-invalid,
     /// or `Err(StorageError)` on transient DB I/O failure.
-    async fn validate_block_context_with_overlay(
+    fn validate_block_context_with_overlay(
         &self,
         block: &Block,
         base_overlay: &UtxoOverlay,
@@ -1144,8 +1297,7 @@ impl ChainState {
                     &mut block_spent_outputs,
                     base_overlay,
                     &intra_block_utxos,
-                )
-                .await?
+                )?
             {
                 tracing::warn!(
                     "Transaction {} failed validation in block {}",
@@ -1260,7 +1412,7 @@ impl ChainState {
     /// Required confirmations before a coinbase output may be spent.
     /// Mainnet and testnet enforce 100 blocks; regtest (`0x207fffff`) uses 1 block.
     fn required_coinbase_maturity(&self) -> u64 {
-        if self.retarget_params.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
+        if self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
             1
         } else {
             100
@@ -1300,7 +1452,7 @@ impl ChainState {
     }
 
     #[cfg(test)]
-    async fn validate_transaction(&self, tx: &Transaction) -> Result<bool, StorageError> {
+    fn validate_transaction(&self, tx: &Transaction) -> Result<bool, StorageError> {
         let mut spent_outputs = HashSet::new();
         let empty_base = UtxoOverlay::default();
         let empty_intra = HashMap::new();
@@ -1311,10 +1463,9 @@ impl ChainState {
             &empty_base,
             &empty_intra,
         )
-        .await
     }
 
-    async fn validate_transaction_in_block_with_overlay(
+    fn validate_transaction_in_block_with_overlay(
         &self,
         tx: &Transaction,
         spending_height: u64,
@@ -1445,7 +1596,11 @@ impl ChainState {
     /// Verify that every input of `tx` is cryptographically authorized to spend
     /// its referenced UTXO at the next block height (`current_height + 1`),
     /// checked against the current UTXO set and authoritative confirmation heights.
+    ///
+    /// This is the single gate every mempool-admission path goes through (P2P, RPC,
+    /// REST, wallet), so it also applies the relay policy in [`Self::check_relay_policy`].
     pub fn verify_transaction_authorization(&self, tx: &Transaction) -> Result<(), StorageError> {
+        self.check_relay_policy(tx)?;
         let empty_base = UtxoOverlay::default();
         let empty_intra = HashMap::new();
         self.verify_transaction_authorization_with_overlay(
@@ -1454,6 +1609,60 @@ impl ChainState {
             &empty_base,
             &empty_intra,
         )
+    }
+
+    /// Reject transactions that could not be mined in the next block, or that carry
+    /// third-party padding, before the expensive signature checks.
+    ///
+    /// Everything here is admission policy: block validation enforces its own rules.
+    /// It must reject at least what block validation rejects, because a pooled
+    /// transaction that no block can contain makes every template that selects it
+    /// unmineable and occupies the pool without ever paying its fee.
+    fn check_relay_policy(&self, tx: &Transaction) -> Result<(), StorageError> {
+        let reject = |why: &str| Err(StorageError::InvalidTransaction(why.to_string()));
+        if tx.is_coinbase() {
+            return reject("coinbase transactions cannot be relayed");
+        }
+        if !tx.validate_basic() {
+            return reject("transaction violates structural consensus rules");
+        }
+        let mut seen = HashSet::with_capacity(tx.inputs().len());
+        if !tx
+            .inputs()
+            .iter()
+            .all(|input| seen.insert((input.prev_tx_hash(), input.prev_output_index())))
+        {
+            return reject("transaction spends the same output more than once");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if !tx.is_final_at(self.current_height.saturating_add(1), now) {
+            return reject("transaction lock time has not been reached");
+        }
+        if !self.inputs_spendable_in_next_block(tx)? {
+            return reject("an input is missing, already spent, or an immature coinbase");
+        }
+        Ok(())
+    }
+
+    /// Whether every input of `tx` is an unspent output that has reached coinbase
+    /// maturity at the next block height.
+    pub fn inputs_spendable_in_next_block(&self, tx: &Transaction) -> Result<bool, StorageError> {
+        let next_height = self.current_height.saturating_add(1);
+        for input in tx.inputs() {
+            let txid = input.prev_tx_hash();
+            if self.db.get_utxo(&txid, input.prev_output_index())?.is_none() {
+                return Ok(false);
+            }
+            if let Some(created) = self.db.get_coinbase_height(&txid)? {
+                if next_height < created.saturating_add(self.required_coinbase_maturity()) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Mempool / relay standardness policy (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`):
@@ -1500,7 +1709,11 @@ impl ChainState {
                     }
                 }
             };
-        let result = tx.verify_authorization_with_heights(spending_height, &get_prevout_with_height);
+        let result = tx.verify_authorization_with_heights(
+            self.params.network,
+            spending_height,
+            &get_prevout_with_height,
+        );
         if let Some(e) = db_err.borrow_mut().take() {
             return Err(e);
         }
@@ -1546,222 +1759,254 @@ impl ChainState {
         )))
     }
 
-    fn find_fork_point(
+    /// Hashes from `tip` (first) down to where its chain leaves the active chain, and the
+    /// height of the last block both have in common.
+    fn branch_off_active_chain(
         &self,
-        new_tip: &Block,
-    ) -> Result<(Block, Vec<Block>, Vec<Block>), StorageError> {
-        let mut blocks_to_apply = Vec::new();
-        let mut blocks_to_disconnect = Vec::new();
-        let mut current = new_tip.clone();
-        let mut main_chain = self.get_block_at_height(self.current_height)?;
-
+        tip: [u8; 32],
+    ) -> Result<(u64, Vec<[u8; 32]>), StorageError> {
+        let mut branch = Vec::new();
+        let mut cursor = tip;
         loop {
-            if current.hash() == main_chain.hash() {
-                return Ok((current, blocks_to_apply, blocks_to_disconnect));
+            let block = self.stored_block(&cursor)?;
+            let height = block.height();
+            if height <= self.current_height
+                && self.db.get_block_hash_by_height(height)? == Some(cursor)
+            {
+                return Ok((height, branch));
             }
-
-            if current.height() == 0 && main_chain.height() == 0 {
+            if height == 0 {
                 return Err(StorageError::InvalidChainReorganization);
             }
-
-            if current.height() > main_chain.height() {
-                blocks_to_apply.push(current.clone());
-                let prev_hash = *current.prev_block_hash();
-                current = self
-                    .db
-                    .get_block(&prev_hash)?
-                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
-            } else if main_chain.height() > current.height() {
-                blocks_to_disconnect.push(main_chain.clone());
-                let prev_hash = *main_chain.prev_block_hash();
-                main_chain = self
-                    .db
-                    .get_block(&prev_hash)?
-                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
-            } else {
-                blocks_to_apply.push(current.clone());
-                let prev_new = *current.prev_block_hash();
-                current = self
-                    .db
-                    .get_block(&prev_new)?
-                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
-
-                blocks_to_disconnect.push(main_chain.clone());
-                let prev_main = *main_chain.prev_block_hash();
-                main_chain = self
-                    .db
-                    .get_block(&prev_main)?
-                    .ok_or_else(|| StorageError::DatabaseError("Block not found".to_string()))?;
-            }
+            branch.push(cursor);
+            cursor = *block.prev_block_hash();
         }
     }
 
-    async fn handle_chain_reorganization(
-        &mut self,
-        new_tip: &Block,
-        fork_point: Block,
-        blocks_to_apply: Vec<Block>,
-        blocks_to_disconnect: Vec<Block>,
-        fork_choice_reason: ForkChoiceReason,
-    ) -> Result<(), StorageError> {
-        let old_tip = self.best_block_hash;
-        let time_since_last_reorg = SystemTime::now()
-            .duration_since(self.last_reorg_time)
-            .unwrap_or(Duration::ZERO);
-
-        let _reorg_event = ReorganizationEvent {
-            old_tip,
-            new_tip: new_tip.hash(),
-            fork_point: fork_point.hash(),
-            fork_height: fork_point.height(),
-            blocks_disconnected: blocks_to_disconnect.len() as u64,
-            blocks_connected: blocks_to_apply.len() as u64,
-            timestamp: SystemTime::now(),
-            time_since_last_reorg,
-            fork_choice_reason: fork_choice_reason.clone(),
-        };
-
-        // Log the reorganization event with detail appropriate to its size
-        if blocks_to_disconnect.len() > 1 || blocks_to_apply.len() > 1 {
-            info!("Chain reorganization: {} blocks disconnected, {} blocks connected at height {}. Reason: {:?}",
-                blocks_to_disconnect.len(),
-                blocks_to_apply.len(),
-                fork_point.height(),
-                fork_choice_reason);
+    /// Make the stored block `target`, whose chain has more work than ours, the tip.
+    fn activate(&mut self, target: [u8; 32]) -> Result<bool, StorageError> {
+        let (fork_height, branch) = self.branch_off_active_chain(target)?;
+        if let Err(e) = can_reorganize_below(fork_height) {
+            warn!("Rejected reorganization below checkpoint: {}", e);
+            self.rejected_reorgs += 1;
+            return Ok(false);
+        }
+        let origin = self.best_block_hash;
+        let depth = self.current_height.saturating_sub(fork_height);
+        if depth > REORG_ALERT_DEPTH {
+            error!(
+                "Deep reorganization: a chain with more work replaces the last {} blocks (from \
+                 height {}). Payments in them may be undone; check deposits and exchange \
+                 confirmations. Old tip {}, new tip {}",
+                depth,
+                fork_height,
+                hex::encode(origin),
+                hex::encode(target)
+            );
         } else {
-            debug!("Minor chain reorganization: {} blocks disconnected, {} blocks connected at height {}",
-                blocks_to_disconnect.len(),
-                blocks_to_apply.len(),
-                fork_point.height());
+            info!(
+                "Chain reorganization at height {}: {} blocks disconnected, {} connected",
+                fork_height,
+                depth,
+                branch.len()
+            );
         }
 
-        // ---- PHASE A: PLAN & CONTEXTUALLY VALIDATE AGAINST EVOLVING OVERLAY.
-        // Build the full change-set against an in-memory UtxoOverlay layered over
-        // the pre-reorg DB; NO writes and NO in-memory tip mutation happen here.
-        let mut overlay = UtxoOverlay::default();
-        let mut changes = ReorgChangeSet::new();
-
-        // Disconnect tip-first: unwinds old_tip .. fork_point+1 into both overlay & changes.
-        for block in blocks_to_disconnect.iter() {
-            self.plan_disconnect_block(block, &mut overlay, &mut changes)?;
+        let result = self.reorganize_to(target, origin);
+        if self.best_block_hash != origin && depth > 0 {
+            self.last_reorg_time = SystemTime::now();
+            self.reorg_count += 1;
+            self.max_reorg_depth = self.max_reorg_depth.max(depth);
         }
-
-        // Connect oldest-first: validate EVERY fork block contextually against the exact
-        // post-disconnect / evolving overlay BEFORE staging its connect ops. Prevents
-        // 2-block reorg double-spends, orphaned-output inflation, and invalid fork activation.
-        for block in blocks_to_apply.iter().rev() {
-            if let Err(reason) = self
-                .validate_block_context_with_overlay(block, &overlay)
-                .await?
-            {
-                let bad_hash = block.hash();
-                warn!(
-                    "Aborting reorg: fork block {} at height {} failed contextual validation: {:?}",
-                    hex::encode(&bad_hash[..8]),
-                    block.height(),
-                    reason
-                );
-                let _ = self.invalid_block_tracker.mark_invalid(
-                    bad_hash,
-                    reason,
-                    Some(*block.prev_block_hash()),
-                    Some(block.height()),
-                );
-                self.rejected_reorgs += 1;
-                return Err(StorageError::InvalidBlock);
-            }
-            self.plan_connect_block(block, &mut overlay, &mut changes)?;
-        }
-
-        // Compute and stage persisted O(1) cumulative chain work for every newly connected fork block
-        let mut applied_works: Vec<([u8; 32], Work)> = Vec::with_capacity(blocks_to_apply.len());
-        let mut running_work = self.calculate_chain_work(&fork_point)?;
-        for block in blocks_to_apply.iter().rev() {
-            running_work = running_work.saturating_add(block_work(block)?);
-            let h = block.hash();
-            let mut work_bytes = [0u8; 32];
-            running_work.to_big_endian(&mut work_bytes);
-            changes.put_meta(block_work_meta_key(&h), work_bytes.to_vec());
-            applied_works.push((h, running_work));
-        }
-
-        let new_total_difficulty = chainwork::work_to_u64_saturating(running_work);
-        changes.put_meta(
-            b"total_difficulty".to_vec(),
-            bincode::serialize(&new_total_difficulty)?,
-        );
-        changes.put_meta(b"height".to_vec(), new_tip.height().to_be_bytes().to_vec());
-        changes.put_meta(b"best_hash".to_vec(), new_tip.hash().to_vec());
-
-        let tip_bytes = bincode::serialize(new_tip).map_err(|e| {
-            StorageError::DatabaseError(format!("tip block serialize failed: {}", e))
-        })?;
-        changes.put_block(new_tip.hash(), tip_bytes.clone());
-
-        // ---- PHASE B: COMMIT atomically. If this fails, NO in-memory state has
-        // been touched, so ChainState and the DB both still reflect old_tip. ----
-        self.db.apply_reorg_atomically(&changes)?;
-        // Refresh bloom filter / cache for new tip (idempotent content-addressed write).
-        self.db.store_block(&new_tip.hash(), &tip_bytes)?;
-
-        // ---- PHASE C: post-commit in-memory updates (reached only on success).
-        // Coinbase maturity (`cb_height:*`), UTXO confirm heights (`utxo_h:*`),
-        // per-block undo records (`undo:*`), and cumulative work (`blk_work:*`)
-        // were already committed atomically above. ----
-        self.best_block_hash = new_tip.hash();
-        self.current_height = new_tip.height();
-        self.last_reorg_time = SystemTime::now();
-        self.reorg_count += 1;
-
-        for (h, work) in applied_works {
-            self.chain_work.insert(h, work);
-        }
-        for block in blocks_to_disconnect.iter() {
-            self.chain_work.remove(&block.hash());
-        }
-
-        // Update fork points
+        result?;
         self.prune_fork_points()?;
-
-        // Update fork info to reflect current state
-        let new_tip_hash = new_tip.hash();
-        let updates: Vec<([u8; 32], bool)> = self
-            .active_forks
-            .iter()
-            .map(|(hash, fork)| {
-                let is_active = *hash == new_tip_hash
-                    || self
-                        .is_ancestor_of(&fork.tip_hash, &new_tip_hash)
-                        .unwrap_or(false);
-                (*hash, is_active)
-            })
-            .collect();
-
-        // Apply the updates
-        for (hash, is_active) in updates {
-            if let Some(fork) = self.active_forks.get_mut(&hash) {
-                fork.is_active = is_active;
-            }
-        }
-
-        // Log successful reorganization
+        self.refresh_active_forks()?;
         info!(
-            "Chain reorganization complete: Activated fork with tip {} at height {}",
-            hex::encode(&new_tip.hash()[..4]),
-            new_tip.height()
+            "Activated chain with tip {} at height {}",
+            hex::encode(&target[..8]),
+            self.current_height
         );
+        Ok(true)
+    }
 
-        // Clean up orphaned blocks (blocks whose parents are invalid)
-        let chain_blocks: HashSet<[u8; 32]> = blocks_to_disconnect
-            .iter()
-            .map(|b| b.hash())
-            .collect();
-        if let Ok(orphaned) = self.invalid_block_tracker.cleanup_orphans(&chain_blocks) {
-            if !orphaned.is_empty() {
-                info!("Cleaned up {} orphaned blocks during reorganization", orphaned.len());
+    /// Finish a reorg that a crash or a storage error interrupted.
+    fn resume_reorganization(&mut self) -> Result<(), StorageError> {
+        let Some(journal) = self.db.get_metadata(REORG_JOURNAL_KEY)? else {
+            return Ok(());
+        };
+        let (target, origin) = journal
+            .split_at_checked(32)
+            .and_then(|(t, o)| Some((<[u8; 32]>::try_from(t).ok()?, <[u8; 32]>::try_from(o).ok()?)))
+            .ok_or_else(|| {
+                StorageError::DatabaseError(
+                    "Damaged reorg journal: restore a backup or resynchronise.".to_string(),
+                )
+            })?;
+        warn!(
+            "Finishing an interrupted reorganization from {} to {}",
+            hex::encode(&origin[..8]),
+            hex::encode(&target[..8])
+        );
+        match self.reorganize_to(target, origin) {
+            // The branch was invalid. The best valid chain is active again.
+            Ok(()) | Err(StorageError::InvalidBlock) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Move the tip to `target`. If a block on the way breaks a rule, end on the best valid
+    /// chain instead, which is `origin` (the tip before the reorg) or the valid part of the
+    /// branch, and return [`StorageError::InvalidBlock`].
+    fn reorganize_to(
+        &mut self,
+        mut target: [u8; 32],
+        origin: [u8; 32],
+    ) -> Result<(), StorageError> {
+        let mut refused = false;
+        loop {
+            match self.move_tip(target, origin) {
+                Ok(None) => break,
+                Ok(Some(invalid)) => {
+                    refused = true;
+                    self.rejected_reorgs += 1;
+                    let last_valid = *self.stored_block(&invalid)?.prev_block_hash();
+                    target = if self.stored_chain_work(&last_valid)?
+                        > self.stored_chain_work(&origin)?
+                    {
+                        last_valid
+                    } else {
+                        origin
+                    };
+                }
+                Err(e) => {
+                    // The journal still names the target, so the next block or start resumes.
+                    // What is on disk decides where the tip is now.
+                    (self.current_height, self.best_block_hash) = Self::read_tip(&self.db)?;
+                    return Err(e);
+                }
             }
         }
+        if refused {
+            Err(StorageError::InvalidBlock)
+        } else {
+            Ok(())
+        }
+    }
 
+    /// One pass of [`Self::reorganize_to`]. Returns the first invalid block of the branch, if
+    /// there is one; the tip is then wherever the last written step left it.
+    ///
+    /// Every write moves the tip, UTXO set, undo records and indexes together, so the state on
+    /// disk is always that of one particular block. A reorg that fits into one step is all or
+    /// nothing. A longer one leaves a journal entry until it is done.
+    fn move_tip(
+        &mut self,
+        target: [u8; 32],
+        origin: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, StorageError> {
+        let (fork_height, mut branch) = self.branch_off_active_chain(target)?;
+        if let Some(position) = branch
+            .iter()
+            .rposition(|hash| self.invalid_block_tracker.is_permanently_invalid(hash))
+        {
+            let invalid = branch[position];
+            self.condemn_descendants(invalid, &branch[..position])?;
+            return Ok(Some(invalid));
+        }
+
+        let journal = [target, origin].concat();
+        let mut step = ReorgStep::default();
+        let (mut tip, mut height) = (self.best_block_hash, self.current_height);
+        while height > fork_height {
+            let block = self.stored_block(&tip)?;
+            self.plan_disconnect_block(&block, &mut step.overlay, &mut step.changes)?;
+            tip = *block.prev_block_hash();
+            height = height.saturating_sub(1);
+            if step.is_full(self.reorg_step_bytes) {
+                self.commit_reorg_step(&mut step, tip, height, Some(&journal))?;
+            }
+        }
+        while let Some(hash) = branch.pop() {
+            let block = self.stored_block(&hash)?;
+            // Blocks of the previous chain passed this check when they first connected.
+            if target != origin {
+                if let Err(reason) =
+                    self.validate_block_context_with_overlay(&block, &step.overlay)?
+                {
+                    warn!(
+                        "Block {} at height {} breaks a rule, so its branch cannot be used: {:?}",
+                        hex::encode(&hash[..8]),
+                        block.height(),
+                        reason
+                    );
+                    self.invalid_block_tracker
+                        .mark_permanently_invalid(hash, reason, Some(tip))
+                        .map_err(|e| {
+                            StorageError::DatabaseError(format!(
+                                "Failed to mark block invalid: {e}"
+                            ))
+                        })?;
+                    self.condemn_descendants(hash, &branch)?;
+                    return Ok(Some(hash));
+                }
+            }
+            self.plan_connect_block(&block, &mut step.overlay, &mut step.changes)?;
+            (tip, height) = (hash, block.height());
+            if !branch.is_empty() && step.is_full(self.reorg_step_bytes) {
+                self.commit_reorg_step(&mut step, tip, height, Some(&journal))?;
+            }
+        }
+        self.commit_reorg_step(&mut step, tip, height, None)?;
+        Ok(None)
+    }
+
+    /// Write `step` and make `tip` the tip, in one transaction. `journal` is what is left to
+    /// do; `None` ends the reorg.
+    fn commit_reorg_step(
+        &mut self,
+        step: &mut ReorgStep,
+        tip: [u8; 32],
+        height: u64,
+        journal: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        let work = chainwork::work_to_u64_saturating(self.stored_chain_work(&tip)?);
+        let ReorgStep { mut changes, .. } = std::mem::take(step);
+        changes.put_meta(b"total_difficulty".to_vec(), bincode::serialize(&work)?);
+        changes.put_meta(b"height".to_vec(), height.to_be_bytes().to_vec());
+        changes.put_meta(b"best_hash".to_vec(), tip.to_vec());
+        match journal {
+            Some(journal) => changes.put_meta(REORG_JOURNAL_KEY.to_vec(), journal.to_vec()),
+            None => changes.del_meta(REORG_JOURNAL_KEY.to_vec()),
+        }
+        self.db.apply_reorg_atomically(&changes)?;
+        (self.best_block_hash, self.current_height) = (tip, height);
+        Ok(())
+    }
+
+    /// Mark the `descendants` (newest first) of an invalid block as invalid for good.
+    fn condemn_descendants(
+        &self,
+        invalid: [u8; 32],
+        descendants: &[[u8; 32]],
+    ) -> Result<(), StorageError> {
+        let mut parent = invalid;
+        for hash in descendants.iter().rev() {
+            self.invalid_block_tracker
+                .mark_permanently_invalid(*hash, InvalidationReason::ParentInvalid, Some(parent))
+                .map_err(|e| {
+                    StorageError::DatabaseError(format!("Failed to mark block invalid: {e}"))
+                })?;
+            parent = *hash;
+        }
+        Ok(())
+    }
+
+    /// Update which of the tracked forks lie on the active chain.
+    fn refresh_active_forks(&mut self) -> Result<(), StorageError> {
+        for fork in self.active_forks.values_mut() {
+            fork.is_active =
+                self.db.get_block_hash_by_height(fork.tip_height)? == Some(fork.tip_hash);
+        }
         Ok(())
     }
 
@@ -1943,11 +2188,11 @@ impl ChainState {
 
     /// Persist a non-best side-branch block in the database without touching the active
     /// chain tip, height metadata, or canonical `total_difficulty` (W1-02).
-    fn store_block(&mut self, block: Block) -> Result<(), StorageError> {
+    fn store_block(&mut self, block: &Block) -> Result<(), StorageError> {
         let block_hash = block.hash();
-        let block_data = bincode::serialize(&block)
+        let block_data = bincode::serialize(block)
             .map_err(|e| StorageError::DatabaseError(format!("Block serialization failed: {}", e)))?;
-        let cumulative_work = self.calculate_chain_work(&block)?;
+        let cumulative_work = self.calculate_chain_work(block)?;
         let mut work_bytes = [0u8; 32];
         cumulative_work.to_big_endian(&mut work_bytes);
         self.db.store_block(&block_hash, &block_data)?;
@@ -2021,32 +2266,6 @@ impl ChainState {
         }
 
         Ok(accumulated)
-    }
-
-    fn calculate_fork_distance(&self, block: &Block) -> Result<u64, StorageError> {
-        let mut current = block.clone();
-        let mut distance: u64 = 0;
-
-        while current.height() > 0 {
-            let prev_hash = *current.prev_block_hash();
-            let prev_height = current.height().saturating_sub(1);
-            // Stop once we hit an ancestor on the active canonical chain
-            if self.db.get_block_hash_by_height(prev_height)? == Some(prev_hash) {
-                let reorg_depth = self.current_height.saturating_sub(prev_height);
-                return Ok(reorg_depth.max(distance));
-            }
-            distance = distance.saturating_add(1);
-            if distance > MAX_FORK_DISTANCE {
-                return Ok(distance);
-            }
-            if let Some(prev_block) = self.db.get_block(&prev_hash)? {
-                current = prev_block;
-            } else {
-                break;
-            }
-        }
-
-        Ok(distance)
     }
 
     fn prune_fork_points(&mut self) -> Result<(), StorageError> {
@@ -2223,57 +2442,13 @@ impl ChainState {
         Ok(())
     }
 
-    /// Remove forks that haven't been updated recently
+    /// Forget forks that end far below the tip. These records are only used for metrics. Every
+    /// block adds a record and this runs for every block, so records must not
+    /// be kept for longer, or the initial download gets slower with each block.
     fn prune_inactive_forks(&mut self) {
-        let now = SystemTime::now();
-        let max_age = Duration::from_secs(86400); // 24 hours
-
         self.active_forks.retain(|_, fork| {
-            if let Ok(age) = now.duration_since(fork.last_updated) {
-                // Keep forks that have been updated recently or are still close to the main chain
-                let height_difference = self.current_height.saturating_sub(fork.tip_height);
-                age < max_age || height_difference < MAX_FORK_DISTANCE
-            } else {
-                true // Keep on duration error
-            }
+            self.current_height.saturating_sub(fork.tip_height) <= UNREQUESTED_FORK_DEPTH
         });
-    }
-
-    /// Check if one block is an ancestor of another
-    fn is_ancestor_of(
-        &self,
-        potential_ancestor_hash: &[u8; 32],
-        descendant_hash: &[u8; 32],
-    ) -> Result<bool, StorageError> {
-        if potential_ancestor_hash == descendant_hash {
-            return Ok(true);
-        }
-
-        let mut current_hash = *descendant_hash;
-
-        // Walk back the chain until we find the ancestor or reach genesis
-        loop {
-            let current_block = match self.db.get_block(&current_hash)? {
-                Some(block) => block,
-                None => return Ok(false),
-            };
-
-            // Check if we've reached height 0 (genesis)
-            if current_block.height() == 0 {
-                return Ok(false);
-            }
-
-            // Get the previous hash
-            let prev_hash = current_block.prev_block_hash();
-
-            // Check if we found our ancestor
-            if prev_hash == potential_ancestor_hash {
-                return Ok(true);
-            }
-
-            // Move to previous block
-            current_hash = *prev_hash;
-        }
     }
 
     /// Calculate metrics about the longest chain and active forks
@@ -2285,6 +2460,7 @@ impl ChainState {
         metrics.insert("fork_points".to_string(), self.fork_points.len() as u64);
         metrics.insert("reorg_count".to_string(), self.reorg_count);
         metrics.insert("rejected_reorgs".to_string(), self.rejected_reorgs);
+        metrics.insert("max_reorg_depth".to_string(), self.max_reorg_depth);
 
         // Calculate maximum fork length
         let mut max_fork_length = 0;
@@ -2346,7 +2522,7 @@ mod tests {
     /// regtest or their easy blocks would be rejected once the difficulty gate is
     /// wired in.
     fn regtest_chain_state(db: Arc<BlockchainDB>) -> Result<ChainState, StorageError> {
-        ChainState::with_params(db, RetargetParams::regtest())
+        ChainState::with_params(db, ChainParams::regtest())
     }
 
     /// Seed `g0(h0) <- a1(h1)` directly as the chain tip and return their hashes.
@@ -2354,12 +2530,12 @@ mod tests {
     /// a custom block, so the shared prefix is seeded and only heights >=2 are
     /// fed through the accept path.
     fn seed_base_chain(db: &Arc<BlockchainDB>, bits: u32, tag0: u64) -> ([u8; 32], [u8; 32]) {
-        let mut g0 = unique_coinbase_block([0u8; 32], bits, tag0);
+        let mut g0 = unique_coinbase_block_at([0u8; 32], 0, bits, tag0);
         g0.set_height(0);
         let g0 = mine(g0);
         let gh = g0.hash();
         db.store_block(&gh, &bincode::serialize(&g0).unwrap()).unwrap();
-        let mut a1 = unique_coinbase_block(gh, bits, tag0 + 1);
+        let mut a1 = unique_coinbase_block_at(gh, 1, bits, tag0 + 1);
         a1.set_height(1);
         let a1 = mine(a1);
         let a1h = a1.hash();
@@ -2384,14 +2560,14 @@ mod tests {
         let mut cs = regtest_chain_state(db.clone())?;
 
         // Main chain a1 -> a2 (height 2).
-        let a2 = mine(unique_coinbase_block(a1h, bits, 222));
+        let a2 = mine(unique_coinbase_block_at(a1h, 2, bits, 222));
         assert!(cs.process_block(a2.clone()).await?);
         assert_eq!(cs.get_best_block_hash(), a2.hash());
 
         // A strictly heavier fork off a1: b2(h2), b3(h3). b2 ties a2 (no switch);
         // b3 makes the fork heavier and triggers the reorg.
-        let b2 = mine(unique_coinbase_block(a1h, bits, 232));
-        let b3 = mine(unique_coinbase_block(b2.hash(), bits, 233));
+        let b2 = mine(unique_coinbase_block_at(a1h, 2, bits, 232));
+        let b3 = mine(unique_coinbase_block_at(b2.hash(), 3, bits, 233));
         assert!(!cs.process_block(b2.clone()).await?, "equal-work fork must not switch");
         assert!(cs.process_block(b3.clone()).await?, "heavier fork must trigger a reorg");
         assert_eq!(cs.get_best_block_hash(), b3.hash());
@@ -2403,8 +2579,8 @@ mod tests {
     async fn test_fork_validation() -> Result<(), StorageError> {
         // validate_block accepts a well-formed mined block and rejects one whose
         // proof-of-work does not meet its target. (The legacy test asserted a
-        // fork-distance rejection, but calculate_fork_distance can never exceed
-        // 1 today — a separate, deferred bug — so that path is not exercised.)
+        // fork-distance rejection, which no longer exists: see
+        // `most_work_wins_at_any_depth`.)
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
         let bits = 0x207f_ffff;
@@ -2412,10 +2588,10 @@ mod tests {
         let cs = regtest_chain_state(db.clone())?;
 
         // A valid mined coinbase block extending the tip passes validation.
-        let mut valid = unique_coinbase_block(a1h, bits, 242);
+        let mut valid = unique_coinbase_block_at(a1h, 2, bits, 242);
         valid.set_height(2);
         let valid = mine(valid);
-        assert!(cs.validate_block(&valid).await?, "a valid mined block must pass");
+        assert!(cs.validate_block(&valid)?, "a valid mined block must pass");
 
         // Breaking its proof-of-work (nonce that misses the target) is rejected.
         let mut bad_pow = valid.clone();
@@ -2423,7 +2599,7 @@ mod tests {
             bad_pow.increment_nonce();
         }
         assert!(
-            !cs.validate_block(&bad_pow).await?,
+            !cs.validate_block(&bad_pow)?,
             "a block that fails its PoW target must be rejected"
         );
         Ok(())
@@ -2439,7 +2615,7 @@ mod tests {
         let mut cs = regtest_chain_state(db.clone())?;
         assert_eq!(cs.get_total_difficulty(), 0, "no difficulty recorded yet");
 
-        let a2 = mine(unique_coinbase_block(a1h, bits, 252));
+        let a2 = mine(unique_coinbase_block_at(a1h, 2, bits, 252));
         assert!(cs.process_block(a2).await?);
         assert!(cs.get_total_difficulty() > 0, "extending the chain accumulates work");
         Ok(())
@@ -2572,40 +2748,24 @@ mod tests {
     #[tokio::test]
     async fn test_verify_transaction_authorization_binds_signing_key_to_utxo(
     ) -> Result<(), StorageError> {
-        use sha3::{Digest as _, Sha3_512};
-        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
-        use supernova_core::types::transaction::{
-            SignatureSchemeType, TransactionInput, TransactionSignatureData,
-        };
+        use supernova_core::crypto::quantum::QuantumKeyPair;
+        use supernova_core::types::transaction::TransactionInput;
 
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
         let chain_state = regtest_chain_state(db.clone())?;
 
-        // Owner key and the output-script commitment it controls
-        // (SHA3-512(pubkey)[..32], matching the wallet address derivation).
-        let owner = QuantumKeyPair::generate(QuantumParameters::new(QuantumScheme::Dilithium))
-            .expect("owner keypair");
-        let mut hasher = Sha3_512::new();
-        hasher.update(&owner.public_key);
-        let owner_script = hasher.finalize()[..32].to_vec();
-
         // Seed a UTXO locked to the owner.
+        let (owner, owner_script) = owner_key();
         let prev_txid = [9u8; 32];
         let prevout = TransactionOutput::new(1_000_000, owner_script);
         db.store_utxo(&prev_txid, 0, &bincode::serialize(&prevout).unwrap())?;
 
         let spend = |kp: &QuantumKeyPair| -> Transaction {
             let inputs = vec![TransactionInput::new(prev_txid, 0, vec![], 0xffff_ffff)];
-            let outputs = vec![TransactionOutput::new(900_000, vec![0xab; 32])];
+            let outputs = vec![TransactionOutput::new(900_000, vec![0xab; 34])];
             let mut tx = Transaction::new(2, inputs, outputs, 0);
-            let sig = kp.sign(&tx.signature_hash()).expect("sign");
-            tx.set_signature_data(TransactionSignatureData {
-                scheme: SignatureSchemeType::Dilithium,
-                security_level: kp.parameters.security_level,
-                data: sig,
-                public_key: kp.public_key.clone(),
-            });
+            sign(kp, &mut tx, ChainParams::regtest(), &[prevout.clone()]);
             tx
         };
 
@@ -2618,8 +2778,7 @@ mod tests {
         );
 
         // An attacker signing with their own key cannot spend the owner's UTXO.
-        let attacker = QuantumKeyPair::generate(QuantumParameters::new(QuantumScheme::Dilithium))
-            .expect("attacker keypair");
+        let (attacker, _) = owner_key();
         assert!(
             chain_state
                 .verify_transaction_authorization(&spend(&attacker))
@@ -2634,6 +2793,25 @@ mod tests {
 
     fn coinbase_block(prev: [u8; 32], bits: u32) -> Block {
         Block::new_with_params(1, prev, vec![Transaction::new_coinbase()], bits)
+    }
+
+    fn coinbase_block_at(prev: [u8; 32], bits: u32, height: u64) -> Block {
+        let cb = Transaction::new(
+            1,
+            vec![supernova_core::types::TransactionInput::new_coinbase(
+                supernova_core::types::coinbase::encode_height(height),
+            )],
+            vec![TransactionOutput::new(
+                50 * 100_000_000,
+                supernova_core::types::witness_program::OutputDescriptor::p2pq_mldsa65(
+                    &[0x11u8; 1952],
+                )
+                .expect("descriptor")
+                .to_script_pubkey(),
+            )],
+            0,
+        );
+        Block::new_with_params(1, prev, vec![cb], bits)
     }
 
     /// Grind the nonce until the block satisfies its proof-of-work target. Cheap
@@ -2729,62 +2907,42 @@ mod tests {
 
     #[tokio::test]
     async fn value_conservation_rejects_inflated_outputs() -> Result<(), StorageError> {
-        use sha3::{Digest as _, Sha3_512};
-        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
-        use supernova_core::types::transaction::{
-            SignatureSchemeType, TransactionInput, TransactionSignatureData,
-        };
+        use supernova_core::types::transaction::TransactionInput;
 
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
         let chain_state = regtest_chain_state(db.clone())?;
 
         // Owner key + a UTXO of 1_000_000 locked to it.
-        let owner = QuantumKeyPair::generate(QuantumParameters::new(QuantumScheme::Dilithium))
-            .expect("keypair");
-        let mut hasher = Sha3_512::new();
-        hasher.update(&owner.public_key);
-        let owner_script = hasher.finalize()[..32].to_vec();
+        let (owner, owner_script) = owner_key();
         let prev_txid = [3u8; 32];
-        db.store_utxo(
-            &prev_txid,
-            0,
-            &bincode::serialize(&TransactionOutput::new(1_000_000, owner_script)).unwrap(),
-        )?;
+        let prevout = TransactionOutput::new(1_000_000, owner_script);
+        db.store_utxo(&prev_txid, 0, &bincode::serialize(&prevout).unwrap())?;
 
         // A correctly-signed spend creating `out_amount` from the 1_000_000 UTXO.
         let signed_spend = |out_amount: u64| -> Transaction {
             let inputs = vec![TransactionInput::new(prev_txid, 0, vec![], 0xffff_ffff)];
-            let outputs = vec![TransactionOutput::new(out_amount, vec![0xab; 32])];
+            let outputs = vec![TransactionOutput::new(out_amount, vec![0xab; 34])];
             let mut tx = Transaction::new(2, inputs, outputs, 0);
-            let sig = owner.sign(&tx.signature_hash()).expect("sign");
-            tx.set_signature_data(TransactionSignatureData {
-                scheme: SignatureSchemeType::Dilithium,
-                security_level: owner.parameters.security_level,
-                data: sig,
-                public_key: owner.public_key.clone(),
-            });
+            sign(&owner, &mut tx, ChainParams::regtest(), &[prevout.clone()]);
             tx
         };
 
         // Creating MORE value than is spent must be rejected (minting).
         assert!(
             !chain_state
-                .validate_transaction(&signed_spend(1_000_001))
-                .await?,
+                .validate_transaction(&signed_spend(1_000_001))?,
             "a transaction whose outputs exceed its inputs must be rejected"
         );
         // Spending exactly, or leaving a fee, is allowed.
         assert!(
             chain_state
-                .validate_transaction(&signed_spend(1_000_000))
-                .await?,
+                .validate_transaction(&signed_spend(1_000_000))?,
             "a value-conserving transaction must be accepted"
         );
         assert!(
             chain_state
-                .validate_transaction(&signed_spend(900_000))
-                .await?,
+                .validate_transaction(&signed_spend(900_000))?,
             "a transaction leaving a fee must be accepted"
         );
         Ok(())
@@ -2792,20 +2950,580 @@ mod tests {
 
     // --- #5: atomic chain reorganization ---
 
-    /// Build a coinbase block whose coinbase has a UNIQUE txid (its input script
-    /// is keyed on `tag`), so each block's coinbase UTXO key differs — required
-    /// to observe UTXO divergence between competing branches across a reorg.
-    fn unique_coinbase_block(prev: [u8; 32], bits: u32, tag: u64) -> Block {
+    /// A key and the output script it controls.
+    fn owner_key() -> (supernova_core::crypto::quantum::QuantumKeyPair, Vec<u8>) {
+        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
+        use supernova_core::types::witness_program::OutputDescriptor;
+        let kp = QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 3,
+        })
+        .expect("keypair");
+        let script = OutputDescriptor::p2pq_mldsa65(&kp.public_key).unwrap().to_script_pubkey();
+        (kp, script)
+    }
+
+    fn signature_of(
+        kp: &supernova_core::crypto::quantum::QuantumKeyPair,
+        tx: &Transaction,
+        params: ChainParams,
+        spent: &[TransactionOutput],
+    ) -> supernova_core::types::transaction::TransactionSignatureData {
+        let message = tx.signature_hash(params.network, spent).expect("sighash");
+        supernova_core::types::transaction::TransactionSignatureData {
+            scheme: supernova_core::types::transaction::SignatureSchemeType::Dilithium,
+            security_level: kp.parameters.security_level,
+            data: kp.sign(&message).expect("sign"),
+            public_key: kp.public_key.clone(),
+        }
+    }
+
+    fn sign(
+        kp: &supernova_core::crypto::quantum::QuantumKeyPair,
+        tx: &mut Transaction,
+        params: ChainParams,
+        spent: &[TransactionOutput],
+    ) {
+        let signature = signature_of(kp, tx, params, spent);
+        tx.set_signature_data(signature);
+    }
+
+    /// Nothing in the header commits to coinbase `signature_data`
+    /// (the txid strips it and the coinbase wtxid is fixed to zero), so any relayer
+    /// can pad an honest block with megabytes of junk under the same hash. The padded
+    /// copy is refused, and the honest block is still accepted afterwards.
+    #[tokio::test]
+    async fn padded_coinbase_is_refused_without_harming_the_honest_block(
+    ) -> Result<(), StorageError> {
+        use supernova_core::types::transaction::{SignatureSchemeType, TransactionSignatureData};
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let bits = 0x207f_ffff;
+        let (_g, a1h) = seed_base_chain(&db, bits, 300);
+        let mut cs = regtest_chain_state(db.clone())?;
+
+        // The id of a version 2 coinbase covers neither its witness nor its signature data.
+        let honest = |prev, height, tag, has_commitment: bool| {
+            let mut block = unique_coinbase_block_at(prev, height, bits, tag);
+            let mut input = block.transactions[0].inputs()[0].clone();
+            let mut outputs = block.transactions[0].outputs().to_vec();
+            if has_commitment {
+                input.set_witness(vec![vec![0; 32]]);
+                let script = block.witness_commitment_script(&[0; 32]);
+                outputs.push(TransactionOutput::new(0, script));
+            }
+            block.transactions[0] = Transaction::new(2, vec![input], outputs, 0);
+            mine(Block::new_with_params(1, prev, block.transactions, bits))
+        };
+
+        // A copy with signature data, and one with a witness that nothing commits to.
+        let padded = |block: &Block| {
+            let mut signature = block.clone();
+            signature.transactions[0].set_signature_data(TransactionSignatureData {
+                scheme: SignatureSchemeType::Dilithium,
+                security_level: 2,
+                data: vec![0xEE; 50_000],
+                public_key: vec![],
+            });
+            let mut witness = block.clone();
+            witness.transactions[0].inputs_mut()[0].set_witness(vec![vec![0xEE; 50_000]]);
+            [signature, witness]
+        };
+        // Direct extension, side branch, and the block that triggers a reorg.
+        let a2 = honest(a1h, 2, 302, false);
+        let b2 = honest(a1h, 2, 312, true);
+        let b3 = honest(b2.hash(), 3, 313, false);
+        for (block, moves_tip) in [(&a2, true), (&b2, false), (&b3, true)] {
+            // More often than the number of failures that blacklists a hash.
+            for copy in (0..3).flat_map(|_| padded(block)) {
+                assert_eq!(copy.hash(), block.hash(), "padding does not change the block hash");
+                assert!(copy.verify_merkle_root(), "nor anything the header commits to");
+                assert!(matches!(cs.process_block(copy).await, Err(StorageError::InvalidBlock)));
+                assert!(!cs.has_block(&block.hash()));
+            }
+            assert_eq!(cs.process_block(block.clone()).await?, moves_tip);
+        }
+        assert_eq!(cs.get_best_block_hash(), b3.hash());
+        Ok(())
+    }
+
+    /// A transaction that cannot be mined in the next block must not
+    /// occupy mempool space for free.
+    #[tokio::test]
+    async fn mempool_admission_rejects_unminable_transactions() -> Result<(), StorageError> {
+        use supernova_core::types::transaction::TransactionInput;
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let mut cs = ChainState::with_params(db.clone(), ChainParams::mainnet())?;
+        cs.current_height = 108;
+        let (owner, script) = owner_key();
+        let prevout = TransactionOutput::new(1_000_000, script);
+        let out = bincode::serialize(&prevout).unwrap();
+        db.store_utxo(&[1u8; 32], 0, &out)?;
+        db.store_utxo(&[2u8; 32], 0, &out)?;
+        db.record_coinbase_height(&[2u8; 32], 10)?;
+
+        let spend = |txid: [u8; 32], sequence: u32, lock_time: u32| {
+            let mut tx = Transaction::new(
+                2,
+                vec![TransactionInput::new(txid, 0, vec![], sequence)],
+                vec![TransactionOutput::new(900_000, vec![0xab; 34])],
+                lock_time,
+            );
+            sign(&owner, &mut tx, ChainParams::mainnet(), &[prevout.clone()]);
+            tx
+        };
+
+        assert!(cs.verify_transaction_authorization(&spend([1u8; 32], u32::MAX, 0)).is_ok());
+        assert!(
+            cs.verify_transaction_authorization(&spend([1u8; 32], 0, 109)).is_ok(),
+            "locktime satisfied by the next block height is final"
+        );
+        assert!(
+            cs.verify_transaction_authorization(&spend([1u8; 32], 0, 400_000_000)).is_err(),
+            "height-locked transaction far in the future was admitted"
+        );
+        assert!(
+            cs.verify_transaction_authorization(&spend([1u8; 32], 0, u32::MAX)).is_err(),
+            "time-locked transaction far in the future was admitted"
+        );
+        assert!(
+            cs.verify_transaction_authorization(&spend([2u8; 32], u32::MAX, 0)).is_err(),
+            "coinbase with 99 confirmations was admitted"
+        );
+        cs.current_height = 109;
+        assert!(cs.verify_transaction_authorization(&spend([2u8; 32], u32::MAX, 0)).is_ok());
+
+        let coinbase = coinbase_paying(1);
+        assert!(
+            cs.verify_transaction_authorization(&coinbase).is_err(),
+            "a loose coinbase is never relayable"
+        );
+        Ok(())
+    }
+
+    /// Authorization material that no input needs is attacker-supplied
+    /// padding. A third party can attach it to someone else's transaction without
+    /// changing the txid, dragging its fee rate to the floor and pinning it there.
+    #[tokio::test]
+    async fn mempool_admission_rejects_third_party_witness_padding() -> Result<(), StorageError> {
+        use supernova_core::types::transaction::{encode_input_sig_witness, TransactionInput};
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let cs = regtest_chain_state(db.clone())?;
+        let (owner, script) = owner_key();
+        let (attacker, _) = owner_key();
+        let spent = [TransactionOutput::new(1_000_000, script)];
+        db.store_utxo(&[1u8; 32], 0, &bincode::serialize(&spent[0]).unwrap())?;
+        let params = ChainParams::regtest();
+        let unsigned = Transaction::new(
+            2,
+            vec![TransactionInput::new([1u8; 32], 0, vec![], u32::MAX)],
+            vec![TransactionOutput::new(900_000, vec![0xab; 34])],
+            0,
+        );
+
+        // (a) Input carries its own witness; attacker adds a redundant tx-level signature.
+        let mut per_input = unsigned.clone();
+        let witness = encode_input_sig_witness(&signature_of(&owner, &unsigned, params, &spent)).expect("encode");
+        per_input.inputs_mut()[0].set_witness(vec![witness]);
+        assert!(cs.verify_transaction_authorization(&per_input).is_ok());
+        let mut padded = per_input.clone();
+        padded.set_signature_data(signature_of(&attacker, &unsigned, params, &spent));
+        assert_eq!(padded.hash(), per_input.hash());
+        assert!(
+            cs.verify_transaction_authorization(&padded).is_err(),
+            "redundant tx-level signature from a stranger was admitted"
+        );
+
+        // (b) Tx-level signature authorizes the input; attacker adds an ignored witness item.
+        let mut tx_level = unsigned.clone();
+        tx_level.set_signature_data(signature_of(&owner, &unsigned, params, &spent));
+        assert!(cs.verify_transaction_authorization(&tx_level).is_ok());
+        let mut padded = tx_level.clone();
+        padded.inputs_mut()[0].set_witness(vec![vec![0x5a; 30_000]]);
+        assert_eq!(padded.hash(), tx_level.hash());
+        assert!(
+            cs.verify_transaction_authorization(&padded).is_err(),
+            "ignored witness item was admitted"
+        );
+        Ok(())
+    }
+
+    /// Tracking the known forks runs on every reorg while the chain lock is
+    /// held. It must not read blocks below the fork point.
+    #[tokio::test]
+    async fn a_reorg_reads_nothing_below_the_fork_point() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let bits = 0x207f_ffff;
+        let (_g, a1h) = seed_base_chain(&db, bits, 320);
+        let mut cs = regtest_chain_state(db.clone())?;
+        // 11 blocks above the damaged ones, because median time past reads that many.
+        let main = extend(&mut cs, a1h, 322, 15).await?;
+        let side = mine(unique_coinbase_block_at(main[13].hash(), 16, bits, 390));
+        assert!(!cs.process_block(side.clone()).await?);
+        for block in &main[..3] {
+            db.store_block(&block.hash(), b"unreadable")?;
+        }
+        drop(cs);
+        drop(db);
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let mut cs = regtest_chain_state(db)?;
+        let next = mine(unique_coinbase_block_at(side.hash(), 17, bits, 391));
+        assert!(cs.process_block(next.clone()).await?);
+        assert_eq!(cs.get_best_block_hash(), next.hash());
+        Ok(())
+    }
+
+    /// Mine `count` blocks on `parent` (starting at height 2) and feed them to the chain one by one.
+    async fn extend(
+        cs: &mut ChainState,
+        parent: [u8; 32],
+        tag: u64,
+        count: u64,
+    ) -> Result<Vec<Block>, StorageError> {
+        let blocks = branch_at(parent, 2, tag, count);
+        for block in &blocks {
+            assert!(cs.process_block(block.clone()).await?);
+        }
+        Ok(blocks)
+    }
+
+    /// `count` linked regtest blocks on top of `parent` starting at height 2.
+    fn branch(parent: [u8; 32], tag: u64, count: u64) -> Vec<Block> {
+        branch_at(parent, 2, tag, count)
+    }
+
+    /// `count` linked regtest blocks on top of `parent` starting at `start_height`.
+    fn branch_at(parent: [u8; 32], start_height: u64, tag: u64, count: u64) -> Vec<Block> {
+        let mut prev = parent;
+        (0..count)
+            .map(|i| {
+                let block = mine(unique_coinbase_block_at(
+                    prev,
+                    start_height + i,
+                    0x207f_ffff,
+                    tag + i,
+                ));
+                prev = block.hash();
+                block
+            })
+            .collect()
+    }
+
+    /// Everything that depends on which chain is active.
+    fn active_state(db: &BlockchainDB) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut state = db.dump_active_state_for_test();
+        // Written for every known block, active or not.
+        state.retain(|(key, _)| !key.starts_with(b"metadata:blk_work:"));
+        state
+    }
+
+    /// P-1: the chain with the most work wins at any depth. The old code refused forks more
+    /// than 100 blocks deep, so a node on the wrong side of a long split stayed there.
+    #[tokio::test]
+    async fn most_work_wins_at_any_depth() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db.clone())?;
+        let ours = extend(&mut cs, a1h, 1_000, 120).await?;
+        assert!(cs.take_tip_change().is_some());
+
+        let theirs = branch(a1h, 5_000, 121);
+        for block in &theirs[..120] {
+            assert!(!cs.add_requested_block(block).await?, "less or equal work must not switch");
+            assert_eq!(cs.get_best_block_hash(), ours[119].hash());
+        }
+        assert!(cs.take_tip_change().is_none());
+        assert!(cs.add_requested_block(&theirs[120]).await?);
+        assert_eq!(cs.get_best_block_hash(), theirs[120].hash());
+        assert_eq!(cs.get_height(), 122);
+        assert_eq!(cs.calculate_fork_metrics()["max_reorg_depth"], 120);
+
+        let change = cs.take_tip_change().expect("the tip moved");
+        let hashes = |blocks: &[Block]| blocks.iter().map(Block::hash).collect::<Vec<_>>();
+        assert_eq!(change.connected, hashes(&theirs));
+        let mut undone = hashes(&ours);
+        undone.reverse();
+        assert_eq!(change.disconnected, undone);
+        Ok(())
+    }
+
+    /// P-1: a stranger cannot fill the disk with a cheap branch far below the tip, and trying
+    /// must not blacklist the blocks: they may belong to a chain that turns out to be heavier.
+    /// The check comes before the difficulty check, which reads a whole retarget period.
+    #[tokio::test]
+    async fn unrequested_cheap_branches_are_not_stored() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let (g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db.clone())?;
+        let ours = extend(&mut cs, a1h, 1_000, 110).await?;
+
+        let deep = branch(a1h, 5_000, 112);
+        let wrong_bits = mine(unique_coinbase_block_at(a1h, 2, 0x207f_fffe, 6_000));
+        let other_genesis = mine(unique_coinbase_block_at([0; 32], 0, 0x207f_ffff, 6_001));
+        assert_ne!(other_genesis.hash(), g);
+        for block in [&deep[0], &wrong_bits, &other_genesis] {
+            for _ in 0..5 {
+                assert!(matches!(
+                    cs.process_block(block.clone()).await,
+                    Err(StorageError::UnrequestedFork)
+                ));
+            }
+            assert!(!cs.has_block(&block.hash()));
+            assert!(cs.invalid_block_tracker.get_invalid_block(&block.hash()).is_none());
+        }
+        // A recent fork is stored without being asked for.
+        let recent = mine(unique_coinbase_block_at(ours[50].hash(), 53, 0x207f_ffff, 7_000));
+        assert!(!cs.process_block(recent.clone()).await?);
+        assert!(cs.has_block(&recent.hash()));
+
+        for block in &deep {
+            cs.add_requested_block(block).await?;
+        }
+        assert_eq!(cs.get_best_block_hash(), deep[111].hash());
+        Ok(())
+    }
+
+    /// A reorg that is written in many steps leaves exactly the state that following the
+    /// winning chain from the start does.
+    #[tokio::test]
+    async fn stepwise_reorg_equals_direct_sync() -> Result<(), StorageError> {
+        let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+        let db = Arc::new(BlockchainDB::new(dir_a.path())?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db.clone())?;
+        cs.reorg_step_bytes = 1;
+        extend(&mut cs, a1h, 1_000, 12).await?;
+        let theirs = branch(a1h, 5_000, 13);
+        for block in &theirs {
+            cs.process_block(block.clone()).await?;
+        }
+        assert_eq!(cs.get_best_block_hash(), theirs[12].hash());
+        assert!(db.get_metadata(REORG_JOURNAL_KEY)?.is_none());
+
+        let direct_db = Arc::new(BlockchainDB::new(dir_b.path())?);
+        for hash in [_g, a1h] {
+            let block = db.get_block(&hash)?.unwrap();
+            direct_db.store_block(&hash, &bincode::serialize(&block).unwrap())?;
+            direct_db.store_block_height_index(block.height(), &hash)?;
+        }
+        direct_db.set_metadata(b"height", &1u64.to_be_bytes())?;
+        direct_db.set_metadata(b"best_hash", &a1h)?;
+        let mut direct = regtest_chain_state(direct_db.clone())?;
+        for block in &theirs {
+            assert!(direct.process_block(block.clone()).await?);
+        }
+        assert_eq!(active_state(&db), active_state(&direct_db));
+        Ok(())
+    }
+
+    /// A crash between two steps of a long reorg must not strand the node between chains.
+    #[tokio::test]
+    async fn interrupted_reorg_is_finished_on_restart() -> Result<(), StorageError> {
+        for steps_before_crash in 1..=8 {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(BlockchainDB::new(dir.path())?);
+            let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+            let mut cs = regtest_chain_state(db.clone())?;
+            cs.reorg_step_bytes = 1;
+            let ours = extend(&mut cs, a1h, 1_000, 4).await?;
+            cs.take_tip_change();
+            let theirs = branch(a1h, 5_000, 5);
+            for block in &theirs[..4] {
+                assert!(!cs.process_block(block.clone()).await?);
+            }
+            db.fail_writes_after_for_test(Some(steps_before_crash));
+            assert!(cs.process_block(theirs[4].clone()).await.is_err());
+            db.fail_writes_after_for_test(None);
+            // The state in memory follows what is on disk, and says so.
+            assert_ne!(cs.get_best_block_hash(), ours[3].hash());
+            assert_ne!(cs.get_best_block_hash(), theirs[4].hash());
+            assert_eq!(cs.get_best_block_hash(), ChainState::read_tip(&db)?.1);
+            assert!(cs.take_tip_change().is_some());
+            assert!(db.get_metadata(REORG_JOURNAL_KEY)?.is_some());
+
+            // Either a restart or the next block finishes it.
+            if steps_before_crash % 2 == 0 {
+                drop(cs);
+                cs = regtest_chain_state(db.clone())?;
+            } else {
+                assert!(!cs.process_block(theirs[0].clone()).await?);
+            }
+            assert_eq!(cs.get_best_block_hash(), theirs[4].hash());
+            assert!(db.get_metadata(REORG_JOURNAL_KEY)?.is_none());
+            assert!(db.get_utxo(&ours[0].transactions()[0].hash(), 0)?.is_none());
+            for block in &theirs {
+                assert!(db.get_utxo(&block.transactions()[0].hash(), 0)?.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    /// `specs/MostWorkReorg.tla` describes this code only as long as the code takes the steps
+    /// that the trace checked against it claims.
+    #[tokio::test]
+    async fn long_reorg_takes_the_steps_of_the_formal_model() -> Result<(), StorageError> {
+        let state = |stored: usize, a: usize, b: usize, unfinished: bool, up: bool| {
+            format!(
+                "\"state\":{{\"stored\":{stored},\"bad\":0,\"knownBad\":false,\"tipA\":{a},\
+                 \"tipB\":{b},\"unfinished\":{unfinished},\"up\":{up}}}}}"
+            )
+        };
+        let mut trace = vec![format!("{{{}", state(0, 2, 0, false, true))];
+        for stored in 1..=3 {
+            trace.push(format!(
+                "{{\"action\":\"ReceiveBlock\",{}",
+                state(stored, 2, 0, false, true)
+            ));
+        }
+        for steps in 1..=5 {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(BlockchainDB::new(dir.path())?);
+            let (_g, fork) = seed_base_chain(&db, 0x207f_ffff, 1);
+            let mut cs = regtest_chain_state(db.clone())?;
+            cs.reorg_step_bytes = 1;
+            let a = extend(&mut cs, fork, 1_000, 2).await?;
+            let b = branch(fork, 5_000, 3);
+            for block in &b[..2] {
+                assert!(!cs.process_block(block.clone()).await?);
+            }
+            if steps < 5 {
+                db.fail_writes_after_for_test(Some(steps));
+                assert!(cs.process_block(b[2].clone()).await.is_err());
+                db.fail_writes_after_for_test(None);
+            } else {
+                assert!(cs.process_block(b[2].clone()).await?);
+            }
+            // What a crash after this step would leave behind.
+            let tip = ChainState::read_tip(&db)?.1;
+            let active = |chain: &[Block]| {
+                chain.iter().position(|block| block.hash() == tip).map_or(0, |i| i + 1)
+            };
+            let unfinished = db.get_metadata(REORG_JOURNAL_KEY)?.is_some();
+            let observed = |up| state(3, active(&a), active(&b), unfinished, up);
+            trace.push(format!("{{\"action\":\"Step\",{}", observed(true)));
+            if steps == 2 {
+                trace.push(format!("{{\"action\":\"Crash\",{}", observed(false)));
+                trace.push(format!("{{\"action\":\"Restart\",{}", observed(true)));
+            }
+        }
+        let recorded = include_str!("../../../specs/traces/MostWorkReorg.crash_and_resume.jsonl");
+        assert_eq!(trace.join("\n"), recorded.trim_end());
+        Ok(())
+    }
+
+    /// An invalid block in a heavier branch must cost the attacker the branch, not us the
+    /// chain: the node ends on the valid chain with the most work.
+    #[tokio::test]
+    async fn invalid_block_in_a_heavier_branch_is_undone() -> Result<(), StorageError> {
+        // The branch forks off 4 blocks below the tip. Its block at `bad` pays too much.
+        for (bad, step_bytes) in [(0, 1), (2, 1), (2, usize::MAX), (4, 1), (5, 1), (5, usize::MAX)] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(BlockchainDB::new(dir.path())?);
+            let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+            let mut cs = regtest_chain_state(db.clone())?;
+            cs.reorg_step_bytes = step_bytes;
+            let ours = extend(&mut cs, a1h, 1_000, 4).await?;
+            let before = active_state(&db);
+
+            let mut theirs = branch(a1h, 5_000, bad);
+            let parent = theirs.last().map_or(a1h, Block::hash);
+            let greedy_height = 2 + bad;
+            let greedy_cb = Transaction::new(
+                1,
+                vec![supernova_core::types::transaction::TransactionInput::new_coinbase(
+                    supernova_core::types::coinbase::encode_height(greedy_height),
+                )],
+                vec![TransactionOutput::new(5_000_000_001, vec![0x88, 0xac])],
+                0,
+            );
+            let greedy = mine(Block::new_with_params(
+                1,
+                parent,
+                vec![greedy_cb],
+                0x207f_ffff,
+            ));
+            theirs.push(greedy.clone());
+            theirs.extend(branch_at(greedy.hash(), greedy_height + 1, 6_000, 7 - bad));
+            // Blocks arrive out of the node's control, so store them all, then activate.
+            for block in &theirs {
+                let mut block = block.clone();
+                block.set_height(cs.expected_height(&block).unwrap());
+                cs.store_block(&block)?;
+            }
+            let last = theirs.last().unwrap();
+            assert!(matches!(
+                cs.process_block(last.clone()).await,
+                Err(StorageError::InvalidBlock)
+            ));
+            // Five or more valid blocks are more work than our four.
+            if bad >= 5 {
+                assert_eq!(cs.get_best_block_hash(), theirs[bad as usize - 1].hash());
+            } else {
+                assert_eq!(cs.get_best_block_hash(), ours[3].hash());
+                assert_eq!(active_state(&db), before, "bad={bad} step={step_bytes}");
+            }
+            assert!(db.get_metadata(REORG_JOURNAL_KEY)?.is_none());
+            for block in &theirs[bad as usize..] {
+                assert!(cs.invalid_block_tracker.is_permanently_invalid(&block.hash()));
+            }
+            // The rest of the network keeps extending it; the node must not try again.
+            let more = mine(unique_coinbase_block_at(
+                last.hash(),
+                2 + theirs.len() as u64,
+                0x207f_ffff,
+                7_000,
+            ));
+            assert!(matches!(
+                cs.add_requested_block(&more).await,
+                Err(StorageError::InvalidBlock)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The node may stop after storing a heavier branch and before switching to it. Seeing a
+    /// block of it again must then switch.
+    #[tokio::test]
+    async fn a_known_heavier_branch_is_activated() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db.clone())?;
+        extend(&mut cs, a1h, 1_000, 2).await?;
+        let theirs = branch(a1h, 5_000, 3);
+        for block in &theirs {
+            let mut block = block.clone();
+            block.set_height(cs.expected_height(&block).unwrap());
+            cs.store_block(&block)?;
+        }
+        assert!(!cs.process_block(theirs[1].clone()).await?, "equal work");
+        assert!(cs.process_block(theirs[2].clone()).await?);
+        assert_eq!(cs.get_best_block_hash(), theirs[2].hash());
+        Ok(())
+    }
+
+    fn unique_coinbase_block_at(prev: [u8; 32], height: u64, bits: u32, tag: u64) -> Block {
         use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
+        let mut script = supernova_core::types::coinbase::encode_height(height);
+        script.extend_from_slice(&tag.to_le_bytes());
         let input = TransactionInput::new(
             [0u8; 32],
             0xffff_ffff,
-            tag.to_le_bytes().to_vec(),
+            script,
             0xffff_ffff,
         );
         let output = TransactionOutput::new(5_000_000_000, vec![]);
         let coinbase = Transaction::new(1, vec![input], vec![output], 0);
         Block::new_with_params(1, prev, vec![coinbase], bits)
+    }
+
+    fn unique_coinbase_block(prev: [u8; 32], bits: u32, tag: u64) -> Block {
+        unique_coinbase_block_at(prev, 0, bits, tag)
     }
 
     #[tokio::test]
@@ -2814,7 +3532,7 @@ mod tests {
         // chain: tip, height index, UTXO set, total difficulty, and the
         // persisted (reload-safe) height all switch to the new branch, and the
         // old branch's effects are fully unwound. The fork point is height 1 —
-        // NOT genesis, which find_fork_point rejects — and every coinbase is
+        // because height 0 carries a checkpoint — and every coinbase is
         // distinct so UTXO divergence between branches is observable.
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
@@ -2823,12 +3541,12 @@ mod tests {
         // Seed the shared prefix g0(h0) <- a1(h1) directly: height 0 carries a
         // genesis checkpoint that process_block would reject for a custom block,
         // so only heights >= 2 are fed through the accept path.
-        let mut g0 = unique_coinbase_block([0u8; 32], bits, 100);
+        let mut g0 = unique_coinbase_block_at([0u8; 32], 0, bits, 100);
         g0.set_height(0);
         let g0 = mine(g0);
         let gh = g0.hash();
         db.store_block(&gh, &bincode::serialize(&g0).unwrap())?;
-        let mut a1 = unique_coinbase_block(gh, bits, 101);
+        let mut a1 = unique_coinbase_block_at(gh, 1, bits, 101);
         a1.set_height(1);
         let a1 = mine(a1);
         let a1h = a1.hash();
@@ -2843,8 +3561,8 @@ mod tests {
         let mut cs = regtest_chain_state(db.clone())?;
 
         // Main chain extends a1: a2(h2), a3(h3) via the normal accept path.
-        let a2 = mine(unique_coinbase_block(a1h, bits, 2));
-        let a3 = mine(unique_coinbase_block(a2.hash(), bits, 3));
+        let a2 = mine(unique_coinbase_block_at(a1h, 2, bits, 2));
+        let a3 = mine(unique_coinbase_block_at(a2.hash(), 3, bits, 3));
         let a2_cb = a2.transactions()[0].hash();
         let a3_cb = a3.transactions()[0].hash();
         assert!(cs.process_block(a2.clone()).await?);
@@ -2856,9 +3574,9 @@ mod tests {
         assert!(db.get_utxo(&a2_cb, 0)?.is_some(), "main-chain coinbase present");
 
         // A strictly heavier fork off a1: b2(h2), b3(h3), b4(h4).
-        let b2 = mine(unique_coinbase_block(a1h, bits, 12));
-        let b3 = mine(unique_coinbase_block(b2.hash(), bits, 13));
-        let b4 = mine(unique_coinbase_block(b3.hash(), bits, 14));
+        let b2 = mine(unique_coinbase_block_at(a1h, 2, bits, 12));
+        let b3 = mine(unique_coinbase_block_at(b2.hash(), 3, bits, 13));
+        let b4 = mine(unique_coinbase_block_at(b3.hash(), 4, bits, 14));
         let (b2h, b3h, b4h) = (b2.hash(), b3.hash(), b4.hash());
         let b2_cb = b2.transactions()[0].hash();
         let b3_cb = b3.transactions()[0].hash();
@@ -2960,7 +3678,7 @@ mod tests {
 
         // A valid coinbase child of `parent` that LIES about its height (claims 7
         // while the parent implies 2).
-        let mut child = coinbase_block(parent.hash(), 0x207f_ffff);
+        let mut child = coinbase_block_at(parent.hash(), 0x207f_ffff, 2);
         child.set_height(7);
         let child = mine(child);
         let child_hash = child.hash();
@@ -3004,7 +3722,7 @@ mod tests {
         chain_state.best_block_hash = parent.hash();
 
         // Extend the tip with a valid mined coinbase block (derived height 2).
-        let child = mine(coinbase_block(parent.hash(), 0x207f_ffff));
+        let child = mine(coinbase_block_at(parent.hash(), 0x207f_ffff, 2));
         let child_hash = child.hash();
         assert!(chain_state.process_block(child).await.unwrap());
 
@@ -3077,7 +3795,7 @@ mod tests {
         let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 300);
         let mut cs = regtest_chain_state(db.clone()).unwrap();
 
-        let easy = mine(unique_coinbase_block(a1h, 0x20ff_ffff, 301));
+        let easy = mine(unique_coinbase_block_at(a1h, 2, 0x20ff_ffff, 301));
         assert!(
             cs.process_block(easy).await.is_err(),
             "a block easier than the pow_limit floor must be rejected"
@@ -3085,11 +3803,60 @@ mod tests {
 
         // A correctly-difficultied block at the same height IS accepted, proving
         // the gate rejects only the easy one, not all blocks.
-        let ok_block = mine(unique_coinbase_block(a1h, 0x207f_ffff, 302));
+        let ok_block = mine(unique_coinbase_block_at(a1h, 2, 0x207f_ffff, 302));
         assert!(
             cs.process_block(ok_block).await.unwrap(),
             "a floor-difficulty block must be accepted"
         );
+    }
+
+    #[tokio::test]
+    async fn validate_block_enforces_bip34_coinbase_height() {
+        use supernova_core::types::transaction::TransactionInput;
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let bits = 0x207f_ffff;
+        let (_g, a1h) = seed_base_chain(&db, bits, 305);
+        let mut cs = regtest_chain_state(db.clone()).unwrap();
+
+        // Wrong height encoded in coinbase (encodes 3 at height 2) -> rejected.
+        let wrong_height = mine(unique_coinbase_block_at(a1h, 3, bits, 1));
+        assert!(
+            cs.process_block(wrong_height).await.is_err(),
+            "coinbase committing to wrong height must be rejected"
+        );
+
+        // Missing/non-canonical height encoding -> rejected.
+        let non_minimal_cb = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![0x02, 0x02, 0x00])],
+            vec![TransactionOutput::new(5_000_000_000, vec![])],
+            0,
+        );
+        let non_minimal = mine(Block::new_with_params(1, a1h, vec![non_minimal_cb], bits));
+        assert!(
+            cs.process_block(non_minimal).await.is_err(),
+            "non-minimal BIP-34 height encoding must be rejected"
+        );
+
+        // Oversized (>100 bytes) coinbase script -> rejected.
+        let mut long_script = supernova_core::types::coinbase::encode_height(2);
+        long_script.resize(101, b'z');
+        let oversized_cb = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(long_script)],
+            vec![TransactionOutput::new(5_000_000_000, vec![])],
+            0,
+        );
+        let oversized = mine(Block::new_with_params(1, a1h, vec![oversized_cb], bits));
+        assert!(
+            cs.process_block(oversized).await.is_err(),
+            "coinbase script exceeding 100 bytes must be rejected"
+        );
+
+        // Exact matching height -> accepted.
+        let good = mine(unique_coinbase_block_at(a1h, 2, bits, 2));
+        assert!(cs.process_block(good).await.unwrap());
     }
 
     #[tokio::test]
@@ -3104,23 +3871,39 @@ mod tests {
         let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
         let bits = 0x207f_ffff;
         let (_g, a1h) = seed_base_chain(&db, bits, 310);
-        let params = RetargetParams { target_block_time: 30, interval: 4, pow_limit_bits: bits };
+        let params = ChainParams {
+            retarget: RetargetParams { target_block_time: 30, interval: 4, pow_limit_bits: bits },
+            ..ChainParams::regtest()
+        };
         let mut cs = ChainState::with_params(db.clone(), params).unwrap();
 
         // Heights 2 and 3 are off-boundary (interval 4): difficulty is unchanged,
         // so a block keeping `bits` is accepted.
-        let a2 = mine(unique_coinbase_block(a1h, bits, 312));
+        let a2 = mine(unique_coinbase_block_at(a1h, 2, bits, 312));
         assert!(cs.process_block(a2.clone()).await.unwrap());
-        let a3 = mine(unique_coinbase_block(a2.hash(), bits, 313));
+        let a3 = mine(unique_coinbase_block_at(a2.hash(), 3, bits, 313));
         assert!(cs.process_block(a3.clone()).await.unwrap());
 
         // Height 4 IS a boundary -> the required difficulty rises, so a block
         // still claiming `bits` is rejected.
-        let a4 = mine(unique_coinbase_block(a3.hash(), bits, 314));
+        let a4 = mine(unique_coinbase_block_at(a3.hash(), 4, bits, 314));
         assert!(
             cs.process_block(a4).await.is_err(),
             "a boundary block that ignores the required retarget must be rejected"
         );
+    }
+
+    /// Damaged metadata must stop the node, not turn into "height 0".
+    #[test]
+    fn damaged_tip_metadata_is_an_error() {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        db.store_metadata(b"height", &[1, 2]).unwrap();
+        assert!(db.get_height().is_err());
+        assert!(regtest_chain_state(db.clone()).is_err());
+        db.store_metadata(b"height", &3u64.to_be_bytes()).unwrap();
+        db.store_metadata(b"best_hash", &[1, 2]).unwrap();
+        assert!(regtest_chain_state(db).is_err());
     }
 
     #[tokio::test]
@@ -3134,11 +3917,11 @@ mod tests {
         let (_g, a1h) = seed_base_chain(&db, bits, 320);
         let mut cs = regtest_chain_state(db.clone()).unwrap();
 
-        let a2 = mine(unique_coinbase_block(a1h, bits, 322));
+        let a2 = mine(unique_coinbase_block_at(a1h, 2, bits, 322));
         assert!(cs.process_block(a2.clone()).await.unwrap());
 
         // Backdated (timestamp 1, far below the recent ancestors) -> rejected.
-        let mut backdated = unique_coinbase_block(a2.hash(), bits, 323);
+        let mut backdated = unique_coinbase_block_at(a2.hash(), 3, bits, 323);
         backdated.header.set_timestamp(1);
         let backdated = mine(backdated);
         assert!(
@@ -3151,7 +3934,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut future = unique_coinbase_block(a2.hash(), bits, 324);
+        let mut future = unique_coinbase_block_at(a2.hash(), 3, bits, 324);
         future.header.set_timestamp(now + 3 * 60 * 60);
         let future = mine(future);
         assert!(
@@ -3160,7 +3943,7 @@ mod tests {
         );
 
         // A well-timed block at the same height IS accepted.
-        let good = mine(unique_coinbase_block(a2.hash(), bits, 325));
+        let good = mine(unique_coinbase_block_at(a2.hash(), 3, bits, 325));
         assert!(
             cs.process_block(good).await.unwrap(),
             "a block with a current timestamp must be accepted"
@@ -3217,59 +4000,37 @@ mod tests {
 
     #[tokio::test]
     async fn coinbase_maturity_enforced_on_non_regtest_chain() -> Result<(), StorageError> {
-        use sha3::{Digest, Sha3_512};
-        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
-        use supernova_core::types::transaction::{
-            SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
-            TransactionSignatureData,
-        };
+        use supernova_core::types::transaction::TransactionInput;
 
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-        let mut cs = ChainState::with_params(db.clone(), RetargetParams::mainnet())?;
+        let mut cs = ChainState::with_params(db.clone(), ChainParams::mainnet())?;
 
-        let owner = QuantumKeyPair::generate(QuantumParameters {
-            scheme: QuantumScheme::Dilithium,
-            security_level: 2,
-        })
-        .expect("keypair");
-        let mut hasher = Sha3_512::new();
-        hasher.update(&owner.public_key);
-        let owner_script = hasher.finalize()[..32].to_vec();
-
+        let (owner, owner_script) = owner_key();
         let cb_txid = [0x42u8; 32];
-        db.store_utxo(
-            &cb_txid,
-            0,
-            &bincode::serialize(&TransactionOutput::new(5_000_000_000, owner_script)).unwrap(),
-        )?;
+        let spent = [TransactionOutput::new(5_000_000_000, owner_script)];
+        db.store_utxo(&cb_txid, 0, &bincode::serialize(&spent[0]).unwrap())?;
         db.record_coinbase_height(&cb_txid, 10)?;
 
         let mut spend = Transaction::new(
             2,
             vec![TransactionInput::new(cb_txid, 0, vec![], 0xffff_ffff)],
-            vec![TransactionOutput::new(4_999_000_000, vec![0xaa; 32])],
+            vec![TransactionOutput::new(4_999_000_000, vec![0xaa; 34])],
             0,
         );
-        let sig = owner.sign(&spend.signature_hash()).expect("sign");
-        spend.set_signature_data(TransactionSignatureData {
-            scheme: SignatureSchemeType::Dilithium,
-            security_level: owner.parameters.security_level,
-            data: sig,
-            public_key: owner.public_key.clone(),
-        });
+        sign(&owner, &mut spend, ChainParams::mainnet(), &spent);
 
         // At current_height = 108 -> spending height = 109 (99 confirmations < 100): MUST reject
         cs.current_height = 108;
         assert!(
-            !cs.validate_transaction(&spend).await?,
+            !cs.validate_transaction(&spend)?,
             "coinbase with 99 confirmations must be rejected on mainnet"
         );
 
         // At current_height = 109 -> spending height = 110 (100 confirmations): MUST accept
         cs.current_height = 109;
         assert!(
-            cs.validate_transaction(&spend).await?,
+            cs.validate_transaction(&spend)?,
             "coinbase with 100 confirmations must be accepted on mainnet"
         );
 
@@ -3280,17 +4041,12 @@ mod tests {
     /// (Tx1 creates O1, Tx2 spends O1 to create O2) must NOT resurrect O1 into sled UTXOs.
     #[tokio::test]
     async fn reorg_intra_block_tx_chain_does_not_resurrect_spent_utxo() -> Result<(), StorageError> {
-        use sha3::{Digest, Sha3_512};
-        use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
         use supernova_core::types::block::BlockHeader;
-        use supernova_core::types::transaction::{
-            SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
-            TransactionSignatureData,
-        };
+        use supernova_core::types::transaction::TransactionInput;
 
         let temp_dir = tempdir().unwrap();
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
-        let mut cs = ChainState::with_params(db.clone(), RetargetParams::regtest())?;
+        let mut cs = ChainState::with_params(db.clone(), ChainParams::regtest())?;
 
         let base_bits = RetargetParams::regtest().pow_limit_bits;
         let base_ts = 1_750_000_000u64;
@@ -3332,14 +4088,7 @@ mod tests {
             panic!("failed to mine test block");
         };
 
-        let key = QuantumKeyPair::generate(QuantumParameters {
-            scheme: QuantumScheme::Dilithium,
-            security_level: 2,
-        })
-        .expect("key");
-        let mut h = Sha3_512::new();
-        h.update(&key.public_key);
-        let pub_script = h.finalize()[..32].to_vec();
+        let (key, pub_script) = owner_key();
 
         // Genesis with spendable coinbase output
         let gen_cb = Transaction::new(
@@ -3361,7 +4110,9 @@ mod tests {
             let bits = cs.get_difficulty_target();
             let cb = Transaction::new(
                 2,
-                vec![TransactionInput::new_coinbase(height.to_le_bytes().to_vec())],
+                vec![TransactionInput::new_coinbase(
+                    supernova_core::types::coinbase::encode_height(height),
+                )],
                 vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
                 0,
             );
@@ -3378,13 +4129,12 @@ mod tests {
             vec![TransactionOutput::new(4_900_000_000, pub_script.clone())],
             0,
         );
-        let sig1 = key.sign(&tx1.signature_hash()).expect("sign1");
-        tx1.set_signature_data(TransactionSignatureData {
-            scheme: SignatureSchemeType::Dilithium,
-            security_level: key.parameters.security_level,
-            data: sig1,
-            public_key: key.public_key.clone(),
-        });
+        sign(
+            &key,
+            &mut tx1,
+            ChainParams::regtest(),
+            &[TransactionOutput::new(5_000_000_000, pub_script.clone())],
+        );
         let tx1_hash = tx1.hash();
 
         let mut tx2 = Transaction::new(
@@ -3393,19 +4143,20 @@ mod tests {
             vec![TransactionOutput::new(4_800_000_000, pub_script.clone())],
             0,
         );
-        let sig2 = key.sign(&tx2.signature_hash()).expect("sign2");
-        tx2.set_signature_data(TransactionSignatureData {
-            scheme: SignatureSchemeType::Dilithium,
-            security_level: key.parameters.security_level,
-            data: sig2,
-            public_key: key.public_key.clone(),
-        });
+        sign(
+            &key,
+            &mut tx2,
+            ChainParams::regtest(),
+            &[TransactionOutput::new(4_900_000_000, pub_script.clone())],
+        );
         let tx2_hash = tx2.hash();
 
         let bits_101 = cs.get_difficulty_target();
+        let mut cb1a_script = supernova_core::types::coinbase::encode_height(101);
+        cb1a_script.push(0xaa);
         let cb1a = Transaction::new(
             2,
-            vec![TransactionInput::new_coinbase(vec![101, 0xaa])],
+            vec![TransactionInput::new_coinbase(cb1a_script)],
             vec![TransactionOutput::new(5_200_000_000, pub_script.clone())],
             0,
         );
@@ -3416,9 +4167,11 @@ mod tests {
         assert!(db.get_utxo(&tx2_hash, 0)?.is_some());
 
         // Competing heavier fork: Block 101B + Block 102B from height 100
+        let mut cb1b_script = supernova_core::types::coinbase::encode_height(101);
+        cb1b_script.push(0xbb);
         let cb1b = Transaction::new(
             2,
-            vec![TransactionInput::new_coinbase(vec![101, 0xbb])],
+            vec![TransactionInput::new_coinbase(cb1b_script)],
             vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
             0,
         );
@@ -3427,9 +4180,11 @@ mod tests {
         // Equal work -> does not switch yet
         assert!(!cs.add_block_checked(&blk1b).await?);
 
+        let mut cb2b_script = supernova_core::types::coinbase::encode_height(102);
+        cb2b_script.push(0xbb);
         let cb2b = Transaction::new(
             2,
-            vec![TransactionInput::new_coinbase(vec![102, 0xbb])],
+            vec![TransactionInput::new_coinbase(cb2b_script)],
             vec![TransactionOutput::new(5_000_000_000, pub_script)],
             0,
         );
@@ -3457,7 +4212,7 @@ mod tests {
         );
 
         // 4. Persisted O(1) chain work survives fresh ChainState reload with empty RAM map.
-        let reloaded = ChainState::with_params(db.clone(), RetargetParams::regtest())?;
+        let reloaded = ChainState::with_params(db.clone(), ChainParams::regtest())?;
         assert!(reloaded.chain_work.is_empty());
         let expected_work = cs.calculate_chain_work(&blk2b)?;
         let reloaded_work = reloaded.calculate_chain_work(&blk2b)?;
@@ -3465,5 +4220,48 @@ mod tests {
         assert!(db.get_metadata(&block_work_meta_key(&blk2b_hash))?.is_some());
 
         Ok(())
+    }
+
+    /// Every block adds a fork record and prunes the rest, so old ones must go at once.
+    #[test]
+    fn fork_records_are_dropped_with_distance() {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let mut chain_state = regtest_chain_state(db).unwrap();
+        for height in 0..500u64 {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&height.to_be_bytes());
+            let now = SystemTime::now();
+            chain_state.active_forks.insert(
+                hash,
+                ForkInfo {
+                    fork_point_hash: hash,
+                    fork_point_height: height,
+                    tip_hash: hash,
+                    tip_height: height,
+                    chain_work: Default::default(),
+                    blocks_added: 1,
+                    first_seen: now,
+                    last_updated: now,
+                    is_active: true,
+                },
+            );
+        }
+        chain_state.current_height = 499;
+        chain_state.prune_inactive_forks();
+        assert_eq!(chain_state.active_forks.len() as u64, UNREQUESTED_FORK_DEPTH + 1);
+    }
+
+    /// Without its height record a coinbase would look like an ordinary, mature output.
+    #[test]
+    fn damaged_height_records_are_errors() {
+        let temp_dir = tempdir().unwrap();
+        let db = BlockchainDB::new(temp_dir.path()).unwrap();
+        let txid = [7u8; 32];
+        assert_eq!(db.get_coinbase_height(&txid).unwrap(), None);
+        db.store_metadata(&[b"cb_height:".as_slice(), &txid].concat(), &[1, 2, 3]).unwrap();
+        db.store_metadata(&crate::storage::reorg::utxo_height_meta_key(&txid, 0), &[]).unwrap();
+        assert!(db.get_coinbase_height(&txid).is_err());
+        assert!(db.get_utxo_height(&txid, 0).is_err());
     }
 }

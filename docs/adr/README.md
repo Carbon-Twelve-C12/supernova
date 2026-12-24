@@ -26,12 +26,13 @@ stays auditable.
 | [0002](0002-utxo-transaction-model.md) | UTXO transaction model | Accepted | Consensus / state |
 | [0003](0003-sha3-512-proof-of-work.md) | SHA3-512 Proof-of-Work hash | Accepted | Consensus / mining |
 | [0004](0004-block-time-150s.md) | 150-second (2.5-minute) block time | Accepted | Consensus |
-| [0005](0005-fork-resolution-v2.md) | Fork resolution v2 | Accepted | Consensus |
+| [0005](0005-fork-resolution-v2.md) | Fork resolution v2 | Superseded in part by 0011 | Consensus |
 | [0006](0006-treasury-governance.md) | Treasury governance scheme | Accepted | Governance / consensus |
 | [0007](0007-refund-signer-broadcaster-traits.md) | Refund-flow trait abstraction for atomic-swap RPC | Accepted | Atomic-swap / cross-crate dependency design |
 | [0008](0008-bulletproof-range-proof-fail-closed.md) | Bulletproof range-proof verifier fails closed on production builds | Accepted | Cryptography / consensus / confidential transactions |
 | [0009](0009-lock-poisoning-propagation.md) | Lock-poisoning propagation and poison-recovery conventions | Accepted | Workspace-wide coding convention / panic-safety policy |
 | [0010](0010-explicit-state-machines-and-formal-verification.md) | Explicit state machines & formal verification with `everystate` | Accepted | Workspace-wide architecture / UX, DX, AX |
+| [0011](0011-pre-genesis-consensus-changes.md) | Consensus changes before the mainnet genesis | Accepted | Consensus / wire format |
 
 ---
 

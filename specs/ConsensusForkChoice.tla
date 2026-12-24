@@ -2,6 +2,10 @@
 \* Formal specification of Supernova SHA3-512 cumulative-work fork choice,
 \* checkpoint reorg bounds, difficulty clamping, and MTP timestamp monotonicity.
 \*
+\* This models the checkpoint and fork-choice library in supernova-core. The rule by which a
+\* running node picks its chain is in node/src/storage/persistence.rs and is modelled in
+\* MostWorkReorg.tla: most work wins, without any limit on the depth of a reorg.
+\*
 \* Rust sources:
 \*   supernova-core/src/consensus/secure_fork_resolution.rs
 \*     - SecureForkResolver::compare_chains()     -> MineBranchA / MineBranchB / SelectCanonical

@@ -59,9 +59,7 @@ pub struct HealthCheckConfig;
 impl HealthCheckConfig {
     /// Minimum number of peers required for readiness
     pub const MIN_PEER_COUNT: usize = 3;
-    
-    /// Sync progress threshold (0.0 to 1.0) - consider synced if above this
-    /// We use 0.99 to allow for minor lag in reporting
+    /// Share of the best known chain from which on the node counts as synced
     pub const SYNC_THRESHOLD: f64 = 0.99;
 }
 
@@ -154,36 +152,23 @@ pub async fn readiness(node: NodeData) -> impl Responder {
 }
 
 /// Check chain synchronization status
+///
+/// Neither this nor [`check_database_health`] may wait for the chain state: a long reorg holds
+/// it for a while, and waiting probes would then occupy all workers of the API server.
 async fn check_sync_status(node: &NodeData) -> CheckResult {
-    let is_syncing = node.network().is_syncing();
-    
-    // Get sync progress from metrics
-    let sync_progress = match node.get_metrics(60) {
-        Ok(metrics) => metrics.sync_progress,
-        Err(_) => 0.0,
-    };
-    
-    // Get current height
-    let current_height = match node.chain_state().read() {
-        Ok(state) => state.get_height(),
-        Err(_) => 0,
-    };
+    let network = node.network();
+    let status = network.sync_status();
+    let is_syncing = status.progress() < HealthCheckConfig::SYNC_THRESHOLD;
+    let current_height = status.height();
 
-    // Consider synced if:
-    // 1. Not actively syncing, OR
-    // 2. Sync progress is above threshold
-    let is_synced = !is_syncing || sync_progress >= HealthCheckConfig::SYNC_THRESHOLD;
-
+    // Do not use `get_metrics` here: it scans every process of the machine, and this probe
+    // needs no key and is called every few seconds.
     CheckResult {
-        healthy: is_synced,
-        message: if is_synced {
-            format!("Synced at height {}", current_height)
+        healthy: !is_syncing,
+        message: if is_syncing {
+            format!("Syncing (height {})", current_height)
         } else {
-            format!(
-                "Syncing: {:.1}% complete (height {})",
-                sync_progress * 100.0,
-                current_height
-            )
+            format!("Synced at height {}", current_height)
         },
     }
 }
@@ -209,8 +194,11 @@ async fn check_peer_count(node: &NodeData) -> CheckResult {
 
 /// Check database health
 fn check_database_health(node: &NodeData) -> CheckResult {
-    // Try to read from chain state to verify database is accessible
-    let db_accessible = node.chain_state().read().is_ok();
+    // Busy is fine. Only a poisoned lock means that the chain is unusable.
+    let db_accessible = !matches!(
+        node.chain_state().try_read(),
+        Err(std::sync::TryLockError::Poisoned(_))
+    );
     
     // Try to access the storage layer
     let storage_healthy = match node.storage().health_check() {
@@ -242,8 +230,6 @@ mod tests {
     #[test]
     fn test_health_check_config() {
         assert_eq!(HealthCheckConfig::MIN_PEER_COUNT, 3);
-        assert!(HealthCheckConfig::SYNC_THRESHOLD > 0.9);
-        assert!(HealthCheckConfig::SYNC_THRESHOLD <= 1.0);
     }
 
     #[test]

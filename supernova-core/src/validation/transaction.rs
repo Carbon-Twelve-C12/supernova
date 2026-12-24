@@ -1,5 +1,6 @@
 // Transaction validation module for supernova blockchain
 
+use crate::consensus::capabilities::NetworkProfile;
 use crate::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
 use crate::crypto::signature::{SignatureParams, SignatureType};
 use crate::types::transaction::{SignatureSchemeType, Transaction, TransactionOutput};
@@ -55,6 +56,9 @@ pub struct ValidationConfig {
 
     /// Maximum fee rate (satoshis per byte) - to prevent fee sniping
     pub max_fee_rate: u64,
+
+    /// Network whose signatures are accepted
+    pub network: NetworkProfile,
 }
 
 impl Default for ValidationConfig {
@@ -71,6 +75,7 @@ impl Default for ValidationConfig {
             allow_zero_value: false,
             min_fee_rate: 1,
             max_fee_rate: 100, // Prevents fee sniping attacks (100 sats/byte max)
+            network: NetworkProfile::Mainnet,
         }
     }
 }
@@ -341,60 +346,11 @@ impl TransactionValidator {
             return Ok(ValidationResult::Valid);
         }
 
-        // Delegate extended PQ / witness-bearing transactions directly to canonical
-        // `Transaction::verify_authorization`, which verifies over `signature_hash()`
-        // AND binds the signing key/scheme to every spent output's `pub_key_script`.
-        if tx.signature_data().is_some() || tx.has_witness() {
-            return match tx.verify_authorization(get_output) {
-                Ok(()) => Ok(ValidationResult::Valid),
-                Err(e) => Ok(ValidationResult::Invalid(
-                    ValidationError::InvalidSignature(e.to_string()),
-                )),
-            };
-        } else {
-            // For legacy transactions, verify each input signature
-            let mut valid_inputs = 0;
-
-            for (i, input) in tx.inputs().iter().enumerate() {
-                // Get the previous output being spent
-                let prev_output = match get_output(&input.prev_tx_hash(), input.prev_output_index())
-                {
-                    Some(output) => output,
-                    None => {
-                        return Ok(ValidationResult::Invalid(
-                            ValidationError::InvalidStructure(format!(
-                                "Previous output not found for input {}",
-                                i
-                            )),
-                        ));
-                    }
-                };
-
-                // Use the transaction's own verification logic
-                if tx.verify_signature(input.signature_script(), &prev_output.pub_key_script, i) {
-                    valid_inputs += 1;
-                } else {
-                    return Ok(ValidationResult::Invalid(
-                        ValidationError::InvalidSignature(format!(
-                            "Signature verification failed for input {}",
-                            i
-                        )),
-                    ));
-                }
-            }
-
-            // Ensure all inputs were validated
-            if valid_inputs == tx.inputs().len() {
-                Ok(ValidationResult::Valid)
-            } else {
-                Ok(ValidationResult::Invalid(
-                    ValidationError::InvalidSignature(format!(
-                        "Only {} of {} input signatures verified",
-                        valid_inputs,
-                        tx.inputs().len()
-                    )),
-                ))
-            }
+        match tx.verify_authorization(self.config.network, get_output) {
+            Ok(()) => Ok(ValidationResult::Valid),
+            Err(e) => Ok(ValidationResult::Invalid(
+                ValidationError::InvalidSignature(e.to_string()),
+            )),
         }
     }
 

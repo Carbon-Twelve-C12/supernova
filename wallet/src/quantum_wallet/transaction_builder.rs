@@ -1,9 +1,11 @@
 // Transaction Builder for Quantum-Resistant Transactions
 // PRODUCTION-GRADE implementation with complete coin selection and signing
 
+use supernova_core::consensus::capabilities::NetworkProfile;
 use supernova_core::types::transaction::{
     Transaction, TransactionInput, TransactionOutput, TransactionSignatureData, SignatureSchemeType
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -99,6 +101,9 @@ pub struct TransactionBuilder {
     /// Configuration
     config: BuilderConfig,
     
+    /// Network the signatures are valid on
+    network: NetworkProfile,
+    
     /// Keystore for signing
     keystore: Arc<Keystore>,
     
@@ -118,13 +123,64 @@ struct OutputSpec {
     value: u64,
 }
 
+/// A candidate input and the scheme of the key that owns it.
+#[derive(Debug, Clone, Copy)]
+struct Coin<'a> {
+    utxo: &'a Utxo,
+    scheme: KeyScheme,
+}
+
+/// Running size of a set of inputs. Inputs that all share one key need a single
+/// transaction-level signature; otherwise every input carries its own.
+#[derive(Default)]
+struct InputSize<'a> {
+    count: usize,
+    first: Option<(&'a str, KeyScheme)>,
+    mixed_keys: bool,
+    witness_bytes: usize,
+}
+
+impl<'a> InputSize<'a> {
+    /// txid + vout + empty script_sig/overhead + sequence
+    const INPUT_SIZE: usize = 32 + 4 + 16 + 4;
+
+    fn add(&mut self, address: &'a str, scheme: KeyScheme) {
+        let (first, _) = *self.first.get_or_insert((address, scheme));
+        self.mixed_keys |= first != address;
+        self.count += 1;
+        self.witness_bytes += TransactionBuilder::witness_bytes_for_scheme(scheme);
+    }
+
+    /// What `coin` adds by itself. Inputs of one address need one signature whichever of
+    /// them are chosen, so it is not held against any of them.
+    fn vbytes_to_add(&self, coin: &Coin<'_>) -> u64 {
+        let witness = if self.mixed_keys {
+            TransactionBuilder::witness_bytes_for_scheme(coin.scheme).div_ceil(4)
+        } else {
+            0
+        };
+        (Self::INPUT_SIZE + witness) as u64
+    }
+
+    fn vbytes(&self) -> usize {
+        let witness = match self.first {
+            Some((_, scheme)) if !self.mixed_keys => {
+                TransactionBuilder::witness_bytes_for_scheme(scheme)
+            }
+            _ => self.witness_bytes,
+        };
+        self.count * Self::INPUT_SIZE + witness.div_ceil(4)
+    }
+}
+
 impl TransactionBuilder {
     /// Create new transaction builder
-    pub fn new(keystore: Arc<Keystore>, config: BuilderConfig) -> Self {
+    pub fn new(keystore: Arc<Keystore>, network: NetworkProfile, config: BuilderConfig) -> Self {
         Self {
             inputs: Vec::new(),
             outputs: Vec::new(),
             config,
+            network,
             keystore,
             change_address: None,
         }
@@ -142,6 +198,9 @@ impl TransactionBuilder {
             ));
         }
         
+        address
+            .payment_script()
+            .map_err(|e| TransactionError::InvalidAddress(e.to_string()))?;
         self.outputs.push(OutputSpec { address, value });
         Ok(())
     }
@@ -153,10 +212,9 @@ impl TransactionBuilder {
     
     /// Select coins to cover outputs plus fees.
     ///
-    /// Consensus currently uses a single transaction-level PQ signature per transaction,
-    /// so all selected inputs MUST belong to the same owning address/keypair. UTXOs are
-    /// grouped by address and selected from a single owner group so multi-address wallets
-    /// never build consensus-rejected transactions that lock local UTXOs.
+    /// Coins of a single address are preferred, because one signature then covers every
+    /// input. If no address can pay alone, coins of all addresses are combined and each
+    /// input carries its own `SNIG` witness.
     pub fn select_coins(&mut self, available_utxos: &[Utxo]) -> Result<(), TransactionError> {
         if available_utxos.is_empty() {
             return Err(TransactionError::NoUtxos);
@@ -166,6 +224,9 @@ impl TransactionBuilder {
                 "No outputs specified before coin selection".to_string(),
             ));
         }
+        if self.keystore.is_locked() {
+            return Err(TransactionError::KeystoreError("Keystore is locked".to_string()));
+        }
 
         let output_total: u64 = self
             .outputs
@@ -173,16 +234,20 @@ impl TransactionBuilder {
             .try_fold(0u64, |acc, o| acc.checked_add(o.value))
             .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
 
-        // Group solvable, spendable, mature UTXOs by owning address so every selected
-        // input shares one signing key and immature coinbase outputs are never spent.
-        let mut by_address: std::collections::BTreeMap<&str, Vec<Utxo>> =
-            std::collections::BTreeMap::new();
+        // Keep only coins this builder can sign for. The wallet also tracks v3 vaults,
+        // which need their own witness: choosing one here would fail every payment.
+        let mut keypairs: BTreeMap<&str, Option<KeyPair>> = BTreeMap::new();
+        let mut by_address: BTreeMap<&str, Vec<Coin<'_>>> = BTreeMap::new();
         for utxo in available_utxos {
-            if utxo.solvable && utxo.spendable && utxo.is_mature() {
-                by_address
-                    .entry(utxo.address.as_str())
-                    .or_default()
-                    .push(utxo.clone());
+            if !(utxo.solvable && utxo.spendable && utxo.is_mature()) {
+                continue;
+            }
+            let address = utxo.address.as_str();
+            let keypair = keypairs
+                .entry(address)
+                .or_insert_with(|| self.keystore.get_keypair(address).ok());
+            if let Some(scheme) = keypair.as_ref().map(|kp| kp.scheme) {
+                by_address.entry(address).or_default().push(Coin { utxo, scheme });
             }
         }
         if by_address.is_empty() {
@@ -191,127 +256,124 @@ impl TransactionBuilder {
             ));
         }
 
-        // Order candidate owner groups by descending total balance
-        let mut groups: Vec<(u64, Vec<Utxo>)> = by_address
-            .into_values()
-            .map(|group| {
-                let total = group.iter().fold(0u64, |acc, u| acc.saturating_add(u.value));
-                (total, group)
+        // Richest address first
+        let mut groups: Vec<Vec<Coin<'_>>> = by_address.into_values().collect();
+        groups.sort_by_key(|group| {
+            std::cmp::Reverse(group.iter().fold(0u64, |acc, c| acc.saturating_add(c.utxo.value)))
+        });
+
+        let mut selection = Err(TransactionError::NoUtxos);
+        for group in &groups {
+            selection = Self::better(selection, self.cover(group.clone(), output_total, false));
+            if selection.is_ok() {
+                break;
+            }
+        }
+        if selection.is_err() {
+            selection = Self::better(selection, self.cover(groups.concat(), output_total, true));
+        }
+        let selected = selection?;
+
+        self.inputs = selected
+            .into_iter()
+            .filter_map(|coin| {
+                let keypair = keypairs.get(coin.utxo.address.as_str())?.clone()?;
+                Some(SelectedInput { utxo: coin.utxo.clone(), keypair })
             })
             .collect();
-        groups.sort_by(|a, b| b.0.cmp(&a.0));
-
-        let mut last_err: Option<TransactionError> = None;
-        let mut chosen: Option<Vec<Utxo>> = None;
-        for (group_total, group_utxos) in groups {
-            let group_scheme = group_utxos
-                .first()
-                .and_then(|u| self.keystore.get_keypair(&u.address).ok())
-                .map(|kp| kp.scheme)
-                .unwrap_or_default();
-            let estimated_fee = self.estimate_fee_for_scheme(
-                group_utxos.len().min(10),
-                self.outputs.len() + 1,
-                group_scheme,
-            )?;
-            let target = output_total
-                .checked_add(estimated_fee)
-                .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
-            if group_total < target {
-                last_err = Some(TransactionError::InsufficientFunds {
-                    needed: target,
-                    available: group_total,
-                });
-                continue;
-            }
-            let selection = match self.config.coin_selection {
-                CoinSelectionStrategy::BranchAndBound => {
-                    self.branch_and_bound_selection(&group_utxos, target)
-                }
-                CoinSelectionStrategy::LargestFirst => {
-                    self.largest_first_selection(&group_utxos, target)
-                }
-                CoinSelectionStrategy::SmallestFirst => {
-                    self.smallest_first_selection(&group_utxos, target)
-                }
-                CoinSelectionStrategy::RandomImprove => {
-                    self.random_improve_selection(&group_utxos, target)
-                }
-            };
-            match selection {
-                Ok(sel) => {
-                    chosen = Some(sel);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-
-        let selected = match chosen {
-            Some(sel) => sel,
-            None => {
-                // Multi-address consolidation path (P0-3): no single address covers
-                // `output_total + fee`, so select across ALL solvable mature UTXOs
-                // from multiple distinct addresses and sign each input with its own
-                // per-input `SNIG` post-quantum witness!
-                let all_solvable: Vec<Utxo> = available_utxos
-                    .iter()
-                    .filter(|u| u.solvable && u.spendable && u.is_mature())
-                    .cloned()
-                    .collect();
-                let all_total: u64 = all_solvable
-                    .iter()
-                    .fold(0u64, |acc, u| acc.saturating_add(u.value));
-                let default_scheme = all_solvable
-                    .first()
-                    .and_then(|u| self.keystore.get_keypair(&u.address).ok())
-                    .map(|kp| kp.scheme)
-                    .unwrap_or_default();
-                let multi_fee = self.estimate_fee_for_scheme(
-                    all_solvable.len().min(16),
-                    self.outputs.len() + 1,
-                    default_scheme,
-                )?;
-                let multi_target = output_total
-                    .checked_add(multi_fee)
-                    .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
-                if all_total < multi_target {
-                    return Err(TransactionError::InsufficientFunds {
-                        needed: multi_target,
-                        available: all_total,
-                    });
-                }
-                match self.config.coin_selection {
-                    CoinSelectionStrategy::BranchAndBound => {
-                        self.branch_and_bound_selection(&all_solvable, multi_target)
-                    }
-                    CoinSelectionStrategy::LargestFirst => {
-                        self.largest_first_selection(&all_solvable, multi_target)
-                    }
-                    CoinSelectionStrategy::SmallestFirst => {
-                        self.smallest_first_selection(&all_solvable, multi_target)
-                    }
-                    CoinSelectionStrategy::RandomImprove => {
-                        self.random_improve_selection(&all_solvable, multi_target)
-                    }
-                }
-                .map_err(|e| last_err.unwrap_or(e))?
-            }
-        };
-
-        self.inputs.clear();
-        for utxo in selected {
-            let keypair = self
-                .keystore
-                .get_keypair(&utxo.address)
-                .map_err(|e| TransactionError::KeystoreError(e.to_string()))?;
-
-            self.inputs.push(SelectedInput { utxo, keypair });
-        }
-
         Ok(())
     }
-    
+
+    /// The selection that succeeded, or else the error that names the larger amount: what
+    /// could be spent in the best case.
+    fn better<T>(
+        a: Result<T, TransactionError>,
+        b: Result<T, TransactionError>,
+    ) -> Result<T, TransactionError> {
+        let available = |r: &Result<T, TransactionError>| match r {
+            Ok(_) => u64::MAX,
+            Err(TransactionError::InsufficientFunds { available, .. }) => *available,
+            Err(_) => 0,
+        };
+        if available(&a) > available(&b) {
+            a
+        } else {
+            b
+        }
+    }
+
+    /// Take coins in the configured order until they pay for the outputs and for the fee
+    /// of the transaction they make up. Coins that cost more to spend than they are worth
+    /// are passed over, so dust sent to the wallet cannot inflate its fees.
+    ///
+    /// With `mixed_keys` every input is charged for its own signature from the start. What
+    /// the first inputs could have shared is lost as soon as another address joins them.
+    fn cover<'a>(
+        &self,
+        mut coins: Vec<Coin<'a>>,
+        output_total: u64,
+        mixed_keys: bool,
+    ) -> Result<Vec<Coin<'a>>, TransactionError> {
+        match self.config.coin_selection {
+            CoinSelectionStrategy::BranchAndBound | CoinSelectionStrategy::LargestFirst => {
+                coins.sort_by(|a, b| b.utxo.value.cmp(&a.utxo.value));
+            }
+            CoinSelectionStrategy::SmallestFirst => {
+                coins.sort_by(|a, b| a.utxo.value.cmp(&b.utxo.value));
+            }
+            CoinSelectionStrategy::RandomImprove => {
+                use rand::seq::SliceRandom;
+                coins.shuffle(&mut rand::thread_rng());
+            }
+        }
+
+        let num_outputs = self.outputs.len() + 1;
+        let mut selected = Vec::new();
+        let mut size = InputSize {
+            mixed_keys,
+            ..InputSize::default()
+        };
+        let mut total = 0u64;
+        let mut needed = output_total;
+        for coin in coins {
+            let own_cost = size.vbytes_to_add(&coin).saturating_mul(self.config.fee_rate);
+            if coin.utxo.value <= own_cost {
+                continue;
+            }
+            size.add(&coin.utxo.address, coin.scheme);
+            total = total.saturating_add(coin.utxo.value);
+            selected.push(coin);
+            needed = output_total
+                .checked_add(self.fee_for(&size, num_outputs))
+                .ok_or_else(|| TransactionError::InvalidAmount("Amount overflow".to_string()))?;
+            if total >= needed {
+                return Ok(selected);
+            }
+        }
+        Err(TransactionError::InsufficientFunds { needed, available: total })
+    }
+
+    fn fee_for(&self, size: &InputSize<'_>, num_outputs: usize) -> u64 {
+        const BASE_SIZE: usize = 32;
+        const OUTPUT_SIZE: usize = 8 + 42;
+        let vbytes = BASE_SIZE + num_outputs * OUTPUT_SIZE + size.vbytes();
+        (vbytes as u64)
+            .saturating_mul(self.config.fee_rate)
+            .max(self.config.min_fee)
+    }
+
+    /// Outpoints chosen by [`Self::select_coins`].
+    pub fn selected_outpoints(&self) -> Vec<([u8; 32], u32)> {
+        self.inputs.iter().map(|i| (i.utxo.txid, i.utxo.vout)).collect()
+    }
+
+    /// Total value of the chosen coins.
+    pub fn selected_value(&self) -> u64 {
+        self.inputs
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.utxo.value))
+    }
+
     /// Build and sign complete transaction
     pub fn build_and_sign(&mut self) -> Result<Transaction, TransactionError> {
         if self.inputs.is_empty() {
@@ -407,7 +469,16 @@ impl TransactionBuilder {
     /// inputs span multiple distinct addresses/schemes (enabling multi-address spends
     /// and exchange UTXO consolidation).
     fn sign_transaction(&self, transaction: &mut Transaction) -> Result<(), TransactionError> {
-        let tx_hash = transaction.signature_hash();
+        // The signature covers the amounts and scripts of the coins being spent. A wrong one
+        // makes the transaction invalid instead of paying the difference as a fee.
+        let spent: Vec<TransactionOutput> = self
+            .inputs
+            .iter()
+            .map(|i| TransactionOutput::new(i.utxo.value, i.utxo.script_pubkey.clone()))
+            .collect();
+        let tx_hash = transaction
+            .signature_hash(self.network, &spent)
+            .map_err(|e| TransactionError::SigningError(e.to_string()))?;
 
         let first_input = self.inputs.first().ok_or(TransactionError::NoUtxos)?;
         let all_same_key = self.inputs.iter().skip(1).all(|input| {
@@ -526,20 +597,13 @@ impl TransactionBuilder {
         Self::estimate_transaction_size_for_scheme(num_inputs, num_outputs, KeyScheme::default())
     }
 
-    /// Estimate fee accurately across heterogeneous selected inputs (e.g. mixed ML-DSA-87 + SLH-DSA-256s).
+    /// Fee for the selected inputs, with the witnesses [`Self::sign_transaction`] will attach.
     fn estimate_fee_for_selected_inputs(&self, num_outputs: usize) -> Result<u64, TransactionError> {
-        const BASE_SIZE: usize = 32;
-        const INPUT_SIZE: usize = 32 + 4 + 16 + 4;
-        const OUTPUT_SIZE: usize = 8 + 42;
-        let base = BASE_SIZE + (self.inputs.len() * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE);
-        let witness_bytes: usize = self
-            .inputs
-            .iter()
-            .map(|inp| Self::witness_bytes_for_scheme(inp.keypair.scheme))
-            .sum();
-        let vbytes = base.saturating_add(witness_bytes.saturating_add(3) / 4);
-        let fee = (vbytes as u64).saturating_mul(self.config.fee_rate);
-        Ok(fee.max(self.config.min_fee))
+        let mut size = InputSize::default();
+        for input in &self.inputs {
+            size.add(&input.utxo.address, input.keypair.scheme);
+        }
+        Ok(self.fee_for(&size, num_outputs))
     }
 
     fn witness_bytes_for_scheme(scheme: KeyScheme) -> usize {
@@ -575,79 +639,6 @@ impl TransactionBuilder {
         let base = BASE_SIZE + (num_inputs * INPUT_SIZE) + (num_outputs * OUTPUT_SIZE);
         let witness_bytes = Self::witness_bytes_for_scheme(scheme).saturating_mul(num_inputs.max(1));
         base.saturating_add(witness_bytes.saturating_add(3) / 4)
-    }
-    
-    // Coin selection algorithms
-    
-    fn branch_and_bound_selection(&self, utxos: &[Utxo], target: u64) -> Result<Vec<Utxo>, TransactionError> {
-        let mut selected = Vec::new();
-        let mut total = 0u64;
-        
-        let mut sorted: Vec<&Utxo> = utxos.iter()
-            .filter(|u| u.spendable && u.solvable)
-            .collect();
-        sorted.sort_by(|a, b| b.value.cmp(&a.value));
-        
-        for utxo in sorted {
-            selected.push((*utxo).clone());
-            total = total.saturating_add(utxo.value);
-            
-            if total >= target {
-                return Ok(selected);
-            }
-        }
-        
-        Err(TransactionError::InsufficientFunds { needed: target, available: total })
-    }
-    
-    fn largest_first_selection(&self, utxos: &[Utxo], target: u64) -> Result<Vec<Utxo>, TransactionError> {
-        self.branch_and_bound_selection(utxos, target)
-    }
-    
-    fn smallest_first_selection(&self, utxos: &[Utxo], target: u64) -> Result<Vec<Utxo>, TransactionError> {
-        let mut selected = Vec::new();
-        let mut total = 0u64;
-        
-        let mut sorted: Vec<&Utxo> = utxos.iter()
-            .filter(|u| u.spendable && u.solvable)
-            .collect();
-        sorted.sort_by(|a, b| a.value.cmp(&b.value));
-        
-        for utxo in sorted {
-            selected.push((*utxo).clone());
-            total = total.saturating_add(utxo.value);
-            
-            if total >= target {
-                return Ok(selected);
-            }
-        }
-        
-        Err(TransactionError::InsufficientFunds { needed: target, available: total })
-    }
-    
-    fn random_improve_selection(&self, utxos: &[Utxo], target: u64) -> Result<Vec<Utxo>, TransactionError> {
-        use rand::seq::SliceRandom;
-        use rand::thread_rng;
-        
-        let mut available: Vec<&Utxo> = utxos.iter()
-            .filter(|u| u.spendable && u.solvable)
-            .collect();
-        
-        available.shuffle(&mut thread_rng());
-        
-        let mut selected = Vec::new();
-        let mut total = 0u64;
-        
-        for utxo in available {
-            selected.push((*utxo).clone());
-            total = total.saturating_add(utxo.value);
-            
-            if total >= target {
-                return Ok(selected);
-            }
-        }
-        
-        Err(TransactionError::InsufficientFunds { needed: target, available: total })
     }
 }
 
@@ -692,7 +683,7 @@ mod tests {
         let addr = keystore.generate_address(None).unwrap();
         
         let config = BuilderConfig::default();
-        let mut builder = TransactionBuilder::new(Arc::new(keystore), config);
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), NetworkProfile::Regtest, config);
         
         let utxos = vec![
             create_test_utxo(10_000_000, &addr.to_string()),
@@ -712,7 +703,7 @@ mod tests {
         let addr = keystore.generate_address(None).unwrap();
         
         let config = BuilderConfig::default();
-        let mut builder = TransactionBuilder::new(Arc::new(keystore), config);
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), NetworkProfile::Regtest, config);
         
         let utxos = vec![create_test_utxo(1000, &addr.to_string())];
         
@@ -738,7 +729,7 @@ mod tests {
         let mut u2 = create_test_utxo(10_000_000, &addr2.to_string());
         u2.script_pubkey = addr2.to_script_pubkey();
 
-        let mut builder = TransactionBuilder::new(Arc::new(keystore), BuilderConfig::default());
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), NetworkProfile::Regtest, BuilderConfig::default());
         // Requires both UTXOs across two distinct PQ addresses (14_000_000 > 10_000_000).
         builder.add_output(dest.clone(), 14_000_000).unwrap();
         builder.set_change_address(dest);
@@ -759,7 +750,7 @@ mod tests {
             }
         };
 
-        tx.verify_authorization_with_heights(200, &get_prevout)
+        tx.verify_authorization_with_heights(NetworkProfile::Regtest, 200, &get_prevout)
             .expect("multi-address per-input PQ witness consolidation must verify against consensus");
     }
 
@@ -811,14 +802,14 @@ mod tests {
         };
 
         let ks = Arc::new(keystore);
-        let mut b_ml = TransactionBuilder::new(ks.clone(), BuilderConfig::default());
+        let mut b_ml = TransactionBuilder::new(ks.clone(), NetworkProfile::Regtest, BuilderConfig::default());
         b_ml.inputs.push(SelectedInput {
             utxo: u_ml.clone(),
             keypair: ml_kp.clone(),
         });
         let ml_only_fee = b_ml.estimate_fee_for_selected_inputs(2).unwrap();
 
-        let mut b_mixed = TransactionBuilder::new(ks, BuilderConfig::default());
+        let mut b_mixed = TransactionBuilder::new(ks, NetworkProfile::Regtest, BuilderConfig::default());
         b_mixed.inputs.push(SelectedInput {
             utxo: u_ml,
             keypair: ml_kp,
@@ -835,5 +826,162 @@ mod tests {
             mixed_fee,
             ml_only_fee
         );
+    }
+
+    fn funded(keystore: &Keystore, value: u64) -> Utxo {
+        let address = keystore.generate_address(None).unwrap();
+        let mut utxo = create_test_utxo(value, &address.to_string());
+        utxo.script_pubkey = address.to_script_pubkey();
+        utxo
+    }
+
+    fn unlocked_keystore() -> Keystore {
+        let mut keystore = Keystore::new();
+        keystore.initialize("test").unwrap();
+        keystore
+    }
+
+    /// The node wallet lists its v3 vault outputs with everything else.
+    #[test]
+    fn vault_output_in_the_wallet_does_not_break_payments() {
+        let keystore = unlocked_keystore();
+        let coin = funded(&keystore, 10 * 100_000_000);
+        let vault = create_test_utxo(500 * 100_000_000, "rnova1avaultaddress");
+        let dest = keystore.generate_address(None).unwrap();
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), NetworkProfile::Regtest, BuilderConfig::default());
+        builder.add_output(dest.clone(), 100_000_000).unwrap();
+        builder.set_change_address(dest);
+        builder.select_coins(&[vault, coin.clone()]).unwrap();
+        let tx = builder.build_and_sign().unwrap();
+        assert_eq!(tx.inputs().len(), 1);
+        assert_eq!(tx.inputs()[0].prev_tx_hash(), coin.txid);
+    }
+
+    /// Inputs of one address share one signature, so they must not each pay for one.
+    #[test]
+    fn inputs_of_one_address_pay_for_one_signature() {
+        let keystore = unlocked_keystore();
+        let first = funded(&keystore, 3_000_000);
+        let coins: Vec<Utxo> = (0..10u8)
+            .map(|n| Utxo { txid: [n; 32], ..first.clone() })
+            .collect();
+        let dest = keystore.generate_address(None).unwrap();
+        let mut builder = TransactionBuilder::new(Arc::new(keystore), NetworkProfile::Regtest, BuilderConfig::default());
+        builder.add_output(dest.clone(), 25_000_000).unwrap();
+        builder.set_change_address(dest);
+        builder.select_coins(&coins).unwrap();
+        let tx = builder.build_and_sign().unwrap();
+        let fee = 30_000_000 - tx.outputs().iter().map(|o| o.value()).sum::<u64>();
+        let rate = fee / tx.vbytes();
+        assert_eq!(tx.inputs().len(), 10);
+        assert!((1_000..1_300).contains(&rate), "paid {rate} per vbyte instead of 1000");
+    }
+
+    fn coins_of(address: &Address, count: usize, value: u64) -> Vec<Utxo> {
+        let mut coins: Vec<Utxo> = (0..count)
+            .map(|_| create_test_utxo(value, &address.to_string()))
+            .collect();
+        coins
+            .iter_mut()
+            .for_each(|c| c.script_pubkey = address.to_script_pubkey());
+        coins
+    }
+
+    /// Select coins for a payment of `amount` and sign it, checking that the fee has the
+    /// requested rate.
+    fn pay(keystore: Keystore, coins: &[Utxo], amount: u64) -> Result<Vec<Utxo>, TransactionError> {
+        let dest = keystore.generate_address(None).unwrap();
+        let mut builder = TransactionBuilder::new(
+            Arc::new(keystore),
+            NetworkProfile::Regtest,
+            BuilderConfig::default(),
+        );
+        builder.add_output(dest.clone(), amount).unwrap();
+        builder.set_change_address(dest);
+        builder.select_coins(coins)?;
+        let tx = builder.build_and_sign()?;
+        let fee = builder.selected_value() - tx.outputs().iter().map(|o| o.value()).sum::<u64>();
+        assert!(
+            (1_000..1_300).contains(&(fee / tx.vbytes())),
+            "{fee} for {} vB",
+            tx.vbytes()
+        );
+        Ok(builder.inputs.iter().map(|i| i.utxo.clone()).collect())
+    }
+
+    /// Once a second address joins, every input needs its own signature, also those that
+    /// shared one until then. Coins worth less than that must not come along.
+    #[test]
+    fn mixed_inputs_must_each_be_worth_their_own_signature() {
+        let keystore = unlocked_keystore();
+        let cold =
+            KeyPair::generate_with_scheme_and_hrp(KeyScheme::SlhDsa256sColdVault, None, "nova")
+                .unwrap();
+        let cold_address = cold.address.clone();
+        keystore
+            .load_keypair(cold_address.to_string(), cold)
+            .unwrap();
+        // 5 coins of one cold address: one signature costs 7.5 million, so together they
+        // are worth 17 million, but next to other inputs each costs more than it brings.
+        let mut coins = coins_of(&cold_address, 5, 5_000_000);
+        for _ in 0..8 {
+            coins.push(funded(&keystore, 4_900_000));
+        }
+        let selected = pay(keystore, &coins, 20_000_000).unwrap();
+        assert!(selected
+            .iter()
+            .all(|c| c.address != cold_address.to_string()));
+    }
+
+    /// No single coin outweighs the signatures that the inputs of another address need as
+    /// soon as it joins them, but several together do.
+    #[test]
+    fn coins_of_many_addresses_can_be_combined() {
+        let keystore = unlocked_keystore();
+        let shared = keystore.generate_address(None).unwrap();
+        let mut coins = coins_of(&shared, 3, 3_000_000);
+        for _ in 0..8 {
+            coins.push(funded(&keystore, 2_900_000));
+        }
+        assert!(pay(keystore, &coins, 10_000_000).unwrap().len() > 3);
+    }
+
+    /// The coins of one address are worth less than a signature each, but one signature
+    /// can spend them all.
+    #[test]
+    fn shortfall_names_what_one_address_can_spend() {
+        let keystore = unlocked_keystore();
+        let shared = keystore.generate_address(None).unwrap();
+        let coins = coins_of(&shared, 10, 1_000_000);
+        assert!(matches!(
+            pay(keystore, &coins, 20_000_000),
+            Err(TransactionError::InsufficientFunds {
+                available: 10_000_000,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unspendable_destinations_are_refused() {
+        use bech32::{ToBase32, Variant};
+        let encode = |version: u8| {
+            let mut payload = vec![version];
+            payload.extend_from_slice(&[5u8; 32]);
+            bech32::encode("nova", payload.to_base32(), Variant::Bech32m).unwrap()
+        };
+        // A v3 vault needs a delay, which a 33-byte payload does not have.
+        assert!(Address::from_str(&encode(3)).is_err());
+        // v4-v15 decode, but nobody can hold keys for them yet.
+        let mut builder =
+            TransactionBuilder::new(Arc::new(unlocked_keystore()), NetworkProfile::Regtest, BuilderConfig::default());
+        for version in 4..=15 {
+            let address = Address::from_str(&encode(version)).unwrap();
+            assert!(builder.add_output(address, 1_000_000).is_err(), "v{version}");
+        }
+        for version in 0..=2 {
+            let address = Address::from_str(&encode(version)).unwrap();
+            assert!(builder.add_output(address, 1_000_000).is_ok(), "v{version}");
+        }
     }
 }

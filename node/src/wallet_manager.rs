@@ -1,11 +1,12 @@
 // Wallet Manager for Node
 // Integrates quantum wallet with blockchain state
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use wallet::quantum_wallet::{
-    Keystore, ReservationJournal, Utxo, UtxoIndex, WalletStorage,
+    Keystore, ReservationJournal, ReservationState, Utxo, UtxoError, UtxoIndex, WalletStorage,
 };
 
 use crate::config::{NetworkEnvironment, NodeConfig};
@@ -13,6 +14,7 @@ use crate::storage::BlockchainDB;
 use crate::storage::ChainState;
 use crate::mempool::TransactionPool;
 use crate::network::NetworkProxy;
+use supernova_core::types::block::Block;
 use supernova_core::types::transaction::Transaction;
 
 /// Hardcoded fallback passphrase used when the operator hasn't supplied
@@ -21,6 +23,10 @@ use supernova_core::types::transaction::Transaction;
 /// it with this string — by design, since dev/testnet workflows must boot
 /// without prompting for a passphrase. `resolve_wallet_passphrase` refuses
 /// to use it on Production environments.
+/// Confirmed payments younger than this many blocks are checked again when resending, in case
+/// a reorg undid them. Every check is cheap, and no reorg this deep has a benign cause.
+const RESEND_DEPTH: u64 = 10_000;
+
 const TESTNET_DEFAULT_PASSPHRASE: &str = "testnet_default_passphrase";
 
 /// Environment variable used to supply the wallet keystore passphrase.
@@ -34,10 +40,10 @@ pub const WALLET_PASSPHRASE_ENV: &str = "SUPERNOVA_WALLET_PASSPHRASE";
 /// Order of precedence:
 /// 1. `SUPERNOVA_WALLET_PASSPHRASE` env var (always wins when non-empty).
 /// 2. Hardcoded testnet/development default — only when the configured
-///    `[node].environment` is `Testnet` or `Development`. A loud warning
-///    is logged whenever this branch is taken.
+///    `[node].environment` is `Testnet` or `Development` and the chain is not
+///    mainnet. A loud warning is logged whenever this branch is taken.
 /// 3. Refuse with `WalletManagerError::KeystoreError` when running in
-///    `Production` without the env var set. Earlier revisions of this file
+///    `Production`, or on mainnet, without the env var set. Earlier revisions of this file
 ///    auto-unlocked the keystore with a published default passphrase on
 ///    every startup regardless of environment, which made the on-disk
 ///    Argon2id encryption decorative — anyone with shell access to the
@@ -58,9 +64,16 @@ pub fn resolve_wallet_passphrase(config: &NodeConfig) -> Result<String, WalletMa
         );
     }
 
-    match config.node.environment {
+    // `environment` and `chain_id` are separate settings: mainnet coins need a real
+    // passphrase even if the operator left `environment` at its default.
+    let environment = match config.node.chain_id.as_str() {
+        "mainnet" | "supernova-mainnet" => NetworkEnvironment::Production,
+        _ => config.node.environment.clone(),
+    };
+    match environment {
         NetworkEnvironment::Production => Err(WalletManagerError::KeystoreError(format!(
-            "{} environment variable is required when [node].environment = \"Production\". \
+            "{} environment variable is required on mainnet and when \
+             [node].environment = \"Production\". \
              Refusing to auto-unlock the wallet keystore with a published default \
              passphrase on a production node. Set the env var (>= 16 chars) and restart.",
             WALLET_PASSPHRASE_ENV
@@ -100,6 +113,12 @@ pub enum WalletManagerError {
     
     #[error("Blockchain error: {0}")]
     BlockchainError(String),
+}
+
+/// The address a script pays, and whether it is a v3 vault rather than a plain address.
+struct Owner {
+    address: String,
+    is_vault: bool,
 }
 
 /// Wallet manager integrating quantum wallet with blockchain
@@ -150,6 +169,8 @@ impl WalletManager {
         let reservation_journal = ReservationJournal::open(&journal_path)
             .map_err(|e| WalletManagerError::StorageError(format!("Reservation journal open failed: {}", e)))?;
 
+        let wallet_dir = wallet_path.display().to_string();
+
         // Open wallet storage
         let mut storage = WalletStorage::open(wallet_path)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
@@ -159,27 +180,38 @@ impl WalletManager {
         storage.unlock(passphrase)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
 
-        let addresses = storage.list_addresses().unwrap_or_default();
+        let storage_err = |e: wallet::quantum_wallet::StorageError| {
+            WalletManagerError::StorageError(e.to_string())
+        };
+        let addresses = storage.list_addresses().map_err(storage_err)?;
 
         // Create and initialise keystore in deterministic BIP39 PQ HD mode for
         // fresh or HD-persisted wallets, preserving legacy keypair-only compatibility.
         let mut keystore = Keystore::new();
-        match storage.load_hd_mnemonic() {
-            Ok(Some((mnemonic, next_idx))) => {
+        // An unreadable seed is an error, not a reason to continue with random keys: the
+        // owner's recovery phrase would not cover the addresses handed out from then on.
+        match storage.load_hd_mnemonic().map_err(storage_err)? {
+            Some((mnemonic, next_idx)) => {
+                let bip39_passphrase = storage.load_hd_bip39_passphrase().map_err(storage_err)?;
                 keystore
-                    .initialize_from_mnemonic(passphrase, &mnemonic, "")
+                    .initialize_from_mnemonic(passphrase, &mnemonic, &bip39_passphrase)
                     .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
                 keystore.set_next_hd_index(next_idx);
             }
-            Ok(None) if addresses.is_empty() => {
+            None if addresses.is_empty() => {
                 let mnemonic = keystore
                     .generate_mnemonic_and_initialize(passphrase)
                     .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
                 storage
                     .store_hd_mnemonic(&mnemonic, keystore.next_hd_index())
-                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+                    .map_err(storage_err)?;
+                tracing::warn!(
+                    "Created a new wallet seed. Back it up: stop the node and run \
+                     `supernova-wallet --wallet-dir {} show-recovery-phrase`",
+                    wallet_dir
+                );
             }
-            _ => {
+            None => {
                 keystore
                     .initialize(passphrase)
                     .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
@@ -193,54 +225,20 @@ impl WalletManager {
         
         // Load existing keypairs into keystore
         for address in &addresses {
-            if let Ok(keypair) = storage.load_keypair(address) {
-                // Re-add to keystore's in-memory index
-                if let Err(e) = keystore.load_keypair(address.clone(), keypair) {
-                    tracing::warn!("Failed to load keypair for {}: {}", address, e);
-                } else {
-                    tracing::debug!("Loaded keypair for address: {}", address);
-                }
+            // Re-add to keystore's in-memory index
+            let loaded = storage
+                .load_keypair(address)
+                .map_err(|e| e.to_string())
+                .and_then(|kp| {
+                    keystore.load_keypair(address.clone(), kp).map_err(|e| e.to_string())
+                });
+            match loaded {
+                Ok(()) => tracing::debug!("Loaded keypair for address: {}", address),
+                Err(e) => tracing::error!("Failed to load keypair for {}: {}", address, e),
             }
         }
         
-        // Load existing UTXOs from storage, pruning any already spent on-chain so
-        // restarts never resurrect spent outputs.
-        if let Ok(utxos) = storage.list_utxos() {
-            let mut pruned_spent: usize = 0;
-            for utxo in utxos {
-                let still_unspent = match db.get_utxo(&utxo.txid, utxo.vout) {
-                    Ok(Some(_)) => true,
-                    Ok(None) => false,
-                    Err(_) => true, // Fail-open on transient read error
-                };
-                if !still_unspent {
-                    let _ = storage.delete_utxo(&utxo.txid, utxo.vout);
-                    pruned_spent += 1;
-                    continue;
-                }
-                if let Err(e) = utxo_index.add_utxo(utxo) {
-                    tracing::warn!("Failed to load UTXO: {}", e);
-                }
-            }
-            tracing::info!(
-                "Loaded {} live UTXOs from storage (pruned {} already-spent)",
-                utxo_index.total_utxos(),
-                pruned_spent
-            );
-        }
-
-        // Sync UTXO confirmation counts with current chain tip height on boot
-        let initial_height = chain_state
-            .read()
-            .map(|c| c.get_height())
-            .unwrap_or(0);
-        if initial_height > 0 {
-            if let Err(e) = utxo_index.update_height(initial_height) {
-                tracing::warn!("Failed to sync UTXO heights at boot: {}", e);
-            }
-        }
-        
-        Ok(Self {
+        let manager = Self {
             storage: Arc::new(RwLock::new(storage)),
             keystore: Arc::new(keystore),
             utxo_index: Arc::new(utxo_index),
@@ -249,7 +247,11 @@ impl WalletManager {
             mempool,
             network,
             reservation_journal: Arc::new(RwLock::new(reservation_journal)),
-        })
+        };
+        // Read the coins from the chain, not from a copy of our own: a crash between
+        // committing a block and scanning it would leave that copy wrong.
+        manager.sync_with_blockchain()?;
+        Ok(manager)
     }
     
     /// Initialize wallet with passphrase (not needed for already initialized keystore)
@@ -268,6 +270,21 @@ impl WalletManager {
         Ok(())
     }
     
+    /// Save the next HD index. If this fails the address must not be handed out: after a
+    /// restart the same index would be used again.
+    fn persist_hd_index(&self, storage: &WalletStorage) -> Result<(), WalletManagerError> {
+        if !self.keystore.is_hd_enabled() {
+            return Ok(());
+        }
+        let (mnemonic, _) = storage
+            .load_hd_mnemonic()
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?
+            .ok_or_else(|| WalletManagerError::StorageError("Wallet seed is missing".to_string()))?;
+        storage
+            .store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index())
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))
+    }
+
     /// Generate new address using default mainnet HRP (`"nova"`).
     pub fn generate_new_address(&self, label: Option<String>) -> Result<String, WalletManagerError> {
         self.generate_new_address_for_hrp(label, "nova")
@@ -307,13 +324,29 @@ impl WalletManager {
         storage
             .store_keypair(&address.to_string(), &keypair)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-        if self.keystore.is_hd_enabled() {
-            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
-                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
-            }
-        }
+        self.persist_hd_index(&storage)?;
 
         Ok(address.to_string())
+    }
+
+    /// Address for block rewards when the miner names none.
+    ///
+    /// Miners ask for a template every few seconds. A new address each time would grow the
+    /// wallet without limit and leave long runs of unused HD indexes, and restoring from the
+    /// recovery phrase stops searching after such a run.
+    pub fn mining_address(&self, hrp: &str) -> Result<String, WalletManagerError> {
+        const LABEL: &str = "mining_reward";
+        let keystore_err = |e: wallet::quantum_wallet::KeystoreError| WalletManagerError::KeystoreError(e.to_string());
+        let prefix = format!("{hrp}1");
+        for address in self.keystore.list_addresses().map_err(keystore_err)? {
+            if address.starts_with(&prefix)
+                && self.keystore.get_keypair(&address).map_err(keystore_err)?.label.as_deref()
+                    == Some(LABEL)
+            {
+                return Ok(address);
+            }
+        }
+        self.generate_new_address_for_hrp(Some(LABEL.to_string()), hrp)
     }
 
     /// Create a `v2` NIST FIPS 205 SLH-DSA-SHAKE-256s Cold Vault address (zero lattice assumptions).
@@ -366,11 +399,7 @@ impl WalletManager {
         storage
             .store_keypair(&keypair.address.to_string(), &keypair)
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-        if self.keystore.is_hd_enabled() {
-            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
-                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
-            }
-        }
+        self.persist_hd_index(&storage)?;
 
         Ok((bech32m, script_hex, pkh_hex))
     }
@@ -466,7 +495,8 @@ impl WalletManager {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let _ = storage.store_recovery_vault(&wallet::quantum_wallet::storage::RecoveryVaultRecord {
+        // Without this record the wallet cannot recognise deposits to the vault.
+        storage.store_recovery_vault(&wallet::quantum_wallet::storage::RecoveryVaultRecord {
             vault_address: vault_addr.clone(),
             script_pubkey_hex: script_hex.clone(),
             delay_blocks,
@@ -474,12 +504,9 @@ impl WalletManager {
             recovery_address: rec_kp.address.to_string(),
             label: base_label,
             created_at: now_unix,
-        });
-        if self.keystore.is_hd_enabled() {
-            if let Ok(Some((mnemonic, _))) = storage.load_hd_mnemonic() {
-                let _ = storage.store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index());
-            }
-        }
+        })
+        .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        self.persist_hd_index(&storage)?;
 
         Ok((
             vault_addr,
@@ -489,15 +516,14 @@ impl WalletManager {
         ))
     }
     
-    /// Get balance with minimum confirmations
+    /// Get balance with minimum confirmations. Excludes coins committed to a payment that
+    /// has not confirmed yet, and v3 vaults, which `sendtoaddress` cannot spend.
     pub fn get_balance(&self, min_confirmations: u64) -> Result<u64, WalletManagerError> {
-        // Get all addresses
-        let addresses = self.keystore.list_addresses()
-            .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
-        
-        // Calculate total balance
-        self.utxo_index.get_total_balance(&addresses, min_confirmations, false)
-            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))
+        Ok(self
+            .list_unspent(min_confirmations, u64::MAX, None)?
+            .iter()
+            .filter(|utxo| utxo.solvable)
+            .fold(0u64, |total, utxo| total.saturating_add(utxo.value)))
     }
     
     /// List unspent outputs (filtering out outpoints locked by active reservations)
@@ -511,182 +537,308 @@ impl WalletManager {
             .utxo_index
             .list_unspent(min_conf, max_conf, addresses.as_deref())
             .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-        if let Ok(journal) = self.reservation_journal.read() {
-            utxos.retain(|u| {
-                let outpoint = format!("{}:{}", hex::encode(u.txid), u.vout);
-                !journal.is_outpoint_locked(&outpoint)
-            });
-        }
+        let journal = self.reservation_journal.read().map_err(|_| {
+            WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
+        })?;
+        utxos.retain(|u| !journal.is_outpoint_locked(&u.outpoint()));
         Ok(utxos)
     }
     
-    /// Scan a block for transactions relevant to wallet
-    pub fn scan_block(&self, block: &supernova_core::types::block::Block) -> Result<(), WalletManagerError> {
-        // Get all wallet addresses
-        let addresses = self.keystore.list_addresses()
+    /// Every script this wallet can receive on.
+    fn owned_scripts(&self) -> Result<HashMap<Vec<u8>, Owner>, WalletManagerError> {
+        let mut owned = HashMap::new();
+        let addresses = self
+            .keystore
+            .list_addresses()
             .map_err(|e| WalletManagerError::KeystoreError(e.to_string()))?;
-        
-        if addresses.is_empty() {
+        for address in addresses {
+            let Ok(parsed) = wallet::quantum_wallet::Address::from_str(&address) else {
+                continue;
+            };
+            // Legacy outputs hold the bare 32-byte key hash.
+            for script in [parsed.to_script_pubkey(), parsed.pubkey_hash().to_vec()] {
+                owned.insert(script, Owner { address: address.clone(), is_vault: false });
+            }
+        }
+        let vaults = self
+            .storage
+            .read()
+            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
+            .list_recovery_vaults()
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        for vault in vaults {
+            if let Ok(script) = hex::decode(&vault.script_pubkey_hex) {
+                owned.insert(script, Owner { address: vault.vault_address, is_vault: true });
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Scan a block for transactions relevant to wallet
+    pub fn scan_block(&self, block: &Block) -> Result<(), WalletManagerError> {
+        let owned = self.owned_scripts()?;
+        if owned.is_empty() {
             return Ok(()); // No addresses to scan for
         }
-        
         let block_height = block.height();
-        let block_hash = block.hash();
-        
-        tracing::debug!("Scanning block {} at height {} for wallet transactions", 
-            hex::encode(&block_hash[..8]), block_height);
-        
-        // Scan all transactions in the block
-        for tx in block.transactions() {
-            self.scan_transaction(tx, block_height, &addresses)?;
+        // A reorg may have replaced the block since. Its payments then never happened, and
+        // recording them as confirmed could not be undone.
+        let canonical = self
+            .db
+            .get_block_hash_by_height(block_height)
+            .map_err(|e| WalletManagerError::BlockchainError(e.to_string()))?;
+        if canonical != Some(block.hash()) {
+            tracing::debug!("Not scanning block {}: not on the active chain", block_height);
+            return Ok(());
         }
-        
+        for tx in block.transactions() {
+            self.scan_transaction(tx, block_height, &owned)?;
+        }
         // Update UTXO index height for confirmation calculation
-        self.utxo_index.update_height(block_height)
-            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-        
-        Ok(())
+        self.utxo_index
+            .update_height(block_height)
+            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))
     }
     
     /// Scan a single transaction for wallet-relevant outputs
     fn scan_transaction(
         &self,
-        tx: &supernova_core::types::transaction::Transaction,
+        tx: &Transaction,
         block_height: u64,
-        wallet_addresses: &[String],
+        owned: &HashMap<Vec<u8>, Owner>,
     ) -> Result<(), WalletManagerError> {
-        let tx_hash = tx.hash();
-        
-        // Also match any persisted `v3` Recovery Vault scripts owned by this wallet.
-        let owned_vaults: Vec<(String, Vec<u8>)> = self
-            .storage
-            .read()
-            .ok()
-            .and_then(|s| s.list_recovery_vaults().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| hex::decode(&v.script_pubkey_hex).ok().map(|spk| (v.vault_address, spk)))
-            .collect();
-
-        // Check outputs for any to our addresses or owned v3 Recovery Vaults
+        let txid = tx.hash();
         for (vout, output) in tx.outputs().iter().enumerate() {
-            let script_pubkey = output.script_pubkey();
-            let mut matched_addr: Option<String> = None;
-
-            for wallet_addr in wallet_addresses {
-                if let Ok(addr) = wallet::quantum_wallet::Address::from_str(wallet_addr) {
-                    if script_pubkey == addr.to_script_pubkey().as_slice()
-                        || script_pubkey == addr.pubkey_hash()
-                    {
-                        matched_addr = Some(wallet_addr.clone());
-                        break;
-                    }
-                }
+            let Some(owner) = owned.get(output.script_pubkey()) else {
+                continue;
+            };
+            let vout = vout as u32;
+            // The chain may have moved on since this block connected. Its UTXO set says
+            // whether the output still exists.
+            let exists = self
+                .db
+                .get_utxo(&txid, vout)
+                .map_err(|e| WalletManagerError::BlockchainError(e.to_string()))?
+                .is_some();
+            if !exists {
+                continue;
             }
-            if matched_addr.is_none() {
-                for (vault_addr, vault_spk) in &owned_vaults {
-                    if script_pubkey == vault_spk.as_slice() {
-                        matched_addr = Some(vault_addr.clone());
-                        break;
-                    }
-                }
-            }
-
-            if let Some(owner_addr) = matched_addr {
-                let utxo = Utxo {
-                    txid: tx_hash,
-                    vout: vout as u32,
-                    address: owner_addr,
-                    value: output.value(),
-                    script_pubkey: script_pubkey.to_vec(),
-                    block_height,
-                    confirmations: 1, // Will be updated
-                    spendable: true,
-                    solvable: true,
-                    label: None,
-                    is_coinbase: tx.is_coinbase(),
-                };
-
-                self.utxo_index
-                    .add_utxo(utxo.clone())
-                    .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-
-                self.storage
-                    .read()
-                    .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-                    .store_utxo(&utxo)
-                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
-
-                tracing::info!(
-                    "Found wallet UTXO: {} SNV at {}:{}",
-                    utxo.value as f64 / 100_000_000.0,
-                    hex::encode(&tx_hash[..8]),
-                    vout
-                );
+            let utxo = Utxo {
+                txid,
+                vout,
+                address: owner.address.clone(),
+                value: output.value(),
+                script_pubkey: output.script_pubkey().to_vec(),
+                block_height,
+                confirmations: 1, // Will be updated
+                spendable: true,
+                solvable: !owner.is_vault,
+                label: None,
+                is_coinbase: tx.is_coinbase(),
+            };
+            tracing::info!(
+                "Found wallet UTXO: {} SNV at {}:{}",
+                utxo.value as f64 / 100_000_000.0,
+                hex::encode(&txid[..8]),
+                vout
+            );
+            match self.utxo_index.add_utxo(utxo) {
+                Ok(()) | Err(UtxoError::AlreadySpent { .. }) => {}
+                Err(e) => return Err(WalletManagerError::UtxoError(e.to_string())),
             }
         }
         
         // Check inputs to mark spent UTXOs and settle reservation journal entries
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         for input in tx.inputs() {
-            let prev_txid = input.prev_tx_hash();
-            let prev_vout = input.prev_output_index();
+            let (prev_txid, prev_vout) = (input.prev_tx_hash(), input.prev_output_index());
+            let unspent = self
+                .db
+                .get_utxo(&prev_txid, prev_vout)
+                .map_err(|e| WalletManagerError::BlockchainError(e.to_string()))?
+                .is_some();
+            if unspent {
+                continue;
+            }
+            if self.utxo_index.get_utxo(&prev_txid, prev_vout).is_ok() {
+                self.utxo_index
+                    .mark_spent(&prev_txid, prev_vout)
+                    .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
+                tracing::info!("UTXO spent: {}:{}", hex::encode(&prev_txid[..8]), prev_vout);
+            }
             let outpoint = format!("{}:{}", hex::encode(prev_txid), prev_vout);
-
-            if !self.utxo_index.is_spent(&prev_txid, prev_vout) {
-                if let Ok(_utxo) = self.utxo_index.get_utxo(&prev_txid, prev_vout) {
-                    self.utxo_index
-                        .mark_spent(&prev_txid, prev_vout)
-                        .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-                    tracing::info!("UTXO spent: {}:{}", hex::encode(&prev_txid[..8]), prev_vout);
-                }
-            }
-            if let Ok(mut journal) = self.reservation_journal.write() {
-                let _ = journal.confirm_spent_by_outpoint(&outpoint, block_height, now_unix);
-            }
-            if let Ok(storage_guard) = self.storage.read() {
-                let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
+            let mut journal = self.reservation_journal.write().map_err(|_| {
+                WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
+            })?;
+            if journal.is_outpoint_locked(&outpoint) {
+                journal
+                    .confirm_spent_by_outpoint(&outpoint, block_height, unix_now())
+                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
             }
         }
         
         Ok(())
     }
-    
-    /// Sync wallet with blockchain (full rescan from height 0 to active tip).
-    pub fn sync_with_blockchain(&self) -> Result<(), WalletManagerError> {
-        let blocks_to_scan: Vec<supernova_core::types::block::Block> = {
-            let chain_state = self.chain_state.read().map_err(|_| {
-                WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
-            })?;
-            let current_height = chain_state.get_height();
-            let mut blocks = Vec::with_capacity((current_height as usize).saturating_add(1));
-            for h in 0..=current_height {
-                if let Ok(blk) = chain_state.get_block_at_height(h) {
-                    blocks.push(blk);
+
+    /// Whether any of `blocks`, which have just left the active chain, paid this wallet or
+    /// spent one of its coins.
+    pub fn is_affected_by(
+        &self,
+        blocks: impl IntoIterator<Item = Block>,
+    ) -> Result<bool, WalletManagerError> {
+        let owned = self.owned_scripts()?;
+        // The index forgets spent coins when the node restarts, but undoing the spend has put
+        // the coin back into the chain's UTXO set.
+        let is_owned_coin = |txid: &[u8; 32], vout: u32| -> Result<bool, WalletManagerError> {
+            let coin = self
+                .db
+                .get_utxo(txid, vout)
+                .map_err(|e| WalletManagerError::BlockchainError(e.to_string()))?;
+            Ok(coin
+                .is_some_and(|output| owned.contains_key(output.script_pubkey())))
+        };
+        for block in blocks {
+            for tx in block.transactions() {
+                if tx.outputs().iter().any(|o| owned.contains_key(o.script_pubkey())) {
+                    return Ok(true);
+                }
+                for input in tx.inputs() {
+                    let (txid, vout) = (input.prev_tx_hash(), input.prev_output_index());
+                    if self.utxo_index.is_spent(&txid, vout) || is_owned_coin(&txid, vout)? {
+                        return Ok(true);
+                    }
                 }
             }
-            blocks
+        }
+        Ok(false)
+    }
+    
+    /// Rebuild the wallet's coins from the chain's UTXO set.
+    ///
+    /// The UTXO set is the authority on what exists, so this gives the right answer after
+    /// a reorg, a crash or a restored seed, without reading any block.
+    pub fn sync_with_blockchain(&self) -> Result<(), WalletManagerError> {
+        let db_err = |e: crate::storage::StorageError| {
+            WalletManagerError::BlockchainError(e.to_string())
+        };
+        let tip = self
+            .chain_state
+            .read()
+            .map_err(|_| {
+                WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
+            })?
+            .get_height();
+        let owned = self.owned_scripts()?;
+        let scripts: Vec<Vec<u8>> = owned.keys().cloned().collect();
+        let mut coins = Vec::new();
+        for (txid, vout, output, height) in
+            self.db.find_utxos_by_scripts(&scripts).map_err(db_err)?
+        {
+            let Some(owner) = owned.get(output.script_pubkey()) else {
+                continue;
+            };
+            coins.push(Utxo {
+                txid,
+                vout,
+                address: owner.address.clone(),
+                value: output.value(),
+                script_pubkey: output.script_pubkey().to_vec(),
+                block_height: height,
+                confirmations: 1, // Will be updated
+                spendable: true,
+                solvable: !owner.is_vault,
+                label: None,
+                is_coinbase: self.db.get_coinbase_height(&txid).map_err(db_err)?.is_some(),
+            });
+        }
+        let count = coins.len();
+        self.utxo_index
+            .replace_all(coins, tip)
+            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
+        tracing::info!("Wallet has {} UTXO(s) at height {}", count, tip);
+        Ok(())
+    }
+
+    /// Send payments again that have not confirmed, for instance because nodes dropped
+    /// them from full mempools. Their inputs stay reserved, so without this a payment that
+    /// was dropped everywhere would lock its coins for good.
+    ///
+    /// Returns how many were sent.
+    pub fn rebroadcast_unconfirmed(&self) -> Result<usize, WalletManagerError> {
+        let tip = self
+            .chain_state
+            .read()
+            .map_err(|_| {
+                WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
+            })?
+            .get_height();
+        let pending: Vec<String> = {
+            let mut journal = self.reservation_journal.write().map_err(|_| {
+                WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
+            })?;
+            // The node stopped before sending these, so nobody else has seen them.
+            let unsent: Vec<String> = journal
+                .records()
+                .filter(|r| r.state == ReservationState::Reserved)
+                .map(|r| r.reservation_id.clone())
+                .collect();
+            for id in unsent {
+                journal
+                    .abandon(&id, unix_now())
+                    .map(|_| ())
+                    .and_then(|()| journal.release_abandoned_tombstone(&id))
+                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+            }
+            journal
+                .records()
+                .filter(|r| match r.state {
+                    ReservationState::SubmittedUncertain => true,
+                    // A reorg can undo a recent confirmation.
+                    ReservationState::ConfirmedSpent => r
+                        .confirmed_height
+                        .is_some_and(|h| h.saturating_add(RESEND_DEPTH) >= tip),
+                    _ => false,
+                })
+                .filter_map(|r| r.txid.clone())
+                .collect()
         };
 
-        for block in &blocks_to_scan {
-            self.scan_block(block)?;
+        let mut sent = 0usize;
+        for txid in pending {
+            let Some(txid) = hex::decode(&txid).ok().and_then(|b| <[u8; 32]>::try_from(b).ok())
+            else {
+                continue;
+            };
+            let stored = self
+                .storage
+                .read()
+                .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
+                .load_transaction(&txid);
+            let Ok(tx) = stored else {
+                tracing::warn!("Cannot resend {}: not in wallet storage", hex::encode(txid));
+                continue;
+            };
+            // Fails if an input does not exist (yet), is already spent or is not mature.
+            let fee_rate = {
+                let chain = self.chain_state.read().map_err(|_| {
+                    WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
+                })?;
+                if chain.verify_transaction_authorization(&tx).is_ok() {
+                    chain.calculate_transaction_fee_rate(&tx)
+                } else {
+                    None
+                }
+            };
+            let Some(fee_rate) = fee_rate else { continue };
+            if self.mempool.get_transaction(&txid).is_none() {
+                if let Err(e) = self.mempool.add_transaction(tx.clone(), fee_rate) {
+                    tracing::warn!("Cannot resend {}: {}", hex::encode(txid), e);
+                    continue;
+                }
+            }
+            self.network.broadcast_transaction(&tx);
+            sent += 1;
         }
-
-        let final_height = blocks_to_scan.last().map(|b| b.height()).unwrap_or(0);
-        self.utxo_index
-            .update_height(final_height)
-            .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-
-        tracing::info!(
-            "Wallet full rescan completed across {} blocks (tip height {})",
-            blocks_to_scan.len(),
-            final_height
-        );
-
-        Ok(())
+        Ok(sent)
     }
     
     /// Get keystore reference
@@ -709,8 +861,8 @@ impl WalletManager {
         let txid = transaction.hash();
 
         // 1. Verify full consensus authorization against authoritative ChainState before
-        //    reserving UTXOs or admitting to mempool.
-        {
+        //    reserving UTXOs or admitting to mempool, and take the fee rate from there too.
+        let fee_rate = {
             let chain_state = self.chain_state.read().map_err(|_| {
                 WalletManagerError::BlockchainError("Chain state lock poisoned".to_string())
             })?;
@@ -722,26 +874,21 @@ impl WalletManager {
                         e
                     ))
                 })?;
-        }
+            chain_state
+                .calculate_transaction_fee_rate(&transaction)
+                .ok_or_else(|| {
+                    WalletManagerError::TransactionError(
+                        "Inputs are missing or worth less than the outputs".to_string(),
+                    )
+                })?
+        };
 
-        // 2. Compute real fee rate per SegWit virtual byte (`vbytes`, matching sendrawtransaction).
-        let tx_vbytes = (transaction.vbytes() as u64).max(1);
-        let input_total: Option<u64> = transaction.inputs().iter().try_fold(0u64, |acc, inp| {
-            let prev = self
-                .utxo_index
-                .get_utxo(&inp.prev_tx_hash(), inp.prev_output_index())
-                .ok()?;
-            acc.checked_add(prev.value)
-        });
-        let output_total: u64 = transaction
-            .outputs()
-            .iter()
-            .fold(0u64, |acc, out| acc.saturating_add(out.value()));
-        let fee_rate = match input_total {
-            Some(in_sum) if in_sum > output_total => (in_sum - output_total) / tx_vbytes,
-            _ => 1,
-        }
-        .max(1);
+        // 2. Keep a copy, so the payment can be sent again if the network drops it.
+        self.storage
+            .read()
+            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
+            .store_transaction(&txid, &transaction)
+            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
 
         // 3. Persist Reserved -> SubmittedUncertain in ReservationJournal BEFORE
         //    any network broadcast (formal invariant `BroadcastRequiresPersistedUncertain`).
@@ -751,10 +898,7 @@ impl WalletManager {
             .iter()
             .map(|inp| format!("{}:{}", hex::encode(inp.prev_tx_hash()), inp.prev_output_index()))
             .collect();
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now_unix = unix_now();
         {
             let mut journal = self.reservation_journal.write().map_err(|_| {
                 WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
@@ -775,7 +919,7 @@ impl WalletManager {
         tracing::debug!(
             "Submitting transaction {} ({} vbytes, fee_rate={} novas/vB) to mempool",
             hex::encode(&txid[..8]),
-            tx_vbytes,
+            transaction.vbytes(),
             fee_rate
         );
 
@@ -798,26 +942,7 @@ impl WalletManager {
         self.network.broadcast_transaction(&transaction);
         tracing::info!("Transaction {} broadcast to network", hex::encode(&txid[..8]));
 
-        // Store transaction in wallet history
-        self.storage
-            .read()
-            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-            .store_transaction(&txid, &transaction)
-            .ok();
-
-        // Mark input UTXOs as spent in memory and remove from disk storage
-        for input in transaction.inputs() {
-            let prev_txid = input.prev_tx_hash();
-            let prev_vout = input.prev_output_index();
-
-            if let Err(e) = self.utxo_index.mark_spent(&prev_txid, prev_vout) {
-                tracing::warn!("Failed to mark UTXO as spent: {}", e);
-            }
-            if let Ok(storage_guard) = self.storage.read() {
-                let _ = storage_guard.delete_utxo(&prev_txid, prev_vout);
-            }
-        }
-
+        // The journal now hides the inputs. They count as spent once a block spends them.
         Ok(txid)
     }
     
@@ -880,14 +1005,8 @@ impl WalletManager {
         };
         
         // Add to UTXO index
-        self.utxo_index.add_utxo(utxo.clone())
+        self.utxo_index.add_utxo(utxo)
             .map_err(|e| WalletManagerError::UtxoError(e.to_string()))?;
-        
-        // Save to storage
-        self.storage.read()
-            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-            .store_utxo(&utxo)
-            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
         
         tracing::info!("Added test UTXO: {} SNV to address {}", 
             amount as f64 / 100_000_000.0, address);
@@ -896,11 +1015,360 @@ impl WalletManager {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-    
-    // Tests would go here but require full blockchain context
-}
+    use crate::node::mempool_chain_regressions::{mine, Harness, FUNDING};
+    use supernova_core::types::transaction::TransactionOutput;
+    use supernova_core::consensus::capabilities::NetworkProfile;
+    use supernova_core::types::block::Block;
+    use wallet::quantum_wallet::{Address, BuilderConfig, KeyScheme, TransactionBuilder};
+    use supernova_core::types::witness_program::OutputDescriptor;
 
+    const PASS: &str = "a long enough passphrase";
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                          abandon abandon abandon about";
+
+    fn open(h: &Harness, path: &std::path::Path) -> Result<WalletManager, WalletManagerError> {
+        let (command_tx, _) = tokio::sync::mpsc::channel(8);
+        let (proxy, _, _) =
+            NetworkProxy::new(libp2p::PeerId::random(), "test".to_string(), command_tx);
+        WalletManager::new(
+            path.to_path_buf(),
+            PASS,
+            Arc::clone(&h.db),
+            Arc::clone(&h.chain),
+            Arc::clone(&h.mempool),
+            Arc::new(proxy),
+        )
+    }
+
+    /// Hand a block to the node through the path every block takes.
+    async fn accept(h: &Harness, wallet: &Arc<RwLock<WalletManager>>, block: &Block) -> bool {
+        crate::block_acceptance::accept_block(
+            block.clone(),
+            crate::block_acceptance::BlockOrigin::Unrequested,
+            Arc::clone(&h.chain),
+            Arc::clone(&h.mempool),
+            Some(Arc::clone(wallet)),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    }
+
+    fn payment_to(address: &str, value: u64) -> TransactionOutput {
+        TransactionOutput::new(value, Address::from_str(address).unwrap().to_script_pubkey())
+    }
+
+    fn pay_from(wallet: &WalletManager, value: u64) -> Transaction {
+        pay_to(wallet, &wallet.generate_new_address(None).unwrap(), value)
+    }
+
+    /// The change goes to `address` too.
+    fn pay_to(wallet: &WalletManager, address: &str, value: u64) -> Transaction {
+        let to = Address::from_str(address).unwrap();
+        let mut builder = TransactionBuilder::new(
+            wallet.keystore(),
+            NetworkProfile::Regtest,
+            BuilderConfig::default(),
+        );
+        builder.add_output(to.clone(), value).unwrap();
+        builder.set_change_address(to);
+        builder
+            .select_coins(&wallet.list_unspent(1, u64::MAX, None).unwrap())
+            .unwrap();
+        builder.build_and_sign().unwrap()
+    }
+
+    /// A deposit in an orphaned block no longer exists, so it must not be spendable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn orphaned_deposit_leaves_the_balance() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+
+        let genesis = h.genesis.hash();
+        let a1 = mine(genesis, 1, 1_750_000_150, 1, vec![deposit]);
+        assert!(accept(&h, &wallet, &a1).await);
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), FUNDING / 2);
+
+        let b1 = mine(genesis, 1, 1_750_000_151, 2, vec![]);
+        let b2 = mine(b1.hash(), 2, 1_750_000_301, 3, vec![]);
+        accept(&h, &wallet, &b1).await;
+        assert!(accept(&h, &wallet, &b2).await);
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), 0);
+    }
+
+    /// A spend that a reorg undid must give the coin back even if the node was restarted in
+    /// between, when the index no longer lists the coin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn undone_spend_is_noticed_after_a_restart() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let stranger = OutputDescriptor::p2pq_mldsa65(&[7; 1952]).unwrap();
+        let stranger = stranger.to_bech32m("rnova").unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![deposit]);
+        accept(&h, &wallet, &b1).await;
+        let payment = pay_to(&wallet.read().unwrap(), &stranger, FUNDING / 10);
+        let b2 = mine(b1.hash(), 2, 1_750_000_300, 2, vec![payment]);
+        assert!(accept(&h, &wallet, &b2).await);
+
+        drop(wallet);
+        let wallet = open(&h, dir.path()).unwrap();
+        assert!(!wallet.is_affected_by([mine(b2.hash(), 3, 1_750_000_450, 3, vec![])].into_iter()).unwrap());
+        let c2 = mine(b1.hash(), 2, 1_750_000_301, 4, vec![]);
+        let c3 = mine(c2.hash(), 3, 1_750_000_451, 5, vec![]);
+        for block in [c2, c3] {
+            h.chain.write().unwrap().add_block_checked(&block).await.unwrap();
+        }
+        assert!(wallet.is_affected_by([b2].into_iter()).unwrap());
+    }
+
+    /// Two blocks arriving at once: the wallet may get to the first one only after the second
+    /// one has replaced it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replaced_block_is_not_scanned() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let genesis = h.genesis.hash();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let replaced_deposit = mine(genesis, 1, 1_750_000_150, 1, vec![deposit.clone()]);
+        let b1 = mine(genesis, 1, 1_750_000_151, 2, vec![]);
+        accept(&h, &wallet, &b1).await;
+        wallet.read().unwrap().scan_block(&replaced_deposit).unwrap();
+        assert_eq!(wallet.read().unwrap().get_balance(0).unwrap(), 0);
+
+        // The same for a spend of a coin that the active chain still has.
+        let b2 = mine(b1.hash(), 2, 1_750_000_301, 3, vec![deposit]);
+        accept(&h, &wallet, &b2).await;
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), FUNDING / 2);
+        let payment = pay_from(&wallet.read().unwrap(), FUNDING / 10);
+        let replaced = mine(b2.hash(), 3, 1_750_000_450, 4, vec![payment]);
+        wallet.read().unwrap().scan_block(&replaced).unwrap();
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), FUNDING / 2);
+
+        // A payment that is now in a later block keeps the height of that block.
+        wallet.read().unwrap().scan_block(&replaced_deposit).unwrap();
+        let coins = wallet.read().unwrap().list_unspent(0, u64::MAX, None).unwrap();
+        assert_eq!(coins[0].block_height, 2);
+    }
+
+    /// The mempool and wallet must see the changes of the chain in order, so the next block
+    /// has to wait until they are done with the last one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocks_are_handled_one_after_the_other() {
+        let h = Harness::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![]);
+        let b2 = mine(b1.hash(), 2, 1_750_000_300, 2, vec![]);
+        let tip = || h.chain.read().unwrap().get_best_block_hash();
+        let start = |block: &Block| {
+            tokio::spawn(crate::block_acceptance::accept_block(
+                block.clone(),
+                crate::block_acceptance::BlockOrigin::Unrequested,
+                Arc::clone(&h.chain),
+                Arc::clone(&h.mempool),
+                Some(Arc::clone(&wallet)),
+            ))
+        };
+
+        let busy = wallet.write().unwrap();
+        let first = start(&b1);
+        while tip() != b1.hash() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let second = start(&b2);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let tip_while_busy = tip();
+        drop(busy);
+        assert!(first.await.unwrap().unwrap().is_some());
+        assert!(second.await.unwrap().unwrap().is_some());
+        assert!(tip_while_busy == b1.hash(), "the second block did not wait");
+        assert_eq!(tip(), b2.hash());
+    }
+
+    /// The sender of a block chooses the `height` field freely; the hash does not cover it.
+    #[tokio::test]
+    async fn accepted_block_has_its_true_height() {
+        let h = Harness::new(0);
+        let accept = |block: Block| {
+            crate::block_acceptance::accept_block(
+                block,
+                crate::block_acceptance::BlockOrigin::Unrequested,
+                Arc::clone(&h.chain),
+                Arc::clone(&h.mempool),
+                None,
+            )
+        };
+        let mut block = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![]);
+        block.set_height(999);
+        let accepted = accept(block.clone()).await.unwrap().unwrap();
+        assert_eq!((accepted.hash(), accepted.height()), (block.hash(), 1));
+        assert!(accept(block).await.unwrap().is_none(), "duplicate");
+        let side = mine(h.genesis.hash(), 1, 1_750_000_151, 2, vec![]);
+        assert!(accept(side).await.unwrap().is_none(), "side branch");
+    }
+
+    /// `rescanwallet` is the documented repair, and used to fail once anything was spent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rescan_works_after_a_spend() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![deposit]);
+        accept(&h, &wallet, &b1).await;
+
+        let payment = pay_from(&wallet.read().unwrap(), FUNDING / 10);
+        wallet.read().unwrap().submit_transaction_to_mempool(payment.clone()).unwrap();
+        let b2 = mine(b1.hash(), 2, 1_750_000_300, 2, vec![payment.clone()]);
+        assert!(accept(&h, &wallet, &b2).await);
+
+        let kept: u64 = payment.outputs().iter().map(|o| o.value()).sum();
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), kept);
+        wallet.read().unwrap().sync_with_blockchain().unwrap();
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), kept);
+    }
+
+    /// Without the BIP39 passphrase the node hands out addresses that the owner's
+    /// recovery phrase does not cover.
+    #[test]
+    fn restored_wallet_keeps_its_bip39_passphrase() {
+        let h = Harness::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut storage = WalletStorage::open(dir.path().to_path_buf()).unwrap();
+            storage.unlock(PASS).unwrap();
+            storage.store_hd_bip39_passphrase("extra words").unwrap();
+            storage.store_hd_mnemonic(PHRASE, 0).unwrap();
+        }
+        let mut expected = Keystore::new();
+        expected.initialize_from_mnemonic(PASS, PHRASE, "extra words").unwrap();
+        let expected = expected
+            .derive_hd_address_for_hrp(0, KeyScheme::default(), None, "nova")
+            .unwrap();
+        let wallet = open(&h, dir.path()).unwrap();
+        assert_eq!(wallet.generate_new_address(None).unwrap(), expected.to_string());
+    }
+
+    /// Falling back to random keys would hand out addresses no backup phrase covers.
+    #[test]
+    fn unreadable_seed_stops_the_wallet() {
+        let h = Harness::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(&h, dir.path()).unwrap());
+        let db = sled::open(dir.path()).unwrap();
+        db.insert(b"__hd_mnemonic__", b"garbage".as_slice()).unwrap();
+        db.flush().unwrap();
+        drop(db);
+        assert!(open(&h, dir.path()).is_err());
+    }
+
+    /// The default passphrase is published in the source, so a mainnet chain must never
+    /// use it, whatever `environment` says.
+    #[test]
+    fn mainnet_chain_id_refuses_the_published_passphrase() {
+        let mut config = NodeConfig::default();
+        config.node.environment = NetworkEnvironment::Testnet;
+        for chain_id in ["mainnet", "supernova-mainnet"] {
+            config.node.chain_id = chain_id.to_string();
+            assert!(resolve_wallet_passphrase(&config).is_err(), "{chain_id}");
+        }
+        config.node.chain_id = "supernova-testnet".to_string();
+        assert!(resolve_wallet_passphrase(&config).is_ok());
+    }
+
+    #[test]
+    fn vault_deposits_are_listed_but_not_solvable() {
+        let h = Harness::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = open(&h, dir.path()).unwrap();
+        let (vault, script, _, _) = wallet.create_recovery_vault(10, None, "rnova").unwrap();
+        let output = TransactionOutput::new(FUNDING, hex::decode(script).unwrap());
+        h.db.store_utxo(&[9; 32], 0, &bincode::serialize(&output).unwrap()).unwrap();
+        let funding = Transaction::new(2, vec![], vec![output], 0);
+        h.db.store_utxo(
+            &funding.hash(),
+            0,
+            &bincode::serialize(&funding.outputs()[0]).unwrap(),
+        )
+        .unwrap();
+        let mut block = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![]);
+        block.transactions.push(funding);
+        h.db.store_block_height_index(1, &block.hash()).unwrap();
+        wallet.scan_block(&block).unwrap();
+        let listed = wallet.list_unspent(0, u64::MAX, None).unwrap();
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|u| u.address == vault && !u.solvable));
+    }
+
+    /// Mempools drop transactions. The coins of a dropped payment stay reserved, so the
+    /// wallet has to keep offering it, also after a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_payment_is_sent_again() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![deposit]);
+        accept(&h, &wallet, &b1).await;
+        let payment = pay_from(&wallet.read().unwrap(), FUNDING / 10);
+        wallet.read().unwrap().submit_transaction_to_mempool(payment.clone()).unwrap();
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), 0);
+
+        h.mempool.clear_all().unwrap();
+        drop(wallet);
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), 0, "coins stay reserved");
+        assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 1);
+        assert!(h.mempool.get_transaction(&payment.hash()).is_some());
+
+        // As after a reorg that moved a spent reward to a later block. Peers and our own
+        // mempool would refuse the payment, so sending it would only get us disconnected.
+        h.mempool.clear_all().unwrap();
+        let coin = payment.inputs()[0].prev_tx_hash();
+        h.db.record_coinbase_height(&coin, 50).unwrap();
+        assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 0);
+        assert!(h.mempool.get_transaction(&payment.hash()).is_none());
+        h.db.remove_coinbase_height(&coin).unwrap();
+
+        let b2 = mine(b1.hash(), 2, 1_750_000_300, 2, vec![payment.clone()]);
+        assert!(accept(&h, &wallet, &b2).await);
+        assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 0);
+        let kept: u64 = payment.outputs().iter().map(|o| o.value()).sum();
+        assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), kept);
+    }
+
+    /// Polling for templates must neither fill the wallet nor use up HD indexes.
+    #[test]
+    fn templates_reuse_one_reward_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = open(&Harness::new(1), dir.path()).unwrap();
+        wallet.generate_new_address_for_hrp(None, "tnova").unwrap();
+        let first = wallet.mining_address("tnova").unwrap();
+        let before = wallet.keystore().list_addresses().unwrap().len();
+        for _ in 0..3 {
+            assert_eq!(wallet.mining_address("tnova").unwrap(), first);
+        }
+        assert_eq!(wallet.keystore().list_addresses().unwrap().len(), before);
+        assert!(wallet.mining_address("nova").unwrap().starts_with("nova1"));
+    }
+}

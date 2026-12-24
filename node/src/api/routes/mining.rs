@@ -1,4 +1,5 @@
 use crate::api::error::{ApiError, ApiResult};
+use crate::api::jsonrpc::network_hrp;
 use crate::api::types::{
     MiningConfiguration, MiningInfo, MiningStats, MiningStatus, MiningTemplate, SubmitBlockRequest,
     SubmitBlockResponse,
@@ -129,6 +130,7 @@ pub async fn get_mining_template(
     node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<MiningTemplate> {
     let _capabilities = params.capabilities.as_deref().unwrap_or("standard");
+    let hrp = network_hrp(&node);
     let reward_address = if let Some(ref addr) = params.reward_address {
         addr.trim().to_string()
     } else {
@@ -140,20 +142,18 @@ pub async fn get_mining_template(
         let wallet = wm
             .read()
             .map_err(|_| ApiError::internal_error("Wallet lock poisoned"))?;
-        let hrp = match node.config().read() {
-            Ok(cfg) if matches!(cfg.node.chain_id.as_str(), "mainnet" | "supernova-mainnet") => {
-                "nova"
-            }
-            Ok(cfg) if cfg.node.chain_id.contains("regtest") => "rnova",
-            _ => "tnova",
-        };
         wallet
-            .generate_new_address_for_hrp(Some("mining_reward".to_string()), hrp)
+            .mining_address(hrp)
             .map_err(|e| ApiError::internal_error(format!("Failed to generate address: {}", e)))?
     };
 
     let reward_addr = wallet::quantum_wallet::Address::from_str(&reward_address)
         .map_err(|e| ApiError::bad_request(format!("Invalid reward address: {}", e)))?;
+    if reward_addr.hrp() != hrp {
+        return Err(ApiError::bad_request(format!(
+            "Reward address belongs to another network (expected {hrp}1...)"
+        )));
+    }
 
     let template = crate::mining::template::BlockTemplate::generate(
         node.chain_state(),
@@ -222,61 +222,54 @@ pub async fn submit_block(
     request: web::Json<SubmitBlockRequest>,
     node: web::Data<Arc<ApiFacade>>,
 ) -> ApiResult<SubmitBlockResponse> {
+    // Same bounds and checks as JSON-RPC `submitblock`.
+    let max_block_bytes = crate::network::message::MessageSizeLimits::MAX_BLOCK_SIZE;
+    if request.block_data.len() > max_block_bytes.saturating_mul(2) {
+        return Err(ApiError::bad_request("block_data exceeds the maximum block size"));
+    }
     let block_bytes = hex::decode(&request.block_data)
         .map_err(|_| ApiError::bad_request("Invalid hex block_data"))?;
-    let block: supernova_core::types::block::Block = bincode::deserialize(&block_bytes)
-        .map_err(|e| ApiError::bad_request(format!("Invalid block encoding: {}", e)))?;
+    let block: supernova_core::types::block::Block =
+        crate::network::message::bincode_deserialize_bounded(&block_bytes, max_block_bytes)
+            .map_err(|e| ApiError::bad_request(format!("Invalid block encoding: {}", e)))?;
 
     let block_hash = hex::encode(block.hash());
-    if !block.header().meets_target() {
-        return Ok(SubmitBlockResponse {
+    let rejected = |reason: String| {
+        Ok(SubmitBlockResponse {
             accepted: false,
-            block_hash,
-            reject_reason: Some("Block does not meet Proof-of-Work target".to_string()),
-        });
+            block_hash: block_hash.clone(),
+            reject_reason: Some(reason),
+        })
+    };
+    if !block.header().meets_target() {
+        return rejected("Block does not meet Proof-of-Work target".to_string());
+    }
+    if !block.validate() {
+        return rejected("Block validation failed".to_string());
     }
 
-    let chain_state = node.chain_state();
-    let block_clone = block.clone();
-    let add_result = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(async move {
-            match chain_state.write() {
-                Ok(mut chain) => chain.add_block_checked(&block_clone).await,
-                Err(_) => Err(crate::storage::StorageError::DatabaseError(
-                    "Chain state lock poisoned".to_string(),
-                )),
-            }
-        })
-    })
+    // `accept_block` persists the block and updates the mempool and wallet. Nothing
+    // here may store `block` again: its height field is the submitter's claim.
+    match crate::block_acceptance::accept_block(
+        block,
+        crate::block_acceptance::BlockOrigin::Unrequested,
+        node.chain_state(),
+        node.mempool(),
+        node.wallet_manager(),
+    )
     .await
-    .map_err(|e| ApiError::internal_error(format!("Block processing task failed: {}", e)))?;
-
-    match add_result {
-        Ok(became_active) => {
-            if became_active {
-                let mempool = node.mempool();
-                for tx in block.transactions() {
-                    mempool.remove_transaction(&tx.hash());
-                }
-                if let Some(wm) = node.wallet_manager() {
-                    if let Ok(wallet) = wm.write() {
-                        let _ = wallet.scan_block(&block);
-                    }
-                }
-            }
-            let _ = node.storage().insert_block(&block);
+    {
+        Ok(Some(block)) => {
             node.network().broadcast_block(&block);
             Ok(SubmitBlockResponse {
                 accepted: true,
-                block_hash,
+                block_hash: block_hash.clone(),
                 reject_reason: None,
             })
         }
-        Err(e) => Ok(SubmitBlockResponse {
-            accepted: false,
-            block_hash,
-            reject_reason: Some(e.to_string()),
-        }),
+        // Duplicate, lower-work side branch, or rejected reorg.
+        Ok(None) => rejected("duplicate-or-inconclusive".to_string()),
+        Err(e) => rejected(e.to_string()),
     }
 }
 

@@ -19,7 +19,7 @@
 //! intended behaviour: a bond can only move under the dedicated bond-spend rules
 //! that later steps add.
 
-use crate::types::transaction::pubkey_commitment;
+use crate::types::witness_program::pq_pubkey_commitment as pubkey_commitment;
 
 /// Domain tag (with embedded layout version) prefixing every oracle-bond output
 /// script. Any change to the layout MUST bump the `_v1` suffix.

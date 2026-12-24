@@ -119,6 +119,8 @@ impl RpcClient {
     pub fn new_with_auth(url: String, timeout: u64, api_key: Option<String>) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(timeout))
+            // The API key and the request are meant for this server only.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -151,6 +153,26 @@ impl RpcClient {
             .send()
             .await
             .context("Failed to send RPC request")?;
+
+        if response.status().is_redirection() {
+            let target = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .map(|v| {
+                    String::from_utf8_lossy(v.as_bytes())
+                        .chars()
+                        .take(256)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            anyhow::bail!(
+                "{} answered with a redirect to {:?} (HTTP {}), which is not followed. \
+                 If you trust that address, pass it as --rpc-url",
+                self.url,
+                target,
+                response.status()
+            );
+        }
 
         let rpc_response: RpcResponse<T> = response
             .json()
@@ -258,5 +280,61 @@ impl RpcClient {
     pub async fn ping(&self) -> Result<()> {
         self.call::<serde_json::Value>("ping", json!([])).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answer every request with `response`, and count the requests.
+    async fn serve(response: String) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"}")
+                    && stream.read_buf(&mut request).await.unwrap_or(0) > 0
+                {}
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, requests)
+    }
+
+    #[tokio::test]
+    async fn redirects_are_reported_and_not_followed() {
+        let body = r#"{"jsonrpc":"2.0","result":7,"error":null,"id":1}"#;
+        let (target, requests) = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let (url, _) = serve(format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let call = |url: String| async move {
+            let client = RpcClient::new_with_auth(url, 10, Some("key".to_string())).unwrap();
+            client.call::<u64>("getblockcount", json!([])).await
+        };
+        assert_eq!(call(target.clone()).await.unwrap(), 7);
+        let error = call(url).await.unwrap_err().to_string();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the redirect was followed"
+        );
+        assert!(
+            error.contains("redirect") && error.contains(&target),
+            "{error}"
+        );
     }
 }

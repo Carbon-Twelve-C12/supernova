@@ -31,6 +31,17 @@ impl NetworkProfile {
             Self::Regtest => "supernova-regtest",
         }
     }
+
+    /// The network a configured chain id stands for. `None` for an unknown id: guessing would
+    /// make a node follow, or a wallet sign for, the wrong network.
+    pub fn from_chain_id(chain_id: &str) -> Option<Self> {
+        match chain_id {
+            "mainnet" | "supernova-mainnet" => Some(Self::Mainnet),
+            "testnet" | "supernova-testnet" => Some(Self::Testnet),
+            "regtest" | "supernova-regtest" | "devnet" | "supernova-devnet" => Some(Self::Regtest),
+            _ => None,
+        }
+    }
 }
 
 /// Errors returned when validating a witness program or consensus capability.

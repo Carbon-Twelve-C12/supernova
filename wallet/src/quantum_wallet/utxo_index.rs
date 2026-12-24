@@ -168,6 +168,34 @@ impl UtxoIndex {
         Ok(())
     }
 
+    /// Start over with `utxos`, the outputs that exist on the chain at `height`.
+    ///
+    /// In `specs/WalletKeystoreUtxo.tla` this is `Init` followed by `AddConfirmedUtxo` for
+    /// each output, exactly like a restart. It is the only way an outpoint leaves `spent`:
+    /// after a reorg the block that spent it may no longer be part of the chain.
+    pub fn replace_all(&self, utxos: Vec<Utxo>, height: u64) -> Result<(), UtxoError> {
+        let poisoned = |e: String| UtxoError::LockPoisoned(e);
+        *self.current_height.write().map_err(|e| poisoned(e.to_string()))? = height;
+        // Hold every lock, in canonical order, so readers never see a half-empty index.
+        let mut by_address =
+            self.utxos_by_address.write().map_err(|e| poisoned(e.to_string()))?;
+        let mut by_outpoint =
+            self.utxos_by_outpoint.write().map_err(|e| poisoned(e.to_string()))?;
+        let mut pending = self.pending.write().map_err(|e| poisoned(e.to_string()))?;
+        let mut spent = self.spent.write().map_err(|e| poisoned(e.to_string()))?;
+        by_address.clear();
+        by_outpoint.clear();
+        pending.clear();
+        spent.clear();
+        for mut utxo in utxos {
+            utxo.confirmations = height.saturating_sub(utxo.block_height) + 1;
+            if by_outpoint.insert(utxo.outpoint(), utxo.clone()).is_none() {
+                by_address.entry(utxo.address.clone()).or_default().push(utxo);
+            }
+        }
+        Ok(())
+    }
+
     /// Mark UTXO as spent.
     ///
     /// Acquires locks in canonical order (`utxos_by_address -> utxos_by_outpoint -> pending -> spent`)

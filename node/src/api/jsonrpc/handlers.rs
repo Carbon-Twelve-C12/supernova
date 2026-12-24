@@ -9,12 +9,83 @@ use crate::api_facade::ApiFacade;
 use super::types::{JsonRpcError, ErrorCode};
 use supernova_core::blockchain::{calculate_difficulty_from_bits, calculate_hashrate};
 
+/// Every method `dispatch` knows.
+const METHODS: &[&str] = &[
+    "getinfo",
+    "getblockchaininfo",
+    "getblock",
+    "getblockhash",
+    "getbestblockhash",
+    "getblockcount",
+    "getdifficulty",
+    "gettransaction",
+    "getrawtransaction",
+    "sendrawtransaction",
+    "getaddressutxos",
+    "getmempoolinfo",
+    "getrawmempool",
+    "getnetworkinfo",
+    "getpeerinfo",
+    "getlocalpeerid",
+    "getmininginfo",
+    "getblocktemplate",
+    "submitblock",
+    "generate",
+    "getenvironmentalmetrics",
+    "getenvironmentalinfo",
+    "getnetworkstats",
+    "getgreenattestations",
+    "getnetworkgreenstats",
+    "submitgreenattestation",
+    "bootstraptestnetgreenquorum",
+    "getnewaddress",
+    "getbalance",
+    "listunspent",
+    "sendtoaddress",
+    "createcoldvault",
+    "createrecoveryvault",
+    "decodeoutputdescriptor",
+    "rescanwallet",
+    "requestfaucet",
+    "addnode",
+    "addtestutxo",
+];
+
+/// Methods that create coins or attestations out of nothing, for test networks only.
+const TEST_NETWORK_METHODS: &[&str] =
+    &["generate", "addtestutxo", "bootstraptestnetgreenquorum", "requestfaucet"];
+
+/// Name under which a call is rate limited. Unknown names share one entry, so a client cannot
+/// fill the limiter's memory with invented ones.
+pub(super) fn limiter_key(method: &str) -> &str {
+    if METHODS.contains(&method) {
+        method
+    } else {
+        "unknown"
+    }
+}
+
 /// Dispatch method to appropriate handler
 pub async fn dispatch(
     method: &str,
     params: Value,
     node: web::Data<Arc<ApiFacade>>,
 ) -> Result<Value, JsonRpcError> {
+    // The `testnet` build feature alone is not enough: an operator who builds with
+    // `--all-features` would otherwise have these on mainnet.
+    let is_mainnet = node
+        .config()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_production_or_mainnet();
+    if is_mainnet && TEST_NETWORK_METHODS.contains(&method) {
+        return Err(JsonRpcError {
+            code: ErrorCode::MethodNotFound as i32,
+            message: format!("Method '{}' is not available on mainnet", method),
+            data: None,
+        });
+    }
+
     match method {
         // General info method
         "getinfo" => get_info(params, node).await,
@@ -615,57 +686,16 @@ async fn get_transaction_rpc(
     txid.copy_from_slice(&txid_bytes);
     
     // Query mempool and blockchain storage directly so walletless seed/RPC nodes serve tx lookups.
-    let transaction = if let Some(tx) = node.mempool().get_transaction(&txid) {
-        tx
-    } else {
-        node.storage()
-            .get_transaction(&txid)
-            .map_err(|e| JsonRpcError {
-                code: -1,
-                message: format!("Failed to get transaction: {}", e),
-                data: None,
-            })?
-            .ok_or_else(|| JsonRpcError {
-                code: -5,
-                message: format!("Transaction {} not found", txid_str),
-                data: None,
-            })?
-    };
+    let (transaction, mined_height) = find_transaction(&node, &txid)?;
     
-    // Calculate confirmations from blockchain
-    let confirmations = {
-        let db = node.storage();
-        let chain_state = node.chain_state();
-
-        // Get the block containing this transaction
-        match db.get_transaction_block(&txid) {
-            Ok(Some(block_hash)) => {
-                // Get block height
-                match db.get_block_height(&block_hash) {
-                    Ok(Some(tx_block_height)) => {
-                        // Get current chain height
-                        match chain_state.read() {
-                            Ok(state) => {
-                                let current_height = state.get_height();
-                                // Confirmations = current_height - tx_block_height + 1
-                                if current_height >= tx_block_height {
-                                    (current_height - tx_block_height + 1) as i64
-                                } else {
-                                    0i64
-                                }
-                            }
-                            Err(_) => 0i64,
-                        }
-                    }
-                    Ok(None) | Err(_) => 0i64,
-                }
-            }
-            Ok(None) => {
-                // Transaction not in a block yet (in mempool)
-                0i64
-            }
-            Err(_) => 0i64,
-        }
+    let confirmations = match mined_height {
+        Some(height) => node
+            .storage()
+            .get_height()
+            .ok()
+            .and_then(|tip| tip.checked_sub(height))
+            .map_or(0, |depth| depth.saturating_add(1)),
+        None => 0,
     };
 
     // Format transaction as JSON
@@ -679,6 +709,42 @@ async fn get_transaction_rpc(
         "vout": transaction.outputs().len(),
         "confirmations": confirmations,
     }))
+}
+
+/// Look up a transaction in the mempool, then on the chain. Returns the height it was mined
+/// at, if any. Mined transactions are found while at least one output is unspent.
+fn find_transaction(
+    node: &ApiFacade,
+    txid: &[u8; 32],
+) -> Result<(supernova_core::types::transaction::Transaction, Option<u64>), JsonRpcError> {
+    if let Some(tx) = node.mempool().get_transaction(txid) {
+        return Ok((tx, None));
+    }
+    let storage = node.storage();
+    let failed = |e: crate::storage::StorageError| JsonRpcError {
+        code: -1,
+        message: format!("Failed to get transaction: {}", e),
+        data: None,
+    };
+    if let Some((tx, height)) = storage
+        .find_transaction_with_unspent_output(txid)
+        .map_err(failed)?
+    {
+        return Ok((tx, Some(height)));
+    }
+    storage
+        .get_transaction(txid)
+        .map_err(failed)?
+        .map(|tx| (tx, None))
+        .ok_or_else(|| JsonRpcError {
+            code: -5,
+            message: format!(
+                "Transaction {} not found in the mempool or among mined transactions with an \
+                 unspent output",
+                hex::encode(txid)
+            ),
+            data: None,
+        })
 }
 
 /// Get raw transaction data (renamed to avoid conflict)
@@ -726,22 +792,7 @@ async fn get_raw_transaction_rpc(
     txid.copy_from_slice(&txid_bytes);
     
     // Query mempool and blockchain storage directly so walletless seed/RPC nodes serve tx lookups.
-    let transaction = if let Some(tx) = node.mempool().get_transaction(&txid) {
-        tx
-    } else {
-        node.storage()
-            .get_transaction(&txid)
-            .map_err(|e| JsonRpcError {
-                code: -1,
-                message: format!("Failed to get transaction: {}", e),
-                data: None,
-            })?
-            .ok_or_else(|| JsonRpcError {
-                code: -5,
-                message: format!("Transaction {} not found", txid_str),
-                data: None,
-            })?
-    };
+    let (transaction, _) = find_transaction(&node, &txid)?;
     
     // Serialize transaction to hex
     let tx_bytes = bincode::serialize(&transaction)
@@ -1163,7 +1214,7 @@ async fn get_block_template(
         })?;
         let hrp = network_hrp(&node);
         wallet
-            .generate_new_address_for_hrp(Some("mining_reward".to_string()), hrp)
+            .mining_address(hrp)
             .map_err(|e| JsonRpcError {
                 code: -1,
                 message: format!("Failed to generate reward address: {}", e),
@@ -1250,7 +1301,7 @@ async fn get_block_template(
         "totalfees": template.total_fees,
         "payoutaddress": reward_address,
         "target": format!("{:08x}", template.bits),
-        "mintime": template.timestamp,
+        "mintime": template.min_time,
         "curtime": template.timestamp,
         "bits": format!("{:08x}", template.bits),
         "height": template.height,
@@ -1342,68 +1393,28 @@ async fn submit_block(
         });
     }
     
-    // Get chain state and process block.
-    // Use spawn_blocking so the std::sync::RwLock write guard is never held
-    // across the .await inside add_block on the async actix worker thread
-    // (mirrors the discipline in node.rs / network/mod.rs).
-    let chain_state = node.chain_state();
-    let block_for_add = block.clone();
-    // The guard is intentionally held across the await inside a dedicated
-    // spawn_blocking thread, so it cannot stall an actix worker's executor.
-    #[allow(clippy::await_holding_lock)]
-    let add_result = tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(async move {
-            match chain_state.write() {
-                Ok(mut chain) => chain.add_block_checked(&block_for_add).await,
-                Err(e) => Err(crate::storage::StorageError::DatabaseError(format!(
-                    "Chain state lock poisoned: {}",
-                    e
-                ))),
-            }
-        })
-    })
-    .await;
-    let accepted = add_result
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Block processing task failed: {}", e),
-            data: None,
-        })?
-        .map_err(|e| JsonRpcError {
-            code: -25,
-            message: format!("Failed to add block: {}", e),
-            data: None,
-        })?;
+    // `accept_block` persists the block and updates the mempool and wallet. Nothing
+    // here may store `block` again: its height field is the submitter's claim.
+    let accepted = crate::block_acceptance::accept_block(
+        block,
+        crate::block_acceptance::BlockOrigin::Unrequested,
+        node.chain_state(),
+        node.mempool(),
+        node.wallet_manager(),
+    )
+    .await
+    .map_err(|e| JsonRpcError {
+        code: -25,
+        message: format!("Failed to add block: {}", e),
+        data: None,
+    })?;
 
     // W2-07: Do NOT broadcast or report accepted when the block was a duplicate,
     // lower-work side branch, or rejected reorg (return BIP-22 rejection string).
-    if !accepted {
+    let Some(block) = accepted else {
         return Ok(Value::String("duplicate-or-inconclusive".to_string()));
-    }
+    };
 
-    // Evict confirmed transactions from mempool
-    let mempool = node.mempool();
-    for tx in block.transactions() {
-        mempool.remove_transaction(&tx.hash());
-    }
-
-    // Scan block for wallet transactions if embedded wallet is enabled
-    if let Some(wallet_manager) = node.wallet_manager() {
-        if let Ok(wallet) = wallet_manager.write() {
-            if let Err(e) = wallet.scan_block(&block) {
-                tracing::warn!("Failed to scan block for wallet: {}", e);
-            }
-        }
-    }
-    
-    // Store block in database
-    node.storage().insert_block(&block)
-        .map_err(|e| JsonRpcError {
-            code: -1,
-            message: format!("Failed to store block: {}", e),
-            data: None,
-        })?;
-    
     // Broadcast block to P2P network
     let block_hash = block.hash();
     tracing::info!("Broadcasting block {} to network", hex::encode(&block_hash[..8]));
@@ -1561,62 +1572,27 @@ async fn generate_blocks(
             hex::encode(&block_hash[..8])
         );
 
-        // Add block to chain state.
-        // Use spawn_blocking so the std::sync::RwLock write guard is never held
-        // across the .await inside add_block on the async actix worker thread
-        // (mirrors the discipline in node.rs / network/mod.rs).
-        let chain_state = node.chain_state();
-        let block_for_add = mined_block.clone();
-        // The guard is intentionally held across the await inside a dedicated
-        // spawn_blocking thread, so it cannot stall an actix worker's executor.
-        let add_result = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                match chain_state.write() {
-                    Ok(mut chain) => chain.add_block_checked(&block_for_add).await,
-                    Err(e) => Err(crate::storage::StorageError::DatabaseError(format!(
-                        "Chain state lock poisoned: {}",
-                        e
-                    ))),
-                }
-            })
-        })
-        .await;
-        let became_active = add_result
-            .map_err(|e| JsonRpcError {
-                code: -1,
-                message: format!("Block processing task failed: {}", e),
-                data: None,
-            })?
-            .map_err(|e| JsonRpcError {
+        let accepted = crate::block_acceptance::accept_block(
+            mined_block,
+            crate::block_acceptance::BlockOrigin::Unrequested,
+            node.chain_state(),
+            node.mempool(),
+            node.wallet_manager(),
+        )
+        .await
+        .map_err(|e| JsonRpcError {
+            code: -25,
+            message: format!("Failed to add block to chain: {}", e),
+            data: None,
+        })?;
+        let Some(mined_block) = accepted else {
+            return Err(JsonRpcError {
                 code: -25,
-                message: format!("Failed to add block to chain: {}", e),
-                data: None,
-            })?;
-
-        if became_active {
-            // Evict confirmed transactions from mempool
-            let mempool = node.mempool();
-            for tx in mined_block.transactions() {
-                mempool.remove_transaction(&tx.hash());
-            }
-
-            // Scan block for wallet transactions if embedded wallet is enabled
-            if let Some(wallet_manager) = node.wallet_manager() {
-                if let Ok(wallet) = wallet_manager.write() {
-                    if let Err(e) = wallet.scan_block(&mined_block) {
-                        tracing::warn!("Failed to scan block for wallet: {}", e);
-                    }
-                }
-            }
-        }
-
-        // Store block in database
-        node.storage().insert_block(&mined_block)
-            .map_err(|e| JsonRpcError {
-                code: -1,
-                message: format!("Failed to store block: {}", e),
-                data: None,
-            })?;
+                message: "Another block was added first, so the mined block is not on the active chain"
+                    .to_string(),
+                data: Some(json!({ "generated": block_hashes })),
+            });
+        };
 
         // Broadcast block to network
         tracing::info!("Broadcasting mined block {} to network", hex::encode(&block_hash[..8]));
@@ -2538,7 +2514,17 @@ fn send_to_address_internal(
         ..Default::default()
     };
 
-    let mut builder = TransactionBuilder::new(wallet.keystore(), builder_config);
+    let network = node
+        .chain_state()
+        .read()
+        .map_err(|_| JsonRpcError {
+            code: ErrorCode::InternalError as i32,
+            message: "Chain state lock unavailable".to_string(),
+            data: None,
+        })?
+        .chain_params()
+        .network;
+    let mut builder = TransactionBuilder::new(wallet.keystore(), network, builder_config);
 
     // Add output to recipient
     builder.add_output(recipient_address, amount_attonovas)
@@ -2605,7 +2591,7 @@ fn send_to_address_internal(
 }
 
 /// Derive canonical Bech32m HRP (`nova`, `tnova`, `rnova`) from the node's configured chain ID.
-fn network_hrp(node: &Arc<ApiFacade>) -> &'static str {
+pub(crate) fn network_hrp(node: &Arc<ApiFacade>) -> &'static str {
     let chain_id = node
         .config()
         .read()
@@ -3264,6 +3250,405 @@ mod send_raw_transaction_tests {
         let result = send_raw_transaction(Value::Null, facade).await;
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidParams as i32);
+    }
+}
+
+/// Block-submission regressions shared by JSON-RPC `submitblock` and REST
+/// `POST /api/v1/mining/submit`.
+#[cfg(test)]
+mod submit_block_security_tests {
+    use super::*;
+    use crate::api::routes::mining::submit_block as rest_submit_block;
+    use crate::api::types::SubmitBlockRequest;
+    use crate::config::NodeConfig;
+    use crate::node::Node;
+    use supernova_core::types::block::{Block, BlockHeader};
+    use supernova_core::types::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+    async fn regtest_facade() -> web::Data<Arc<ApiFacade>> {
+        let node = regtest_node().await;
+        web::Data::new(Arc::new(ApiFacade::new(&node).expect("facade")))
+    }
+
+    async fn regtest_node() -> Node {
+        let mut config = NodeConfig::default();
+        config.node.chain_id = "regtest".to_string();
+        // Config validation rejects port 0, so reserve a free loopback port instead;
+        // this keeps parallel tests from colliding on the default P2P port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        config.network.listen_addr = format!("/ip4/127.0.0.1/tcp/{port}");
+        config.network.enable_mdns = false;
+        config.network.max_peers = config
+            .network
+            .max_peers
+            .max(config.network.max_inbound_connections)
+            .max(config.network.max_outbound_connections);
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        config.storage.db_path = temp_dir.path().join("data");
+        let node = Node::new(config).await.expect("regtest node");
+        std::mem::forget(temp_dir);
+        node
+    }
+
+    /// Mine a coinbase-only block on the facade's current tip. `tag` makes the
+    /// coinbase (and therefore the block hash) unique.
+    fn mine_on_tip(facade: &ApiFacade, tag: u64) -> Block {
+        let chain_arc = facade.chain_state();
+        let chain = chain_arc.read().expect("chain lock");
+        let parent = chain
+            .get_block(&chain.get_best_block_hash())
+            .expect("tip block");
+        let next_height = chain.get_height() + 1;
+        let mut cb_script = supernova_core::types::coinbase::encode_height(next_height);
+        cb_script.extend_from_slice(&tag.to_le_bytes());
+        let coinbase = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(cb_script)],
+            vec![TransactionOutput::new(5_000_000_000, vec![0x11; 34])],
+            0,
+        );
+        let mut block = Block::new(
+            BlockHeader::new(
+                1,
+                parent.hash(),
+                [0u8; 32],
+                parent.timestamp() + 30,
+                chain.get_difficulty_target(),
+                0,
+            ),
+            vec![coinbase],
+        );
+        block.set_height(chain.get_height() + 1);
+        block.header.merkle_root = block.calculate_merkle_root();
+        while !block.header.meets_target() {
+            block.header.nonce += 1;
+        }
+        block
+    }
+
+    fn block_hex(block: &Block) -> String {
+        hex::encode(bincode::serialize(block).expect("serialize block"))
+    }
+
+    /// Resubmitting a block the node already has must never count against it.
+    #[actix_web::test]
+    async fn resubmitting_genesis_does_not_block_the_chain() {
+        let facade = regtest_facade().await;
+        let genesis = {
+            let chain = facade.chain_state();
+            let chain = chain.read().expect("chain lock");
+            chain.get_block(&chain.get_best_block_hash()).expect("genesis")
+        };
+        for _ in 0..4 {
+            let _ = submit_block(json!([block_hex(&genesis)]), facade.clone()).await;
+        }
+        let block = mine_on_tip(&facade, 5);
+        submit_block(json!([block_hex(&block)]), facade.clone()).await.expect("submit");
+        assert_eq!(facade.storage().get_height().expect("height"), 1);
+    }
+
+    /// A chain backup is something operators share; it must not carry their keys.
+    #[actix_web::test]
+    async fn backup_holds_keys_only_on_request() {
+        let facade = regtest_facade().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        facade.config().write().expect("config").backup.backup_dir = dir.path().join("backups");
+        let files = |root: String| {
+            let mut found = Vec::new();
+            let mut pending = vec![std::path::PathBuf::from(root)];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(dir).expect("read dir") {
+                    let entry = entry.expect("entry");
+                    found.push(entry.file_name().to_string_lossy().into_owned());
+                    if entry.file_type().expect("type").is_dir() {
+                        pending.push(entry.path());
+                    }
+                }
+            }
+            found
+        };
+        std::fs::write(facade.storage().path().join("peer_id.key"), b"secret").expect("key");
+        let chain_only = facade.create_backup(None, false, false).await.expect("backup");
+        let chain_only = files(chain_only.file_path);
+        assert!(!chain_only.iter().any(|f| f == "wallet" || f == "peer_id.key"), "{chain_only:?}");
+        let full = files(facade.create_backup(None, true, false).await.expect("backup").file_path);
+        assert!(full.iter().any(|f| f == "wallet") && full.iter().any(|f| f == "peer_id.key"));
+    }
+
+    /// Settings that decide which chain, which files and which keys the node uses can only
+    /// change with a restart.
+    #[actix_web::test]
+    async fn api_cannot_change_identity_or_paths() {
+        let facade = regtest_facade().await;
+        let current = facade.get_config().expect("config");
+        facade.update_config(current.clone()).expect("unchanged config");
+        for (section, field, value) in [
+            ("node", "chain_id", json!("supernova-mainnet")),
+            ("storage", "db_path", json!("/tmp/supernova-elsewhere")),
+            ("backup", "backup_dir", json!("/tmp/supernova-elsewhere")),
+            ("api", "enable_auth", json!(false)),
+            ("checkpoint", "data_dir", json!("/tmp/supernova-elsewhere")),
+            ("network", "key_path", json!("/tmp/supernova-elsewhere")),
+        ] {
+            let mut changed = current.clone();
+            assert!(changed[section].get(field).is_some(), "no setting {section}.{field}");
+            changed[section][field] = value;
+            assert!(facade.update_config(changed).is_err(), "{section}.{field} was changed");
+        }
+    }
+
+    /// `Node` offers the same functions as the facade. They used to be separate copies, of
+    /// which only the facade's checked anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_and_facade_apply_the_same_checks() {
+        let node = regtest_node().await;
+        let backups = tempfile::tempdir().expect("temp dir");
+        {
+            let config = node.config();
+            let mut config = config.write().expect("config");
+            config.backup.backup_dir = backups.path().to_path_buf();
+            config.api.api_keys = Some(vec!["k".repeat(40)]);
+        }
+        let current = node.get_config().expect("config");
+        let mut changed = current.clone();
+        changed["node"]["chain_id"] = json!("supernova-mainnet");
+        assert!(node.update_config(changed).is_err(), "network was changed");
+        node.update_config(current).expect("unchanged config");
+        let keys = node.config().read().expect("config").api.api_keys.clone();
+        assert_eq!(keys, Some(vec!["k".repeat(40)]), "API keys were lost");
+
+        assert!(node.create_backup(Some("../elsewhere"), true, false).await.is_err());
+        node.create_backup(None, false, false).await.expect("backup");
+        let listed = node.get_backup_info().expect("list");
+        assert_eq!(listed.len(), 1);
+        let copy = std::fs::read_dir(backups.path()).unwrap().next().unwrap().unwrap().path();
+        assert!(!copy.join("wallet").exists(), "keys copied although not asked for");
+    }
+
+    /// The probes run every few seconds, so waiting for a long reorg would tie up all workers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readiness_does_not_wait_for_the_chain() {
+        use crate::api::routes::health::readiness;
+        use actix_web::Responder;
+        let facade = regtest_facade().await;
+        let chain = facade.chain_state();
+        let (locked_tx, locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let reorg = std::thread::spawn(move || {
+            let _guard = chain.write().expect("chain");
+            locked_tx.send(()).expect("send");
+            let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+        });
+        locked.recv().expect("locked");
+        let started = std::time::Instant::now();
+        let request = actix_web::test::TestRequest::default().to_http_request();
+        let response = readiness(facade.clone()).await.respond_to(&request);
+        let took = started.elapsed();
+        release.send(()).expect("release");
+        reorg.join().expect("join");
+        assert!(took < std::time::Duration::from_secs(10), "waited {took:?}");
+        let body = actix_web::body::to_bytes(response.into_body()).await.ok().expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["checks"]["database"]["healthy"], true);
+        assert_eq!(body["checks"]["synced"]["healthy"], true);
+
+        // One percent behind is fine, more is not.
+        for (behind, healthy) in [(9, true), (500, false)] {
+            facade.network().sync_status().set(1_000, behind);
+            let response = readiness(facade.clone()).await.respond_to(&request);
+            let body = actix_web::body::to_bytes(response.into_body()).await.ok().expect("body");
+            let body: Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(body["checks"]["synced"]["healthy"], healthy, "{behind} blocks behind");
+        }
+    }
+
+    /// `generate` must not report or broadcast a block that lost the race for its height.
+    #[cfg(feature = "testnet")]
+    #[actix_web::test]
+    async fn generate_reports_a_lost_race() {
+        let facade = regtest_facade().await;
+        let rival = mine_on_tip(&facade, 7);
+        let chain = facade.chain_state();
+        let turn = chain.read().expect("chain").acceptance_lock();
+        let idle = Arc::strong_count(&turn);
+        let guard = turn.lock().expect("turn");
+        let mut task = actix_web::rt::spawn(generate_blocks(json!([1]), facade.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while Arc::strong_count(&turn) == idle {
+            assert!(!task.is_finished(), "did not wait for its turn: {:?}", (&mut task).await);
+            assert!(std::time::Instant::now() < deadline, "nothing was mined");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(chain.write().expect("chain").add_block_checked(&rival).await.expect("rival"));
+        drop(guard);
+        let error = task.await.expect("task").expect_err("reported a block that lost");
+        assert_eq!(error.code, -25);
+        assert_eq!(error.data, Some(json!({ "generated": [] })));
+        assert_eq!(chain.read().expect("chain").get_best_block_hash(), rival.hash());
+    }
+
+    /// The per-method limiter must not keep one entry per made-up method name.
+    #[actix_web::test]
+    async fn unknown_methods_do_not_grow_the_limiter() {
+        use crate::api::jsonrpc::handle_jsonrpc;
+        let facade = regtest_facade().await;
+        let limiter = web::Data::new(Arc::new(crate::api::rate_limiter::ApiRateLimiter::new()));
+        for i in 0..50 {
+            let request = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": format!("no-such-{i}"), "params": []}),
+            )
+            .expect("request");
+            let _ = handle_jsonrpc(
+                actix_web::test::TestRequest::default().to_http_request(),
+                web::Json(request),
+                facade.clone(),
+                limiter.clone(),
+            )
+            .await;
+        }
+        assert!(limiter.get_stats().active_endpoint_limits <= 1);
+    }
+
+    #[actix_web::test]
+    async fn absurd_retention_does_not_break_environmental_data() {
+        let facade = regtest_facade().await;
+        let monitor = facade.environmental();
+        let mut settings = monitor.get_settings().expect("settings");
+        settings.data_retention_days = u64::MAX;
+        assert!(monitor.update_settings(settings).is_err());
+        let usage = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            monitor.get_energy_usage(3600, true).map(|_| ())
+        }));
+        assert!(matches!(usage, Ok(Ok(()))), "energy usage failed after the update");
+    }
+
+    /// `METHODS` must stay in step with `dispatch`.
+    #[test]
+    fn method_list_matches_dispatch() {
+        let source = include_str!("handlers.rs");
+        let start = source.find("    match method {").expect("dispatch");
+        let arms = &source[start..start + source[start..].find("// Method not found").expect("end")];
+        let mut dispatched: Vec<_> = arms
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('"')?.split_once("\" =>").map(|(m, _)| m))
+            .collect();
+        let mut listed = METHODS.to_vec();
+        dispatched.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(dispatched, listed);
+    }
+
+    #[cfg(feature = "testnet")]
+    #[actix_web::test]
+    async fn test_helpers_are_unavailable_on_mainnet() {
+        let facade = regtest_facade().await;
+        facade.config().write().expect("config").node.chain_id = "supernova-mainnet".to_string();
+        for method in ["generate", "addtestutxo", "bootstraptestnetgreenquorum", "requestfaucet"] {
+            let err = dispatch(method, json!([]), facade.clone()).await.expect_err(method);
+            assert_eq!(err.code, ErrorCode::MethodNotFound as i32, "{method}: {}", err.message);
+        }
+    }
+
+    /// Wallets check the amounts of their coins against the transactions that created them,
+    /// and exchanges look up deposits, so mined transactions must be found.
+    #[actix_web::test]
+    async fn mined_transaction_with_an_unspent_output_is_found() {
+        let facade = regtest_facade().await;
+        let block = mine_on_tip(&facade, 77);
+        submit_block(json!([block_hex(&block)]), facade.clone()).await.expect("submit");
+        let txid = hex::encode(block.transactions()[0].hash());
+
+        let raw = get_raw_transaction_rpc(json!([txid]), facade.clone()).await.expect("raw");
+        let raw = hex::decode(raw.as_str().expect("hex")).expect("hex");
+        let tx: Transaction = bincode::deserialize(&raw).expect("transaction");
+        assert_eq!(hex::encode(tx.hash()), txid);
+
+        let info = get_transaction_rpc(json!([txid]), facade.clone()).await.expect("info");
+        assert_eq!(info["confirmations"], json!(1));
+        assert!(get_raw_transaction_rpc(json!(["00".repeat(32)]), facade).await.is_err());
+    }
+
+    async fn rest_submit(facade: &web::Data<Arc<ApiFacade>>, block: &Block) -> bool {
+        rest_submit_block(
+            web::Json(SubmitBlockRequest {
+                block_data: block_hex(block),
+            }),
+            facade.clone(),
+        )
+        .await
+        .map(|r| r.accepted)
+        .unwrap_or(false)
+    }
+
+    /// The header `height` is excluded from the block hash, so the
+    /// submitter controls it for free. The chain derives the real height from the
+    /// parent; the submission handlers must never persist the claimed one, or every
+    /// child block derives a wrong height (subsidy era, retarget boundary, tip).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn submitted_wire_height_is_never_persisted() {
+        let facade = regtest_facade().await;
+
+        let mut via_rpc = mine_on_tip(&facade, 1);
+        via_rpc.set_height(777_777);
+        let accepted = submit_block(json!([block_hex(&via_rpc)]), facade.clone())
+            .await
+            .expect("submitblock");
+        assert_eq!(accepted, Value::Null, "valid block must be accepted");
+        let stored = facade
+            .storage()
+            .persisted_block_for_test(&via_rpc.hash())
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.height(), 1, "JSON-RPC persisted an attacker-chosen height");
+
+        let mut via_rest = mine_on_tip(&facade, 2);
+        via_rest.set_height(888_888);
+        assert!(rest_submit(&facade, &via_rest).await);
+        let stored = facade
+            .storage()
+            .persisted_block_for_test(&via_rest.hash())
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.height(), 2, "REST persisted an attacker-chosen height");
+
+        // Re-submitting an already-known block must not rewrite history either.
+        via_rpc.set_height(0);
+        let _ = rest_submit(&facade, &via_rpc).await;
+        let stored = facade
+            .storage()
+            .persisted_block_for_test(&via_rpc.hash())
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.height(), 1, "duplicate submission rewrote a stored block");
+    }
+
+    /// A body that does not match its header says nothing about the
+    /// header. Submitting an honest header with a corrupted body must not blacklist
+    /// the honest block, whose hash is identical.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mutated_body_cannot_blacklist_honest_block() {
+        let facade = regtest_facade().await;
+        let honest = mine_on_tip(&facade, 3);
+
+        let mut mutated = honest.clone();
+        mutated.transactions[0] = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(b"mutated".to_vec())],
+            vec![TransactionOutput::new(5_000_000_000, vec![0x22; 34])],
+            0,
+        );
+        assert_eq!(mutated.hash(), honest.hash(), "same header, same hash");
+        for _ in 0..5 {
+            assert!(!rest_submit(&facade, &mutated).await);
+        }
+
+        assert!(
+            rest_submit(&facade, &honest).await,
+            "honest block was blacklisted by a mutated copy sharing its header"
+        );
     }
 }
 

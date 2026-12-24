@@ -12,6 +12,9 @@
 \*     - UtxoIndex::add_utxo()        -> AddConfirmedUtxo
 \*     - UtxoIndex::confirm_pending() -> ConfirmPendingUtxo
 \*     - UtxoIndex::mark_spent()      -> MarkUtxoSpent
+\*     - UtxoIndex::replace_all()     -> Init of the outpoint, then AddConfirmedUtxo if the
+\*       node's UTXO set holds it. Used at boot, on rescan and after a reorg: the index is
+\*       rebuilt from the chain, so SpentIsTerminal holds between two rebuilds.
 \*
 \* Promises:
 \*   1. NoAuthBypassReinit:  A Locked/Initialized keystore is NEVER unlocked by re-initializing.

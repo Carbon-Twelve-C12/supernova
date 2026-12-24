@@ -45,8 +45,6 @@ pub enum InvalidationReason {
     InvalidStructure(String),
     /// Checkpoint violation
     CheckpointViolation,
-    /// Fork too deep
-    ForkTooDeep,
     /// Parent block invalid
     ParentInvalid,
     /// Unknown reason
@@ -131,7 +129,7 @@ pub struct InvalidBlockTracker {
     /// Set of permanently invalid blocks (for fast lookup)
     permanent_invalid: Arc<RwLock<HashSet<[u8; 32]>>>,
     /// Map from parent hash to child hashes (for descendant tracking)
-    parent_to_children: Arc<RwLock<HashMap<[u8; 32], Vec<[u8; 32]>>>>,
+    parent_to_children: Arc<RwLock<HashMap<[u8; 32], HashSet<[u8; 32]>>>>,
 }
 
 impl InvalidBlockTracker {
@@ -153,6 +151,28 @@ impl InvalidBlockTracker {
         parent_hash: Option<[u8; 32]>,
         height: Option<u64>,
     ) -> Result<(), InvalidationError> {
+        self.mark(block_hash, reason, parent_hash, height, self.config.max_attempts)
+    }
+
+    /// Mark a block as invalid for good, without waiting for repeated failures. For verdicts
+    /// that depend only on the block and its ancestors.
+    pub fn mark_permanently_invalid(
+        &self,
+        block_hash: [u8; 32],
+        reason: InvalidationReason,
+        parent_hash: Option<[u8; 32]>,
+    ) -> Result<(), InvalidationError> {
+        self.mark(block_hash, reason, parent_hash, None, 1)
+    }
+
+    fn mark(
+        &self,
+        block_hash: [u8; 32],
+        reason: InvalidationReason,
+        parent_hash: Option<[u8; 32]>,
+        height: Option<u64>,
+        attempts_allowed: u32,
+    ) -> Result<(), InvalidationError> {
         // Scope write guards before calling `mark_descendants_invalid` or
         // `cleanup_old_entries`; std::sync::RwLock is non-reentrant and holding
         // write locks across those calls self-deadlocks the node.
@@ -169,7 +189,8 @@ impl InvalidBlockTracker {
             // Check if already tracked
             let existing = invalid_blocks.get(&block_hash);
             let attempt_count = existing.map(|b| b.attempt_count + 1).unwrap_or(1);
-            let permanent = attempt_count >= self.config.max_attempts;
+            let permanent =
+                attempt_count >= attempts_allowed || existing.is_some_and(|b| b.permanent);
 
             let invalid_block = InvalidBlock {
                 block_hash,
@@ -195,8 +216,8 @@ impl InvalidBlockTracker {
                     .map_err(|_| InvalidationError::LockPoisoned)?;
                 parent_map
                     .entry(parent)
-                    .or_insert_with(Vec::new)
-                    .push(block_hash);
+                    .or_default()
+                    .insert(block_hash);
             }
 
             invalid_blocks.len() > self.config.max_tracked_blocks
@@ -250,12 +271,16 @@ impl InvalidBlockTracker {
         parent_hash: [u8; 32],
         reason: &InvalidationReason,
     ) -> Result<(), InvalidationError> {
-        let parent_to_children = self
+        // Copy the children out so this lock is not held while taking the others:
+        // `mark_invalid` acquires them in the opposite order.
+        let children = self
             .parent_to_children
             .read()
-            .map_err(|_| InvalidationError::LockPoisoned)?;
+            .map_err(|_| InvalidationError::LockPoisoned)?
+            .get(&parent_hash)
+            .cloned();
 
-        if let Some(children) = parent_to_children.get(&parent_hash) {
+        if let Some(children) = children {
             let mut invalid_blocks = self
                 .invalid_blocks
                 .write()
@@ -265,7 +290,7 @@ impl InvalidBlockTracker {
                 .write()
                 .map_err(|_| InvalidationError::LockPoisoned)?;
 
-            for &child_hash in children {
+            for child_hash in children {
                 // Only mark if not already marked
                 if !invalid_blocks.contains_key(&child_hash) {
                     let invalid_block = InvalidBlock {
@@ -297,38 +322,41 @@ impl InvalidBlockTracker {
             .permanent_invalid
             .write()
             .map_err(|_| InvalidationError::LockPoisoned)?;
+        let mut parent_to_children = self
+            .parent_to_children
+            .write()
+            .map_err(|_| InvalidationError::LockPoisoned)?;
         let now = Utc::now();
 
-        // Remove temporary invalidations older than timeout
+        // Expired temporary entries go first, then the oldest of the rest. Trim to 90%
+        // of the limit so a flood does not trigger a full sort for every new entry.
         let timeout = chrono::Duration::seconds(self.config.temporary_timeout_seconds as i64);
-        let mut to_remove = Vec::new();
+        let max = self.config.max_tracked_blocks;
+        let target = max - max / 10;
+        let mut entries: Vec<(bool, DateTime<Utc>, [u8; 32])> = invalid_blocks
+            .iter()
+            .map(|(hash, block)| {
+                let expired = !block.permanent
+                    && now.signed_duration_since(block.invalidated_at) > timeout;
+                (!expired, block.invalidated_at, *hash)
+            })
+            .collect();
+        entries.sort_unstable();
+        let excess = entries.len().saturating_sub(target);
 
-        for (hash, block) in invalid_blocks.iter() {
-            if !block.permanent {
-                let age = now.signed_duration_since(block.invalidated_at);
-                if age > timeout {
-                    to_remove.push(*hash);
-                }
+        for (index, (live, _, hash)) in entries.iter().enumerate() {
+            if *live && index >= excess {
+                break;
             }
-        }
-
-        for hash in &to_remove {
-            invalid_blocks.remove(hash);
-        }
-
-        // If still over limit, remove oldest permanent entries
-        if invalid_blocks.len() > self.config.max_tracked_blocks {
-            let mut entries: Vec<([u8; 32], DateTime<Utc>)> = invalid_blocks
-                .iter()
-                .map(|(hash, block)| (*hash, block.invalidated_at))
-                .collect();
-            
-            entries.sort_by_key(|(_, time)| *time);
-            
-            let to_remove_count = invalid_blocks.len() - self.config.max_tracked_blocks;
-            for (hash, _) in entries.iter().take(to_remove_count) {
-                invalid_blocks.remove(hash);
-                permanent_invalid.remove(hash);
+            permanent_invalid.remove(hash);
+            // Links exist only for tracked blocks, so this map stays bounded too.
+            if let Some(parent) = invalid_blocks.remove(hash).and_then(|b| b.parent_hash) {
+                if let Some(children) = parent_to_children.get_mut(&parent) {
+                    children.remove(hash);
+                    if children.is_empty() {
+                        parent_to_children.remove(&parent);
+                    }
+                }
             }
         }
 
@@ -372,8 +400,20 @@ impl InvalidBlockTracker {
             .write()
             .map_err(|_| InvalidationError::LockPoisoned)?;
 
-        invalid_blocks.remove(block_hash);
+        let mut parent_to_children = self
+            .parent_to_children
+            .write()
+            .map_err(|_| InvalidationError::LockPoisoned)?;
+
         permanent_invalid.remove(block_hash);
+        if let Some(parent) = invalid_blocks.remove(block_hash).and_then(|b| b.parent_hash) {
+            if let Some(children) = parent_to_children.get_mut(&parent) {
+                children.remove(block_hash);
+                if children.is_empty() {
+                    parent_to_children.remove(&parent);
+                }
+            }
+        }
 
         Ok(())
     }
@@ -418,6 +458,40 @@ pub struct InvalidationStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One invalid header costs an attacker about one hash, so every
+    /// map keyed by remote blocks must respect `max_tracked_blocks`.
+    #[test]
+    fn tracker_memory_is_bounded_under_flood() {
+        let tracker = InvalidBlockTracker::new(InvalidBlockTrackerConfig {
+            max_tracked_blocks: 100,
+            ..InvalidBlockTrackerConfig::default()
+        });
+        let parent = [0xAA; 32];
+        for i in 0..5_000u32 {
+            let mut hash = [0u8; 32];
+            hash[..4].copy_from_slice(&i.to_le_bytes());
+            tracker
+                .mark_invalid(hash, InvalidationReason::InvalidProofOfWork, Some(parent), None)
+                .unwrap();
+        }
+        // Repeats of one block must not accumulate either.
+        for _ in 0..1_000 {
+            tracker
+                .mark_invalid([0xBB; 32], InvalidationReason::InvalidProofOfWork, Some(parent), None)
+                .unwrap();
+        }
+        assert!(tracker.invalid_blocks.read().unwrap().len() <= 100);
+        let links: usize = tracker
+            .parent_to_children
+            .read()
+            .unwrap()
+            .values()
+            .map(|children| children.len())
+            .sum();
+        assert!(links <= 100, "{} parent links retained", links);
+    }
+
 
     fn create_test_block() -> Block {
         use supernova_core::types::block::BlockHeader;
@@ -469,8 +543,8 @@ mod tests {
             let mut parent_map = tracker.parent_to_children.write().unwrap();
             parent_map
                 .entry(parent_hash)
-                .or_insert_with(Vec::new)
-                .push(child_hash);
+                .or_default()
+                .insert(child_hash);
         }
 
         // Mark parent as invalid

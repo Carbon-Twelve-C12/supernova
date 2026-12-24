@@ -37,8 +37,9 @@ fn test_signing_keypair() -> &'static supernova_core::crypto::quantum::QuantumKe
 
 /// Helper to create a signed test transaction with specific size
 fn create_test_transaction(id: u8, size_bytes: usize) -> Transaction {
+    use supernova_core::consensus::capabilities::NetworkProfile;
     use supernova_core::types::transaction::SignatureSchemeType;
-    let input = TransactionInput::new([id; 32], 0, vec![0; 64], 0);
+    let input = TransactionInput::new([id; 32], 0, vec![], 0);
     
     // Calculate how many bytes we need in output to reach desired size
     // Base tx overhead is ~200 bytes, so adjust output script size
@@ -47,7 +48,8 @@ fn create_test_transaction(id: u8, size_bytes: usize) -> Transaction {
     
     let mut tx = Transaction::new(1, vec![input], vec![output], 0);
     let kp = test_signing_keypair();
-    tx.sign(&kp.secret_key, &kp.public_key, SignatureSchemeType::Dilithium, 2)
+    let spent = [TransactionOutput::new(2000, vec![0u8; 34])];
+    tx.sign(NetworkProfile::Regtest, &spent, &kp.secret_key, &kp.public_key, SignatureSchemeType::Dilithium, 2)
         .expect("test tx signing");
     tx
 }

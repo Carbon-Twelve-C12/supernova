@@ -47,6 +47,10 @@ pub struct BlockTemplate {
     /// Block timestamp
     pub timestamp: u64,
     
+    /// Earliest timestamp consensus accepts for this block
+    #[serde(default)]
+    pub min_time: u64,
+
     /// Difficulty target (bits format)
     pub bits: u32,
     
@@ -85,6 +89,13 @@ impl BlockTemplate {
         // (0x1e0fffff) would reject.
         let difficulty_bits = chain.get_difficulty_target();
         let retarget_params = chain.retarget_params();
+        let network = chain.chain_params().network;
+        // The parent may be dated up to two hours ahead of our clock, and consensus ties the
+        // next timestamp to it. Using the clock alone would make every block mined from
+        // this template invalid until the clock caught up.
+        let min_time = chain
+            .next_block_min_time()
+            .map_err(|e| TemplateError::ChainStateError(e.to_string()))?;
         let db = Arc::clone(chain.get_db());
 
         drop(chain); // Release lock
@@ -93,7 +104,8 @@ impl BlockTemplate {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| TemplateError::ChainStateError(e.to_string()))?
-            .as_secs();
+            .as_secs()
+            .max(min_time);
 
         // Gather mempool transactions, rank by fee-per-weight descending, and
         // pack up to MAX_BLOCK_WEIGHT (16,000,000 WU) minus coinbase/header reserve.
@@ -119,138 +131,116 @@ impl BlockTemplate {
             lhs.cmp(&rhs)
         });
 
-        let mut selected_txs = Vec::new();
-        let mut spent_in_block: std::collections::HashSet<([u8; 32], u32)> =
-            std::collections::HashSet::new();
-        let mut cumulative_weight: u64 = 0;
-
-        for (tx, _estimated_fee, weight) in candidates {
-            // Skip any transaction conflicting with an input already selected in this block
-            if tx
-                .inputs()
-                .iter()
-                .any(|inp| spent_in_block.contains(&(inp.prev_tx_hash(), inp.prev_output_index())))
-            {
-                continue;
-            }
-            let next_weight = match cumulative_weight.checked_add(weight) {
-                Some(w) if w <= max_tx_weight => w,
-                _ => continue,
-            };
-            for inp in tx.inputs() {
-                spent_in_block.insert((inp.prev_tx_hash(), inp.prev_output_index()));
-            }
-            cumulative_weight = next_weight;
-            selected_txs.push(tx);
-        }
-
-        // Topologically sort selected transactions so intra-block parent transactions
-        // always precede children that spend their outputs (Kahn's algorithm, W3-03).
-        let selected_txs = {
-            let n = selected_txs.len();
-            let mut txid_to_idx: std::collections::HashMap<[u8; 32], usize> =
-                std::collections::HashMap::with_capacity(n);
-            for (idx, tx) in selected_txs.iter().enumerate() {
-                txid_to_idx.insert(tx.hash(), idx);
-            }
-            let mut in_degree = vec![0usize; n];
-            let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-            for (idx, tx) in selected_txs.iter().enumerate() {
-                let mut seen_parents = std::collections::HashSet::new();
-                for inp in tx.inputs() {
-                    if let Some(&parent_idx) = txid_to_idx.get(&inp.prev_tx_hash()) {
-                        if parent_idx != idx && seen_parents.insert(parent_idx) {
-                            children[parent_idx].push(idx);
-                            in_degree[idx] += 1;
-                        }
-                    }
-                }
-            }
-            let mut ready: std::collections::VecDeque<usize> = in_degree
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &deg)| if deg == 0 { Some(i) } else { None })
-                .collect();
-            let mut ordered_indices = Vec::with_capacity(n);
-            while let Some(u) = ready.pop_front() {
-                ordered_indices.push(u);
-                for &v in &children[u] {
-                    in_degree[v] = in_degree[v].saturating_sub(1);
-                    if in_degree[v] == 0 {
-                        ready.push_back(v);
-                    }
-                }
-            }
-            let mut slots: Vec<Option<Transaction>> = selected_txs.into_iter().map(Some).collect();
-            let mut ordered = Vec::with_capacity(ordered_indices.len());
-            for idx in ordered_indices {
-                if let Some(tx) = slots[idx].take() {
-                    ordered.push(tx);
-                }
-            }
-            ordered
-        };
-
-        // Compute exact consensus-matching UTXO fees (`sum(prevouts) - sum(outputs)`) AND
-        // re-validate full contextual authorization (`v0`-`v3` signatures, v3 timelocks,
-        // coinbase maturity, and reserved soft-fork policy) so miners NEVER mine a stale
-        // mempool tx that consensus would reject after a reorg (P0-6).
+        // Select and fully verify in one pass. Verifying only after selection would let
+        // transactions that can no longer be mined (stale after a block or reorg) use up the
+        // weight limit and leave the block empty.
+        //
+        // Fees are the consensus fees (`sum(prevouts) - sum(outputs)`), and authorization,
+        // timelocks, coinbase maturity and reserved soft-fork versions are all re-checked, so
+        // the template never contains a transaction that block validation would reject.
         let is_regtest = retarget_params
             == supernova_core::consensus::difficulty_retarget::RetargetParams::regtest();
         let coinbase_maturity: u64 = if is_regtest { 0 } else { 100 };
+        let candidate_ids: std::collections::HashSet<[u8; 32]> =
+            candidates.iter().map(|(tx, _, _)| tx.hash()).collect();
+        let mut selected_txs: Vec<Transaction> = Vec::new();
+        let mut spent_in_block: std::collections::HashSet<([u8; 32], u32)> =
+            std::collections::HashSet::new();
         let mut intra_block_utxos: std::collections::HashMap<
             ([u8; 32], u32),
             supernova_core::types::transaction::TransactionOutput,
         > = std::collections::HashMap::new();
-        let mut verified_txs = Vec::with_capacity(selected_txs.len());
+        let mut cumulative_weight: u64 = 0;
         let mut total_fees: u64 = 0;
 
-        for tx in selected_txs {
-            let get_prevout = |txid: &[u8; 32], vout: u32| {
-                if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
-                    return Some(out.clone());
+        // A child whose parent has not been selected yet waits for the next round, so parents
+        // always precede their children in the block.
+        let mut pending = candidates;
+        loop {
+            let selected_before = selected_txs.len();
+            let mut waiting = Vec::new();
+            for (tx, estimated_fee, weight) in pending {
+                // One entry that block validation rejects would make the whole template
+                // unmineable, so re-apply its context-free rules here even though mempool
+                // admission already does.
+                let mut own_inputs = std::collections::HashSet::with_capacity(tx.inputs().len());
+                if !tx.validate_basic()
+                    || !tx
+                        .inputs()
+                        .iter()
+                        .all(|inp| own_inputs.insert((inp.prev_tx_hash(), inp.prev_output_index())))
+                    || own_inputs.iter().any(|outpoint| spent_in_block.contains(outpoint))
+                {
+                    continue;
                 }
-                db.get_utxo(txid, vout).ok().flatten()
-            };
-            if tx.spends_reserved_soft_fork(&get_prevout) {
-                continue;
-            }
-            // Enforce coinbase maturity on non-regtest networks
-            let maturity_ok = tx.inputs().iter().all(|inp| {
-                match db.get_coinbase_height(&inp.prev_tx_hash()).ok().flatten() {
-                    Some(cb_h) => height.saturating_sub(cb_h) >= coinbase_maturity,
-                    None => true,
-                }
-            });
-            if !maturity_ok {
-                continue;
-            }
-            let get_prevout_with_height = |txid: &[u8; 32], vout: u32| {
-                if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
-                    return Some((out.clone(), Some(height)));
-                }
-                let out = db.get_utxo(txid, vout).ok().flatten()?;
-                let h = db.get_utxo_height(txid, vout).ok().flatten();
-                Some((out, h))
-            };
-            if tx
-                .verify_authorization_with_heights(height, get_prevout_with_height)
-                .is_err()
-            {
-                continue;
-            }
-            if let Some(fee) = tx.calculate_fee(&get_prevout) {
-                if let Some(next_fees) = total_fees.checked_add(fee) {
-                    total_fees = next_fees;
-                    let tx_hash = tx.hash();
-                    for (vout, out) in tx.outputs().iter().enumerate() {
-                        intra_block_utxos.insert((tx_hash, vout as u32), out.clone());
+                let next_weight = match cumulative_weight.checked_add(weight) {
+                    Some(w) if w <= max_tx_weight => w,
+                    _ => continue,
+                };
+                let get_prevout = |txid: &[u8; 32], vout: u32| {
+                    if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                        return Some(out.clone());
                     }
-                    verified_txs.push(tx);
+                    db.get_utxo(txid, vout).ok().flatten()
+                };
+                let missing_input = tx.inputs().iter().find(|inp| {
+                    get_prevout(&inp.prev_tx_hash(), inp.prev_output_index()).is_none()
+                });
+                if let Some(input) = missing_input {
+                    if candidate_ids.contains(&input.prev_tx_hash()) {
+                        waiting.push((tx, estimated_fee, weight));
+                    }
+                    continue;
                 }
+                if tx.spends_reserved_soft_fork(&get_prevout) {
+                    continue;
+                }
+                // Enforce coinbase maturity on non-regtest networks
+                let maturity_ok = tx.inputs().iter().all(|inp| {
+                    match db.get_coinbase_height(&inp.prev_tx_hash()) {
+                        Ok(Some(cb_h)) => height.saturating_sub(cb_h) >= coinbase_maturity,
+                        Ok(None) => true,
+                        Err(_) => false,
+                    }
+                });
+                if !maturity_ok {
+                    continue;
+                }
+                let get_prevout_with_height = |txid: &[u8; 32], vout: u32| {
+                    if let Some(out) = intra_block_utxos.get(&(*txid, vout)) {
+                        return Some((out.clone(), Some(height)));
+                    }
+                    let out = db.get_utxo(txid, vout).ok().flatten()?;
+                    let h = db.get_utxo_height(txid, vout).ok().flatten();
+                    Some((out, h))
+                };
+                if tx
+                    .verify_authorization_with_heights(network, height, get_prevout_with_height)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(next_fees) = tx
+                    .calculate_fee(&get_prevout)
+                    .and_then(|fee| total_fees.checked_add(fee))
+                else {
+                    continue;
+                };
+
+                total_fees = next_fees;
+                cumulative_weight = next_weight;
+                spent_in_block.extend(own_inputs);
+                let tx_hash = tx.hash();
+                for (vout, out) in tx.outputs().iter().enumerate() {
+                    intra_block_utxos.insert((tx_hash, vout as u32), out.clone());
+                }
+                selected_txs.push(tx);
             }
+            if waiting.is_empty() || selected_txs.len() == selected_before {
+                break;
+            }
+            pending = waiting;
         }
-        let selected_txs = verified_txs;
 
         // Build coinbase transaction (100% of block subsidy + real mempool fees to miner)
         let mut coinbase = build_coinbase_transaction(
@@ -260,31 +250,27 @@ impl BlockTemplate {
             treasury_address,
         ).map_err(|e| TemplateError::CoinbaseError(e.to_string()))?;
         
-        // Assemble all transactions (coinbase first) and attach BIP-141 SegWit witness
-        // commitment output whenever any selected transaction carries PQ signatures/witnesses.
+        // Assemble all transactions (coinbase first) and attach the BIP-141 witness commitment.
+        // It is always included, even when no transaction carries a witness: consensus accepts
+        // any coinbase witness in a block without a commitment, so a relayer could pad an
+        // empty block with megabytes of junk under the same hash.
         let mut all_transactions = vec![coinbase.clone()];
         all_transactions.extend(selected_txs);
 
-        let has_witness_txs = all_transactions
-            .iter()
-            .skip(1)
-            .any(|tx| tx.signature_data().is_some() || tx.has_witness());
-        if has_witness_txs {
-            let temp_block = Block::new_with_params(2, prev_hash, all_transactions.clone(), difficulty_bits);
-            let commitment_script = temp_block.witness_commitment_script(&[0u8; 32]);
-            let mut outputs = coinbase.outputs().to_vec();
-            outputs.push(supernova_core::types::transaction::TransactionOutput::new(
-                0,
-                commitment_script,
-            ));
-            coinbase = Transaction::new(
-                coinbase.version(),
-                coinbase.inputs().to_vec(),
-                outputs,
-                coinbase.lock_time(),
-            );
-            all_transactions[0] = coinbase.clone();
-        }
+        let temp_block =
+            Block::new_with_params(2, prev_hash, all_transactions.clone(), difficulty_bits);
+        let mut outputs = coinbase.outputs().to_vec();
+        outputs.push(supernova_core::types::transaction::TransactionOutput::new(
+            0,
+            temp_block.witness_commitment_script(&[0u8; 32]),
+        ));
+        coinbase = Transaction::new(
+            coinbase.version(),
+            coinbase.inputs().to_vec(),
+            outputs,
+            coinbase.lock_time(),
+        );
+        all_transactions[0] = coinbase.clone();
         
         // Calculate merkle root using the EXACT algorithm consensus validation
         // uses (supernova_core MerkleTree: SHA-256, re-hashed leaves, promote-odd).
@@ -306,6 +292,7 @@ impl BlockTemplate {
             previous_block_hash: prev_hash,
             merkle_root,
             timestamp,
+            min_time,
             bits: difficulty_bits,
             height,
             transactions: all_transactions,

@@ -1,5 +1,9 @@
-use crate::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
-use crate::crypto::signature::{SignatureError, SignatureType, SignatureVerifier};
+use crate::consensus::capabilities::NetworkProfile;
+use crate::crypto::domain_hash::{DomainHasher, DomainTag};
+use crate::crypto::quantum::{
+    QuantumKeyPair, QuantumParameters, QuantumScheme, SLH_DSA_256S_SIG_LEN,
+};
+use crate::crypto::signature::SignatureError;
 use crate::environmental::emissions::{Emissions, EmissionsError, EmissionsTracker};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,23 +275,16 @@ impl TransactionOutput {
     }
 }
 
-/// Key commitment used by output scripts: the first 32 bytes of
-/// `SHA3-512(public_key)`.
+/// Length of the unversioned output script (a bare key hash) that earlier versions used.
 ///
-/// This mirrors `wallet::quantum_wallet::address::Address::from_public_key`,
-/// so an output locked to an address can be matched against the public key that
-/// must sign to spend it. SHA3-512 is the project's Grover-resistant hash.
-pub(crate) fn pubkey_commitment(public_key: &[u8]) -> Vec<u8> {
-    use sha3::{Digest as _, Sha3_512};
-    let mut hasher = Sha3_512::new();
-    hasher.update(public_key);
-    hasher.finalize()[..32].to_vec()
-}
+/// It did not say which signature scheme or security level owns the coins, so consensus
+/// refuses to create such outputs and to spend them.
+pub const UNVERSIONED_SCRIPT_LEN: usize = 32;
 
 /// 4-byte magic prefix tagging a per-input post-quantum signature witness
 /// (`SNIG || bincode(TransactionSignatureData)`), enabling a single SegWit v2+
 /// transaction to spend UTXOs owned by arbitrarily many distinct keys/schemes
-/// (`v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA-256s, or 32-byte legacy).
+/// (`v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA-256s).
 pub const INPUT_SIG_WITNESS_MAGIC: [u8; 4] = *b"SNIG";
 
 /// Encode a per-input `TransactionSignatureData` into a tagged witness stack item.
@@ -329,6 +326,32 @@ pub fn decode_input_sig_witness(raw: &[u8]) -> Result<TransactionSignatureData, 
         .map_err(|e| TransactionError::InvalidSignature(format!("malformed per-input witness: {}", e)))
 }
 
+/// Parameters of the schemes that `verify_quantum_signature` checks, `None` for others.
+fn quantum_parameters(sig: &TransactionSignatureData) -> Option<QuantumParameters> {
+    let scheme = match sig.scheme {
+        SignatureSchemeType::Dilithium => QuantumScheme::Dilithium,
+        SignatureSchemeType::Falcon => QuantumScheme::Falcon,
+        SignatureSchemeType::SphincsPlus => QuantumScheme::SphincsPlus,
+        _ => return None,
+    };
+    Some(QuantumParameters { scheme, security_level: sig.security_level })
+}
+
+/// Whether a signature has a length that its scheme can produce.
+fn has_valid_signature_length(sig: &TransactionSignatureData) -> bool {
+    if sig.scheme == SignatureSchemeType::SlhDsaVault {
+        return sig.data.len() == SLH_DSA_256S_SIG_LEN;
+    }
+    let Some(Ok(expected)) = quantum_parameters(sig).map(|p| p.expected_signature_length()) else {
+        return false;
+    };
+    match sig.scheme {
+        // Falcon signatures vary in length and have only an upper bound.
+        SignatureSchemeType::Falcon => !sig.data.is_empty() && sig.data.len() <= expected,
+        _ => sig.data.len() == expected,
+    }
+}
+
 fn verify_sig_data_crypto(
     sig: &TransactionSignatureData,
     message: &[u8; 32],
@@ -337,15 +360,9 @@ fn verify_sig_data_crypto(
         SignatureSchemeType::Dilithium
         | SignatureSchemeType::Falcon
         | SignatureSchemeType::SphincsPlus => {
-            let scheme = match sig.scheme {
-                SignatureSchemeType::Dilithium => QuantumScheme::Dilithium,
-                SignatureSchemeType::Falcon => QuantumScheme::Falcon,
-                _ => QuantumScheme::SphincsPlus,
-            };
-            let params = QuantumParameters {
-                scheme,
-                security_level: sig.security_level,
-            };
+            let params = quantum_parameters(sig).ok_or_else(|| {
+                TransactionError::InvalidSignature("unsupported signature scheme".to_string())
+            })?;
             crate::crypto::quantum::verify_quantum_signature(
                 &sig.public_key,
                 message,
@@ -376,36 +393,19 @@ fn verify_sig_data_crypto(
     Ok(())
 }
 
-fn verify_prevout_binding(
-    input_idx: usize,
-    prevout: &TransactionOutput,
-    sig: &TransactionSignatureData,
-) -> Result<(), TransactionError> {
-    let commitment = pubkey_commitment(&sig.public_key);
-    if prevout.pub_key_script.len() == 32 {
-        if prevout.pub_key_script != commitment {
-            return Err(TransactionError::InvalidSignature(format!(
-                "input {} is not authorized by the signing key",
-                input_idx
-            )));
-        }
-        Ok(())
-    } else if let Ok(desc) =
-        crate::types::witness_program::OutputDescriptor::from_script_pubkey(&prevout.pub_key_script)
-    {
-        desc.verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
-            .map_err(|e| {
-                TransactionError::InvalidSignature(format!(
-                    "input {} failed versioned descriptor check: {}",
-                    input_idx, e
-                ))
-            })
-    } else {
-        Err(TransactionError::InvalidSignature(format!(
-            "input {} is not authorized by the signing key",
-            input_idx
-        )))
-    }
+/// How an input is authorized to spend its output.
+enum InputAuthorization {
+    /// `VaultSpendWitness` for a `v3` recovery vault.
+    Vault(crate::types::witness_program::VaultSpendWitness),
+    /// Its own `SNIG` signature.
+    PerInput(TransactionSignatureData),
+    /// The signature that covers the whole transaction.
+    TransactionLevel,
+    /// Reserved future soft-fork witness version (`v4..=v15`): consensus leaves the
+    /// witness stack unconstrained (no legacy `signature_data` required) so future
+    /// schemes (STARK proofs, multi-item witnesses, FN-DSA, covenants) deploy as true
+    /// soft forks; mempool/wallet relay policy still rejects them.
+    ReservedSoftFork,
 }
 
 impl Transaction {
@@ -560,168 +560,188 @@ impl Transaction {
         self.weight().to_vb()
     }
 
-    /// Canonical message digest that a transaction's signature commits to
-    /// (the "sighash").
+    /// The message that every signature in this transaction signs (the "sighash").
     ///
-    /// Distinct from [`Transaction::hash`] (the txid): it is computed over the
-    /// transaction with **all authorization material removed** —
-    /// `signature_data` cleared and every input's `signature_script` and witness
-    /// emptied — so the signer and the verifier hash exactly the same bytes. The
-    /// signature therefore commits to all inputs (outpoints + sequence), all
-    /// outputs (amount + script), the version and the locktime, but not to
-    /// itself.
+    /// It commits to the network, the version, the locktime, every input (outpoint and
+    /// sequence) together with the amount and script of the output it spends, and every
+    /// output. It leaves out all authorization data (`signature_data`, `signature_script`,
+    /// witnesses).
     ///
-    /// This MUST match the bytes the wallet signs (see
-    /// `wallet::quantum_wallet::transaction_builder::sign_transaction`).
-    pub fn signature_hash(&self) -> [u8; 32] {
-        let mut tx = self.clone();
-        tx.signature_data = None;
-        for input in tx.inputs.iter_mut() {
-            input.signature_script.clear();
-            input.witness.clear();
+    /// The network makes a signature worthless on every other Supernova network. The spent
+    /// amounts and scripts mean that an offline signer which was told a wrong amount, and so
+    /// shows a wrong fee, produces a signature that no node accepts.
+    ///
+    /// `spent_outputs` lists the output that each input spends, in input order.
+    ///
+    /// Encoding: [`DomainHasher`] with [`DomainTag::TxSighash`] over these parts:
+    /// network id string, version `u32`, locktime `u32`, input count `u64`, then per input
+    /// txid, output index `u32`, sequence `u32`, spent amount `u64`, spent script; then
+    /// output count `u64`, and per output amount `u64`, script. Integers are little endian.
+    /// The digest is the first 32 bytes.
+    pub fn signature_hash(
+        &self,
+        network: NetworkProfile,
+        spent_outputs: &[TransactionOutput],
+    ) -> Result<[u8; 32], TransactionError> {
+        if spent_outputs.len() != self.inputs.len() {
+            return Err(TransactionError::InvalidInput(format!(
+                "{} spent outputs given for {} inputs",
+                spent_outputs.len(),
+                self.inputs.len()
+            )));
         }
-        let serialized = bincode::serialize(&tx).unwrap_or_else(|e| {
-            error!(
-                "Transaction signature_hash bincode::serialize failed (unreachable): {}",
-                e
-            );
-            Vec::new()
-        });
-        let mut hasher = Sha256::new();
-        hasher.update(&serialized);
-        let result = hasher.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&result);
-        out
+        let mut hasher = DomainHasher::new(DomainTag::TxSighash);
+        hasher
+            .update_part(network.id_str().as_bytes())
+            .update_u32(self.version)
+            .update_u32(self.lock_time)
+            .update_u64(self.inputs.len() as u64);
+        for (input, spent) in self.inputs.iter().zip(spent_outputs) {
+            hasher
+                .update_part(&input.prev_tx_hash)
+                .update_u32(input.prev_output_index)
+                .update_u32(input.sequence)
+                .update_u64(spent.amount)
+                .update_part(&spent.pub_key_script);
+        }
+        hasher.update_u64(self.outputs.len() as u64);
+        for output in &self.outputs {
+            hasher
+                .update_u64(output.amount)
+                .update_part(&output.pub_key_script);
+        }
+        Ok(hasher.finalize_32())
     }
 
-    /// Verify that this transaction is cryptographically authorized to spend
-    /// every output it references. **Fail-closed**: any missing, malformed, or
-    /// unauthorized signature returns `Err`.
-    ///
-    /// For a non-coinbase transaction, authorization requires BOTH:
-    ///   1. a valid signature over [`Transaction::signature_hash`] under the
-    ///      public key embedded in `signature_data` (real post-quantum /
-    ///      classical verification), and
-    ///   2. that the embedded public key actually *owns* every spent output —
-    ///      i.e. each prevout's `pub_key_script` equals the key commitment
-    ///      `SHA3-512(public_key)[..32]` (the address `pubkey_hash`).
-    ///
-    /// Check (2) is essential: without it a signature made with the *attacker's
-    /// own* key would satisfy (1) while authorizing the spend of *anyone's*
-    /// UTXO. This is the defect tracked as audit Critical #1.
-    ///
-    /// `get_prevout` resolves the output an input spends. Coinbase transactions
-    /// have no spendable inputs and are accepted here (their issuance is checked
-    /// by consensus subsidy rules, not by signatures).
-    ///
-    /// NOTE: the current scheme carries a single transaction-level signature, so
-    /// every input must be owned by the same key. Multi-owner (per-input)
-    /// signing is tracked as follow-up work.
+    /// [`Transaction::verify_authorization_with_heights`] for callers without a block height.
+    /// Timelocked spends of `v3` vaults always fail here.
     pub fn verify_authorization(
         &self,
+        network: NetworkProfile,
         get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> Result<(), TransactionError> {
-        self.verify_authorization_at_height(0, get_prevout)
+        self.verify_authorization_at_height(network, 0, get_prevout)
     }
 
-    /// Height-aware consensus authorization supporting:
-    /// - Legacy 32-byte pubkey hash outputs,
-    /// - Versioned `v0` (ML-DSA-65), `v1` (ML-DSA-87), `v2` (SLH-DSA-256s Cold Vault),
-    ///   and `v4..v15` soft-fork outputs, AND
-    /// - **`v3` Timelocked Recovery Vaults** (`OP_VAULT`-style: per-input
-    ///   `VaultSpendWitness` in `input.witness()[0]`, allowing 0-delay SLH-DSA
-    ///   recovery sweeps OR timelocked hot-key spends once `current_height >= unlock_height`).
+    /// [`Transaction::verify_authorization_with_heights`] for callers that do not know when
+    /// the spent outputs were confirmed. Timelocked spends of `v3` vaults always fail here.
     pub fn verify_authorization_at_height(
         &self,
+        network: NetworkProfile,
         current_height: u64,
         get_prevout: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> Result<(), TransactionError> {
-        self.verify_authorization_with_heights(current_height, |txid, vout| {
+        self.verify_authorization_with_heights(network, current_height, |txid, vout| {
             get_prevout(txid, vout).map(|out| (out, None))
         })
     }
 
-    /// Authoritative consensus authorization that binds each spent UTXO to BOTH its
-    /// `TransactionOutput` script AND its UTXO-DB confirmation height (`Option<u64>`).
+    /// Consensus rule: verify that this transaction may spend every output it references.
+    /// **Fail-closed**: anything missing, malformed or unauthorized returns `Err`.
     ///
-    /// Node consensus MUST call this method (supplying `Some(utxo_confirm_height)`) so
-    /// `v3` Recovery Vault hot spends cannot forge `utxo_confirm_height` in the witness.
+    /// For each input, either the transaction-level signature, its own `SNIG` witness, or
+    /// (for `v3` vaults) its `VaultSpendWitness` must
+    ///   1. be a valid post-quantum signature over [`Transaction::signature_hash`], and
+    ///   2. use the key, scheme and level that the spent output's descriptor commits to.
+    ///
+    /// Authorization data that nothing uses is refused. It is outside the txid, so without
+    /// this rule anybody could make somebody else's transaction heavier and lower its fee rate.
+    ///
+    /// `get_prevout` returns the spent output and the height at which it was confirmed.
+    /// Without the height, timelocked spends of `v3` vaults fail, because the height in the
+    /// witness is only a claim. Coinbase transactions are accepted here: subsidy rules, not
+    /// signatures, limit them.
     pub fn verify_authorization_with_heights(
         &self,
+        network: NetworkProfile,
         current_height: u64,
         get_prevout: impl Fn(&[u8; 32], u32) -> Option<(TransactionOutput, Option<u64>)>,
     ) -> Result<(), TransactionError> {
+        use crate::types::witness_program::{OutputDescriptor, WitnessVersion};
         if self.is_coinbase() {
             return Ok(());
         }
+        self.check_no_signature_script()?;
 
-        // Prevent third-party txid malleability on SegWit v2+ witness-authorized txs:
-        // `signature_hash()` clears `signature_script` while `txid` (`strip_witness()`)
-        // retains it, so `signature_script` MUST be empty on all v2+ non-coinbase inputs.
-        if self.version >= 2
-            && (self.signature_data.is_some() || self.has_witness())
-            && self.inputs.iter().any(|i| !i.signature_script.is_empty())
-        {
-            return Err(TransactionError::InvalidInput(
-                "non-empty signature_script is forbidden on SegWit v2+ transactions (txid malleability guard)"
-                    .to_string(),
-            ));
-        }
-
-        let message = self.signature_hash();
-
-        // Authorize each input independently when it carries a per-input witness:
-        //  - `v3` Recovery Vault -> `VaultSpendWitness` (authoritative DB height required!)
-        //  - `SNIG`-tagged witness -> per-input `TransactionSignatureData` (multi-address PQ spends!)
-        //  - Otherwise -> falls back to transaction-level `self.signature_data` (compact single-key txs).
-        let mut tx_level_prevouts: Vec<(usize, TransactionOutput)> = Vec::new();
+        // Everything cheap comes first: which signature covers which input, and whether its
+        // key is the one the output commits to. Signatures are checked after that.
+        let mut spent_outputs = Vec::with_capacity(self.inputs.len());
+        let mut own_signatures = Vec::new();
+        let mut vault_spends = Vec::new();
+        let mut transaction_signature = None;
         for (i, input) in self.inputs.iter().enumerate() {
-            if input.witness.len() > 1 {
-                return Err(TransactionError::InvalidSignature(format!(
-                    "input {} carries {} witness stack items (at most 1 allowed)",
-                    i,
-                    input.witness.len()
-                )));
-            }
-            let (prevout, authoritative_confirm_height) =
+            let (prevout, confirm_height) =
                 get_prevout(&input.prev_tx_hash, input.prev_output_index).ok_or_else(|| {
                     TransactionError::InvalidInput(format!(
                         "previous output missing for input {}",
                         i
                     ))
                 })?;
-            let is_v3_vault = crate::types::witness_program::OutputDescriptor::from_script_pubkey(
-                &prevout.pub_key_script,
-            )
-            .map(|d| d.version == crate::types::witness_program::WitnessVersion::V3RecoveryVault)
-            .unwrap_or(false);
-
-            if is_v3_vault {
-                let raw_witness = input.witness.first().ok_or_else(|| {
-                    TransactionError::InvalidSignature(format!(
-                        "input {} spends a v3 Recovery Vault without a VaultSpendWitness",
-                        i
+            let descriptor = OutputDescriptor::from_script_pubkey(&prevout.pub_key_script)
+                .map_err(|e| {
+                    TransactionError::InvalidOutput(format!(
+                        "input {} spends an output that nobody can spend: {}",
+                        i, e
                     ))
                 })?;
-                let vault_witness =
-                    crate::types::witness_program::VaultSpendWitness::decode(raw_witness).map_err(
-                        |e| {
-                            TransactionError::InvalidSignature(format!(
-                                "input {} has malformed VaultSpendWitness: {}",
-                                i, e
-                            ))
-                        },
-                    )?;
-                let desc = crate::types::witness_program::OutputDescriptor::from_script_pubkey(
-                    &prevout.pub_key_script,
-                )
-                .map_err(|e| TransactionError::InvalidOutput(e.to_string()))?;
-                desc.verify_v3_vault_spend_authoritative(
+            let is_vault = descriptor.version == WitnessVersion::V3RecoveryVault;
+            let key_matches = |sig: &TransactionSignatureData| {
+                descriptor
+                    .verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
+                    .map_err(|e| {
+                        TransactionError::InvalidSignature(format!(
+                            "input {} is not authorized by the signing key: {}",
+                            i, e
+                        ))
+                    })
+            };
+            match Self::input_authorization(i, input, Some(descriptor.version))? {
+                InputAuthorization::ReservedSoftFork => {}
+                InputAuthorization::Vault(witness) if is_vault => {
+                    vault_spends.push((i, descriptor, witness, confirm_height));
+                }
+                InputAuthorization::PerInput(sig) if !is_vault => {
+                    key_matches(&sig)?;
+                    own_signatures.push(sig);
+                }
+                InputAuthorization::TransactionLevel if !is_vault => {
+                    let sig = self.signature_data.as_ref().ok_or_else(|| {
+                        TransactionError::InvalidSignature(
+                            "transaction carries no signature".to_string(),
+                        )
+                    })?;
+                    key_matches(sig)?;
+                    transaction_signature = Some(sig);
+                }
+                _ => {
+                    return Err(TransactionError::InvalidSignature(format!(
+                        "input {} carries the wrong kind of authorization for the output it spends",
+                        i
+                    )));
+                }
+            }
+            spent_outputs.push(prevout);
+        }
+        if self.signature_data.is_some() && transaction_signature.is_none() {
+            return Err(TransactionError::InvalidSignature(
+                "transaction-level signature is not used by any input".to_string(),
+            ));
+        }
+
+        let message = self.signature_hash(network, &spent_outputs)?;
+        if let Some(sig) = transaction_signature {
+            verify_sig_data_crypto(sig, &message)?;
+        }
+        for sig in &own_signatures {
+            verify_sig_data_crypto(sig, &message)?;
+        }
+        for (i, descriptor, witness, confirm_height) in &vault_spends {
+            descriptor
+                .verify_v3_vault_spend_authoritative(
                     &message,
-                    &vault_witness,
+                    witness,
                     current_height,
-                    authoritative_confirm_height,
+                    *confirm_height,
                 )
                 .map_err(|e| {
                     TransactionError::InvalidSignature(format!(
@@ -729,36 +749,99 @@ impl Transaction {
                         i, e
                     ))
                 })?;
-            } else if let Some(raw_witness) = input.witness.first() {
-                if raw_witness.len() >= 4 && raw_witness[..4] == INPUT_SIG_WITNESS_MAGIC {
-                    let input_sig = decode_input_sig_witness(raw_witness)?;
-                    verify_sig_data_crypto(&input_sig, &message)?;
-                    verify_prevout_binding(i, &prevout, &input_sig)?;
-                } else {
-                    tx_level_prevouts.push((i, prevout));
-                }
-            } else {
-                tx_level_prevouts.push((i, prevout));
-            }
         }
+        Ok(())
+    }
 
-        if tx_level_prevouts.is_empty() {
+    /// Read how `input` is authorized. `spent_version` is the version of the output it spends,
+    /// if known. For a reserved version (`v4..=v15`), consensus leaves the witness stack
+    /// unconstrained (arbitrary item count, arbitrary bytes, no legacy `signature_data` required)
+    /// so future schemes (multi-item Tapscript/P2MR, STARK aggregate proofs, FN-DSA) can deploy
+    /// as true soft forks without hitting legacy `SNIG` or 1-item witness caps.
+    fn input_authorization(
+        index: usize,
+        input: &TransactionInput,
+        spent_version: Option<crate::types::witness_program::WitnessVersion>,
+    ) -> Result<InputAuthorization, TransactionError> {
+        if spent_version.is_some_and(|v| v.is_reserved_soft_fork()) {
+            return Ok(InputAuthorization::ReservedSoftFork);
+        }
+        match input.witness.as_slice() {
+            [] => Ok(InputAuthorization::TransactionLevel),
+            [raw] if raw.starts_with(&INPUT_SIG_WITNESS_MAGIC) => {
+                decode_input_sig_witness(raw).map(InputAuthorization::PerInput)
+            }
+            [raw] => crate::types::witness_program::VaultSpendWitness::decode(raw)
+                .map(InputAuthorization::Vault)
+                .map_err(|e| {
+                    TransactionError::InvalidSignature(format!(
+                        "input {} has a malformed witness: {}",
+                        index, e
+                    ))
+                }),
+            items => Err(TransactionError::InvalidSignature(format!(
+                "input {} carries {} witness stack items (at most 1 allowed)",
+                index,
+                items.len()
+            ))),
+        }
+    }
+
+    /// `signature_script` has no use outside coinbases. Signatures do not cover it but the txid
+    /// does, so accepting it would let anybody change the txid and size of a transaction.
+    fn check_no_signature_script(&self) -> Result<(), TransactionError> {
+        if self.inputs.iter().any(|i| !i.signature_script.is_empty()) {
+            return Err(TransactionError::InvalidInput(
+                "signature_script must be empty: signatures belong in the witness".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that authorization data is present, well formed and complete, without knowing the
+    /// spent outputs. **This does not verify any signature**: that needs the amounts and
+    /// scripts of the spent outputs, see [`Transaction::verify_authorization_with_heights`].
+    ///
+    /// Relay policy only. It refuses witnesses of reserved versions, which consensus accepts.
+    pub fn check_authorization_format(&self) -> Result<(), TransactionError> {
+        if self.is_coinbase() {
             return Ok(());
         }
-
-        let sig = self.signature_data.as_ref().ok_or_else(|| {
-            TransactionError::InvalidSignature("transaction carries no signature".to_string())
-        })?;
-
-        // (1) Cryptographic verification over the canonical sighash.
-        verify_sig_data_crypto(sig, &message)?;
-
-        // (2) Bind the signing key to every remaining non-vault spent output (fail-closed).
-        for (i, prevout) in &tx_level_prevouts {
-            verify_prevout_binding(*i, prevout, sig)?;
+        if self.inputs.is_empty() {
+            return Err(TransactionError::InvalidSignature(
+                "transaction carries no inputs".to_string(),
+            ));
         }
-
-        Ok(())
+        self.check_no_signature_script()?;
+        let mut uses_transaction_signature = false;
+        let mut lengths_ok = self.signature_data.as_ref().map_or(true, has_valid_signature_length);
+        for (i, input) in self.inputs.iter().enumerate() {
+            match Self::input_authorization(i, input, None)? {
+                InputAuthorization::TransactionLevel => uses_transaction_signature = true,
+                InputAuthorization::PerInput(sig) => lengths_ok &= has_valid_signature_length(&sig),
+                InputAuthorization::Vault(_) => {}
+                InputAuthorization::ReservedSoftFork => {
+                    return Err(TransactionError::InvalidSignature(
+                        "reserved soft-fork witness version is non-standard in relay policy"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        if !lengths_ok {
+            return Err(TransactionError::InvalidSignature(
+                "signature has the wrong length for its scheme".to_string(),
+            ));
+        }
+        match (uses_transaction_signature, self.signature_data.is_some()) {
+            (true, false) => Err(TransactionError::InvalidSignature(
+                "transaction carries no signature".to_string(),
+            )),
+            (false, true) => Err(TransactionError::InvalidSignature(
+                "transaction-level signature is not used by any input".to_string(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Returns `true` if any input carries a well-formed `v3` Timelocked Recovery Vault
@@ -778,96 +861,6 @@ impl Transaction {
                 })
                 .unwrap_or(false)
         })
-    }
-
-    /// Verify **only** the cryptographic signature over the canonical sighash,
-    /// without binding the signing key to the outputs being spent.
-    ///
-    /// This is the standalone crypto portion of
-    /// [`Transaction::verify_authorization`] step (1). Unlike full
-    /// authorization it needs no UTXO / prevout access, so it is suitable for
-    /// **relay / mempool policy**: it lets a node reject transactions carrying a
-    /// missing, malformed, or forged post-quantum signature *before* accepting
-    /// and re-gossiping them, closing a cheap DoS / relay-pollution vector.
-    ///
-    /// **Fail-closed**: a missing signature, an unsupported scheme, or a failed
-    /// verification all return `Err`. Coinbase transactions have no spendable
-    /// inputs and are accepted here (their issuance is checked by consensus
-    /// subsidy rules, not by signatures).
-    ///
-    /// This is a strict *subset* of the checks performed by
-    /// [`Transaction::verify_authorization`]; it does **not** replace it. Full
-    /// authorization (the key-to-output binding in step (2)) is still enforced
-    /// by consensus at block-inclusion time.
-    pub fn verify_signature_only(&self) -> Result<(), TransactionError> {
-        if self.is_coinbase() {
-            return Ok(());
-        }
-
-        // Reject third-party txid malleability on v2+ non-coinbase witness transactions
-        if self.version >= 2
-            && (self.signature_data.is_some() || self.has_witness())
-            && self.inputs.iter().any(|i| !i.signature_script.is_empty())
-        {
-            return Err(TransactionError::InvalidInput(
-                "non-empty signature_script is forbidden on SegWit v2+ transactions".to_string(),
-            ));
-        }
-
-        let message = self.signature_hash();
-
-        if self.inputs.is_empty() {
-            return Err(TransactionError::InvalidSignature(
-                "transaction carries no inputs".to_string(),
-            ));
-        }
-
-        let mut needs_tx_level_sig = false;
-        for (i, input) in self.inputs.iter().enumerate() {
-            if input.witness.len() > 1 {
-                return Err(TransactionError::InvalidSignature(format!(
-                    "input {} carries {} witness stack items (at most 1 allowed)",
-                    i,
-                    input.witness.len()
-                )));
-            }
-            if let Some(raw_witness) = input.witness.first() {
-                if raw_witness.len() >= 4 && raw_witness[..4] == INPUT_SIG_WITNESS_MAGIC {
-                    let input_sig = decode_input_sig_witness(raw_witness)?;
-                    verify_sig_data_crypto(&input_sig, &message)?;
-                } else {
-                    let vault_witness =
-                        crate::types::witness_program::VaultSpendWitness::decode(raw_witness)
-                            .map_err(|e| {
-                                TransactionError::InvalidSignature(format!(
-                                    "input {} has malformed VaultSpendWitness: {}",
-                                    i, e
-                                ))
-                            })?;
-                    crate::types::witness_program::verify_vault_witness_signature_only(
-                        &message,
-                        &vault_witness,
-                    )
-                    .map_err(|e| {
-                        TransactionError::InvalidSignature(format!(
-                            "input {} failed v3 vault signature check: {}",
-                            i, e
-                        ))
-                    })?;
-                }
-            } else {
-                needs_tx_level_sig = true;
-            }
-        }
-
-        if needs_tx_level_sig || self.signature_data.is_some() {
-            let sig = self.signature_data.as_ref().ok_or_else(|| {
-                TransactionError::InvalidSignature("transaction carries no signature".to_string())
-            })?;
-            verify_sig_data_crypto(sig, &message)?;
-        }
-
-        Ok(())
     }
 
     /// Policy / mempool standardness helper (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`):
@@ -976,9 +969,10 @@ impl Transaction {
             .try_fold(0u64, |acc, amount| acc.checked_add(amount))
     }
 
-    /// Basic validation of the transaction
+    /// Basic validation of the transaction: amounts and authorization.
     pub fn validate(
         &self,
+        network: NetworkProfile,
         get_output: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> bool {
         // Ensure transaction has at least one input and output
@@ -988,284 +982,11 @@ impl Transaction {
 
         // Verify total input amount is greater than or equal to total output amount
         match (self.total_input(&get_output), self.total_output()) {
-            (Some(total_in), Some(total_out)) => {
-                if total_in < total_out {
-                    return false;
-                }
-            }
-            _ => return false, // Couldn't calculate totals (overflow or missing outputs)
+            (Some(total_in), Some(total_out)) if total_in >= total_out => {}
+            _ => return false, // Inflation, overflow or missing outputs
         }
 
-        // Verify signatures for each input
-        for (i, input) in self.inputs.iter().enumerate() {
-            // Get the previous output being spent
-            let prev_output = match get_output(&input.prev_tx_hash, input.prev_output_index) {
-                Some(output) => output,
-                None => return false, // Previous output not found
-            };
-
-            // Verify the signature script against the previous output's public key script
-            if !self.verify_signature(&input.signature_script, &prev_output.pub_key_script, i) {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    /// Verify a signature for a specific input, handling multiple signature schemes
-    pub fn verify_signature(
-        &self,
-        signature_script: &[u8],
-        pub_key_script: &[u8],
-        input_index: usize,
-    ) -> bool {
-        // Check if this is a transaction with extended signature data
-        if self.version >= 2 && self.signature_data.is_some() {
-            return self.verify_extended_signature(signature_script, pub_key_script, input_index);
-        }
-
-        // Use the legacy verification for standard transactions
-        if let Some(script_type) = self.determine_script_type(pub_key_script) {
-            match script_type {
-                ScriptType::P2PKH => {
-                    // Extract signature and public key from signature script
-                    if signature_script.len() < 2 {
-                        return false; // Invalid script format
-                    }
-
-                    // In a real implementation, we would:
-                    // 1. Parse the signature script to extract the signature and public key
-                    // 2. Verify the signature against the transaction hash
-                    // 3. Verify the public key hash matches the one in pub_key_script
-
-                    // For now, we'll implement a basic verification
-                    let signature_offset = 1; // Skip the first byte (script len)
-                    let signature_len = signature_script[signature_offset] as usize;
-
-                    if signature_script.len() < signature_offset + 1 + signature_len {
-                        return false; // Invalid script format
-                    }
-
-                    let signature = &signature_script
-                        [signature_offset + 1..signature_offset + 1 + signature_len];
-
-                    let pubkey_offset = signature_offset + 1 + signature_len;
-                    if signature_script.len() <= pubkey_offset {
-                        return false; // Invalid script format
-                    }
-
-                    let pubkey_len = signature_script[pubkey_offset] as usize;
-
-                    if signature_script.len() < pubkey_offset + 1 + pubkey_len {
-                        return false; // Invalid script format
-                    }
-
-                    let pubkey =
-                        &signature_script[pubkey_offset + 1..pubkey_offset + 1 + pubkey_len];
-
-                    // Compute the hash of the transaction for this input (sighash)
-                    let sighash = self.calculate_sighash(input_index, pub_key_script);
-
-                    // Verify the signature (simplified for this implementation)
-                    self.verify_ecdsa_signature(signature, pubkey, &sighash)
-                }
-                // Script-hash / SegWit spend types are not yet supported by the
-                // canonical authorization path (`verify_authorization`). Reject
-                // rather than silently accepting them (fail-closed).
-                ScriptType::P2SH | ScriptType::P2WPKH | ScriptType::P2WSH => false,
-            }
-        } else {
-            // Unknown script type
-            false
-        }
-    }
-
-    /// Verify a signature using the extended signature data.
-    ///
-    /// Enforces the SAME two conditions as the canonical
-    /// [`Transaction::verify_authorization`] so this path can never be a weaker,
-    /// spend-anyone's-UTXO shortcut if it is ever wired onto the consensus path
-    /// (today it is reached only via [`Transaction::validate`] and the
-    /// test-only parallel validator):
-    ///   1. the signature verifies over the canonical [`Transaction::signature_hash`]
-    ///      (the sighash), not the txid, and
-    ///   2. the embedded public key actually owns the spent output —
-    ///      `pub_key_script == SHA3-512(public_key)[..32]`. Without (2) an
-    ///      attacker's own valid signature would authorize spending a
-    ///      victim-locked UTXO.
-    fn verify_extended_signature(
-        &self,
-        _signature_script: &[u8],
-        pub_key_script: &[u8],
-        _input_index: usize,
-    ) -> bool {
-        let signature_data = match &self.signature_data {
-            Some(data) => data,
-            None => return false, // No signature data available
-        };
-
-        // (2) Key-to-output binding (fail-closed). Mirrors verify_authorization
-        // step (2): supports both legacy 32-byte pubkey_commitment and canonical
-        // versioned OutputDescriptors (v0 ML-DSA-65, v1 ML-DSA-87, v2 SLH-DSA-256s).
-        if pub_key_script.len() == 32 {
-            if pub_key_script != pubkey_commitment(&signature_data.public_key).as_slice() {
-                return false;
-            }
-        } else if let Ok(desc) =
-            crate::types::witness_program::OutputDescriptor::from_script_pubkey(pub_key_script)
-        {
-            if desc
-                .verify_spend_binding(
-                    signature_data.scheme,
-                    signature_data.security_level,
-                    &signature_data.public_key,
-                )
-                .is_err()
-            {
-                return false;
-            }
-        } else {
-            return false;
-        }
-
-        // (1) Verify over the canonical sighash (all authorization material
-        // stripped), matching verify_authorization / verify_signature_only —
-        // NOT self.hash() (the txid).
-        let message_hash = self.signature_hash();
-
-        // Create a signature verifier
-        let signature_verifier = SignatureVerifier::new();
-
-        // Determine which verification logic to use based on the signature scheme
-        match signature_data.scheme {
-            SignatureSchemeType::Legacy => signature_verifier
-                .verify(
-                    SignatureType::Secp256k1,
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                )
-                .unwrap_or_default(),
-            SignatureSchemeType::Ed25519 => signature_verifier
-                .verify(
-                    SignatureType::Ed25519,
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                )
-                .unwrap_or_default(),
-            SignatureSchemeType::Dilithium => {
-                let params = QuantumParameters {
-                    scheme: QuantumScheme::Dilithium,
-                    security_level: signature_data.security_level,
-                };
-
-                crate::crypto::quantum::verify_quantum_signature(
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                    params,
-                )
-                .unwrap_or_default()
-            }
-            SignatureSchemeType::Falcon => {
-                let params = QuantumParameters {
-                    scheme: QuantumScheme::Falcon,
-                    security_level: signature_data.security_level,
-                };
-
-                crate::crypto::quantum::verify_quantum_signature(
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                    params,
-                )
-                .unwrap_or_default()
-            }
-            SignatureSchemeType::SphincsPlus => {
-                let params = QuantumParameters {
-                    scheme: QuantumScheme::SphincsPlus,
-                    security_level: signature_data.security_level,
-                };
-
-                crate::crypto::quantum::verify_quantum_signature(
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                    params,
-                )
-                .unwrap_or_default()
-            }
-            SignatureSchemeType::SlhDsaVault => {
-                crate::crypto::quantum::SlhDsaVaultKeyPair::verify(
-                    &signature_data.public_key,
-                    &message_hash,
-                    &signature_data.data,
-                )
-                .unwrap_or_default()
-            }
-            SignatureSchemeType::Hybrid => {
-                // Implementation for hybrid verification is more complex and would require
-                // parsing the data to separate classical and quantum signatures
-                // For now, return false to indicate it's not implemented
-                false
-            }
-        }
-    }
-
-    /// Determine the type of script based on the public key script
-    fn determine_script_type(&self, pub_key_script: &[u8]) -> Option<ScriptType> {
-        if pub_key_script.len() >= 25 && pub_key_script[0] == 0x76 && pub_key_script[1] == 0xa9 {
-            // P2PKH: OP_DUP OP_HASH160 <pubKeyHash> OP_EQUALVERIFY OP_CHECKSIG
-            Some(ScriptType::P2PKH)
-        } else if pub_key_script.len() >= 23 && pub_key_script[0] == 0xa9 {
-            // P2SH: OP_HASH160 <scriptHash> OP_EQUAL
-            Some(ScriptType::P2SH)
-        } else if pub_key_script.len() >= 22
-            && pub_key_script[0] == 0x00
-            && pub_key_script[1] == 0x14
-        {
-            // P2WPKH: OP_0 <20-byte-key-hash>
-            Some(ScriptType::P2WPKH)
-        } else if pub_key_script.len() >= 34
-            && pub_key_script[0] == 0x00
-            && pub_key_script[1] == 0x20
-        {
-            // P2WSH: OP_0 <32-byte-script-hash>
-            Some(ScriptType::P2WSH)
-        } else {
-            None
-        }
-    }
-
-    /// Calculate the signature hash (sighash) for a specific input
-    fn calculate_sighash(&self, input_index: usize, prev_script_pubkey: &[u8]) -> [u8; 32] {
-        // This is a simplified implementation
-        // In a real implementation, we would:
-        // 1. Create a copy of the transaction
-        // 2. Zero out all input scripts
-        // 3. Set the script of the input being signed to the previous output's script pubkey
-        // 4. Append the hash type (SIGHASH_ALL, etc.)
-        // 5. Double SHA256 the result
-
-        // For now, just hash the transaction data
-        self.hash()
-    }
-
-    /// Verify an ECDSA (secp256k1) signature over `message_hash`.
-    ///
-    /// Real, fail-closed verification: returns `false` on any
-    /// parse/verification failure rather than defaulting to valid.
-    fn verify_ecdsa_signature(
-        &self,
-        signature: &[u8],
-        pubkey: &[u8],
-        message_hash: &[u8; 32],
-    ) -> bool {
-        SignatureVerifier::new()
-            .verify(SignatureType::Secp256k1, pubkey, message_hash, signature)
-            .unwrap_or(false)
+        self.verify_authorization(network, get_output).is_ok()
     }
 
     /// Calculate the fee rate in nova units per byte
@@ -1364,17 +1085,21 @@ impl Transaction {
         Ok(emissions.energy_kwh)
     }
 
-    /// Sign this transaction using the specified signature scheme
+    /// Sign this transaction using the specified signature scheme.
+    ///
+    /// `spent_outputs` lists the output that each input spends, in input order.
     pub fn sign(
         &mut self,
+        network: NetworkProfile,
+        spent_outputs: &[TransactionOutput],
         private_key: &[u8],
         public_key: &[u8],
         scheme: SignatureSchemeType,
         security_level: u8,
     ) -> Result<(), SignatureError> {
-        // Calculate the canonical sighash (with all authorization material stripped)
-        // so signatures always match verify_authorization() and verify_extended_signature().
-        let tx_hash = self.signature_hash();
+        let tx_hash = self
+            .signature_hash(network, spent_outputs)
+            .map_err(|e| SignatureError::CryptoOperationFailed(e.to_string()))?;
 
         // Generate the signature based on the specified scheme
         let signature = match scheme {
@@ -1685,18 +1410,17 @@ impl Transaction {
             }
         }
 
-        // Prevent third-party txid malleability on signed SegWit (v2+) non-coinbase txs:
-        // `signature_hash()` clears `signature_script` while `txid` (`strip_witness()`)
-        // retains it, so non-empty `signature_script` on witness-authorized v2+ inputs
-        // must be rejected at consensus.
-        if !self.is_coinbase()
-            && self.version >= 2
-            && (self.signature_data.is_some() || self.has_witness())
-            && self
-                .inputs
-                .iter()
-                .any(|input| !input.signature_script.is_empty())
+        // Unversioned outputs do not say which signature scheme owns them. See
+        // `UNVERSIONED_SCRIPT_LEN`.
+        if self
+            .outputs
+            .iter()
+            .any(|output| output.pub_key_script.len() == UNVERSIONED_SCRIPT_LEN)
         {
+            return false;
+        }
+
+        if !self.is_coinbase() && self.check_no_signature_script().is_err() {
             return false;
         }
 
@@ -1797,17 +1521,16 @@ mod tests {
 
     #[test]
     fn test_sign_legacy_produces_real_secp256k1_signature() {
-        use secp256k1::{PublicKey, Secp256k1, SecretKey};
+        use secp256k1::{ecdsa::Signature, Message, PublicKey, Secp256k1, SecretKey};
 
-        let inputs = vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)];
-        let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
-        let mut tx = Transaction::new(2, inputs, outputs, 0);
-
+        let mut tx = one_input_tx(2);
+        let spent = [TransactionOutput::new(60_000_000, vec![1])];
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[7u8; 32]).unwrap();
         let public_key = PublicKey::from_secret_key(&secp, &secret_key);
-
         tx.sign(
+            NET,
+            &spent,
             &secret_key.secret_bytes(),
             &public_key.serialize(),
             SignatureSchemeType::Legacy,
@@ -1815,146 +1538,272 @@ mod tests {
         )
         .expect("legacy signing should succeed");
 
-        let sig_data = tx.signature_data().expect("signature data set");
-        // The fix must not fabricate the old placeholder value.
-        assert_ne!(sig_data.data, vec![0u8; 64]);
-        assert_eq!(sig_data.data.len(), 64);
-
-        // The produced signature must actually verify against the sighash,
-        // and only when the prevout script commits to the signing key.
-        let script = pubkey_commitment(&public_key.serialize());
-        assert!(tx.verify_extended_signature(&[], &script, 0));
+        let signature = Signature::from_compact(&tx.signature_data().unwrap().data).unwrap();
+        let message = Message::from_slice(&tx.signature_hash(NET, &spent).unwrap()).unwrap();
+        assert!(secp.verify_ecdsa(&message, &signature, &public_key).is_ok());
     }
 
+    /// Classical signatures are real but must never authorize a spend.
     #[test]
-    fn test_sign_ed25519_produces_real_signature() {
-        use ed25519_dalek::SigningKey;
+    fn test_sign_ed25519_is_real_but_not_accepted() {
+        use ed25519_dalek::{Signature, SigningKey, Verifier};
 
-        let inputs = vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)];
-        let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
-        let mut tx = Transaction::new(2, inputs, outputs, 0);
-
+        let mut tx = one_input_tx(2);
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
-        let verifying_key = signing_key.verifying_key();
-
-        tx.sign(
-            &signing_key.to_bytes(),
-            verifying_key.as_bytes(),
-            SignatureSchemeType::Ed25519,
-            0,
-        )
-        .expect("ed25519 signing should succeed");
-
-        let sig_data = tx.signature_data().expect("signature data set");
-        assert_ne!(sig_data.data, vec![0u8; 64]);
-        assert_eq!(sig_data.data.len(), 64);
-
-        let script = pubkey_commitment(verifying_key.as_bytes());
-        assert!(tx.verify_extended_signature(&[], &script, 0));
-    }
-
-    /// The extended-signature path must enforce the key-to-output binding, so a
-    /// perfectly valid signature made with the signer's OWN key cannot pass
-    /// against a prevout locked to a DIFFERENT key (defense-in-depth mirror of
-    /// `attacker_key_cannot_spend_victim_utxo` for the `verify_signature` path).
-    #[test]
-    fn extended_signature_enforces_key_to_output_binding() {
-        use ed25519_dalek::SigningKey;
-
-        let inputs = vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)];
-        let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
-        let mut tx = Transaction::new(2, inputs, outputs, 0);
-
-        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
-        let verifying_key = signing_key.verifying_key();
-        tx.sign(
-            &signing_key.to_bytes(),
-            verifying_key.as_bytes(),
-            SignatureSchemeType::Ed25519,
-            0,
-        )
-        .expect("ed25519 signing should succeed");
-
-        // Correct commitment -> authorized.
-        let owner_script = pubkey_commitment(verifying_key.as_bytes());
-        assert!(tx.verify_extended_signature(&[], &owner_script, 0));
-
-        // A different key's commitment (or any mismatched script) -> rejected,
-        // even though the signature itself is cryptographically valid.
-        let victim_script = pubkey_commitment(&[0xabu8; 32]);
-        assert!(!tx.verify_extended_signature(&[], &victim_script, 0));
-        assert!(!tx.verify_extended_signature(&[], &[], 0));
-    }
-
-    #[test]
-    fn test_sign_matches_signature_hash_even_with_nonempty_sig_script() {
-        use crate::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
-        use ed25519_dalek::SigningKey;
-
-        // Legacy v1 tx: non-empty signature_script makes self.hash() != self.signature_hash().
-        // Transaction::sign must sign signature_hash() so verify_authorization succeeds (ML-DSA-87).
-        let inputs = vec![TransactionInput::new(
-            [1u8; 32],
-            0,
-            vec![0xde, 0xad, 0xbe, 0xef],
-            0xffffffff,
-        )];
-        let outputs = vec![TransactionOutput::new(50_000_000, vec![])];
-        let mut v1_tx = Transaction::new(1, inputs.clone(), outputs.clone(), 0);
-
-        let pq_kp = QuantumKeyPair::generate(QuantumParameters {
-            scheme: QuantumScheme::Dilithium,
-            security_level: 5,
-        })
-        .expect("ML-DSA-87 keypair generation should succeed");
-
-        v1_tx
-            .sign(
-                &pq_kp.secret_key,
-                &pq_kp.public_key,
-                SignatureSchemeType::Dilithium,
-                5,
-            )
-            .expect("ML-DSA-87 signing should succeed");
-
-        let owner_script = pubkey_commitment(&pq_kp.public_key);
-        let prevout = TransactionOutput::new(60_000_000, owner_script.clone());
-        assert!(v1_tx.verify_authorization(|_, _| Some(prevout.clone())).is_ok());
-        assert!(v1_tx.verify_extended_signature(&[], &owner_script, 0));
-
-        // Pure post-quantum consensus: classical Ed25519 signatures MUST be rejected.
-        let mut classical_tx = Transaction::new(1, inputs.clone(), outputs.clone(), 0);
-        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
-        let verifying_key = signing_key.verifying_key();
-        classical_tx
-            .sign(
+        let public_key = signing_key.verifying_key();
+        for version in 0..=15u8 {
+            let mut script = vec![version, 32];
+            script.extend(crate::types::witness_program::pq_pubkey_commitment(
+                public_key.as_bytes(),
+            ));
+            let spent = [TransactionOutput::new(60_000_000, script)];
+            tx.sign(
+                NET,
+                &spent,
                 &signing_key.to_bytes(),
-                verifying_key.as_bytes(),
+                public_key.as_bytes(),
                 SignatureSchemeType::Ed25519,
                 0,
             )
-            .expect("ed25519 test vector signing");
-        let classical_prevout =
-            TransactionOutput::new(60_000_000, pubkey_commitment(verifying_key.as_bytes()));
-        assert!(classical_tx
-            .verify_authorization(|_, _| Some(classical_prevout.clone()))
-            .is_err());
-        assert!(classical_tx.verify_signature_only().is_err());
+            .expect("ed25519 signing should succeed");
+            let signature = Signature::from_slice(&tx.signature_data().unwrap().data).unwrap();
+            let message = tx.signature_hash(NET, &spent).unwrap();
+            assert!(public_key.verify(&message, &signature).is_ok());
+            assert!(tx
+                .verify_authorization(NET, |_, _| Some(spent[0].clone()))
+                .is_err());
+        }
+    }
 
-        // SegWit v2+ tx (W1-07): non-empty signature_script MUST be rejected to prevent
-        // third-party txid malleability.
-        let mut v2_malleated = Transaction::new(2, inputs, outputs, 0);
-        v2_malleated
-            .sign(
-                &pq_kp.secret_key,
-                &pq_kp.public_key,
-                SignatureSchemeType::Dilithium,
-                5,
-            )
-            .expect("ML-DSA-87 signing should succeed");
-        assert!(v2_malleated.verify_authorization(|_, _| Some(prevout.clone())).is_err());
-        assert!(v2_malleated.verify_signature_only().is_err());
-        assert!(!v2_malleated.validate_basic());
+    const NET: NetworkProfile = NetworkProfile::Regtest;
+
+    fn one_input_tx(version: u32) -> Transaction {
+        Transaction::new(
+            version,
+            vec![TransactionInput::new([7u8; 32], 0, vec![], 0xffffffff)],
+            vec![TransactionOutput::new(50_000_000, vec![0xab; 34])],
+            0,
+        )
+    }
+
+    fn mldsa_key() -> QuantumKeyPair {
+        QuantumKeyPair::generate(QuantumParameters {
+            scheme: QuantumScheme::Dilithium,
+            security_level: 5,
+        })
+        .expect("ML-DSA-87 keypair generation should succeed")
+    }
+
+    fn output_owned_by(key: &QuantumKeyPair, amount: u64) -> TransactionOutput {
+        let script = crate::types::witness_program::OutputDescriptor::p2pq_mldsa87(&key.public_key)
+            .unwrap()
+            .to_script_pubkey();
+        TransactionOutput::new(amount, script)
+    }
+
+    fn sign_with(key: &QuantumKeyPair, tx: &mut Transaction, spent: &[TransactionOutput]) {
+        tx.sign(
+            NET,
+            spent,
+            &key.secret_key,
+            &key.public_key,
+            SignatureSchemeType::Dilithium,
+            5,
+        )
+        .expect("ML-DSA-87 signing should succeed");
+    }
+
+    /// The signature does not cover `signature_script` but the txid does, so a filled one is
+    /// refused in every transaction version.
+    #[test]
+    fn signature_script_is_refused() {
+        let key = mldsa_key();
+        let spent = [output_owned_by(&key, 60_000_000)];
+        for version in [1, 2] {
+            let mut tx = one_input_tx(version);
+            sign_with(&key, &mut tx, &spent);
+            assert!(tx.verify_authorization(NET, |_, _| Some(spent[0].clone())).is_ok());
+            assert!(tx.validate_basic());
+
+            tx.inputs[0].signature_script = vec![0xde, 0xad];
+            assert!(tx.verify_authorization(NET, |_, _| Some(spent[0].clone())).is_err());
+            assert!(tx.check_authorization_format().is_err());
+            assert!(!tx.validate_basic());
+        }
+    }
+
+    /// The exact bytes that wallets and hardware signers must sign. A change here breaks every
+    /// wallet and is a hard fork.
+    #[test]
+    fn signature_hash_test_vector() {
+        let tx = Transaction::new(
+            2,
+            vec![
+                TransactionInput::new([0x11; 32], 1, vec![], 0xffff_fffe),
+                TransactionInput::new([0x22; 32], 0, vec![], 0xffff_ffff),
+            ],
+            vec![TransactionOutput::new(1_500, vec![0x01; 34])],
+            7,
+        );
+        let spent = [
+            TransactionOutput::new(1_000, vec![0x02; 34]),
+            TransactionOutput::new(2_000, vec![0x03; 38]),
+        ];
+        // The same digest, assembled by hand from the documented encoding.
+        let mut data = Vec::new();
+        let mut parts = 0u64;
+        let mut part = |bytes: &[u8]| {
+            data.extend((bytes.len() as u64).to_le_bytes());
+            data.extend(bytes);
+            parts += 1;
+        };
+        part(b"supernova.domain.tx_sighash.v1\0");
+        part(b"supernova-testnet");
+        part(&2u32.to_le_bytes());
+        part(&7u32.to_le_bytes());
+        part(&2u64.to_le_bytes());
+        for (txid, index, sequence, amount, script) in [
+            ([0x11; 32], 1u32, 0xffff_fffeu32, 1_000u64, vec![0x02; 34]),
+            ([0x22; 32], 0, 0xffff_ffff, 2_000, vec![0x03; 38]),
+        ] {
+            part(&txid);
+            part(&index.to_le_bytes());
+            part(&sequence.to_le_bytes());
+            part(&amount.to_le_bytes());
+            part(&script);
+        }
+        part(&1u64.to_le_bytes());
+        part(&1_500u64.to_le_bytes());
+        part(&[0x01; 34]);
+        // The tag is not counted as a part.
+        data.extend((parts - 1).to_le_bytes());
+        let expected = <sha3::Sha3_512 as sha3::Digest>::digest(&data);
+
+        let hash = tx.signature_hash(NetworkProfile::Testnet, &spent).unwrap();
+        assert_eq!(hash, expected[..32]);
+        assert_eq!(hex::encode(hash), "6430e372b8aa48622227f549c40531a4efd15d9d95ae664c177ddb91db433386");
+        assert!(tx.signature_hash(NetworkProfile::Testnet, &spent[..1]).is_err());
+    }
+
+    /// Each field that the signature must cover changes the digest.
+    #[test]
+    fn signature_hash_covers_network_amounts_and_scripts() {
+        let tx = one_input_tx(2);
+        let spent = TransactionOutput::new(60_000_000, vec![0x01; 34]);
+        let base = tx.signature_hash(NET, std::slice::from_ref(&spent)).unwrap();
+        let differs = |tx: &Transaction, network, spent: TransactionOutput| {
+            assert_ne!(tx.signature_hash(network, &[spent]).unwrap(), base);
+        };
+        differs(&tx, NetworkProfile::Mainnet, spent.clone());
+        differs(&tx, NetworkProfile::Testnet, spent.clone());
+        differs(&tx, NET, TransactionOutput::new(60_000_001, vec![0x01; 34]));
+        differs(&tx, NET, TransactionOutput::new(60_000_000, vec![0x02; 34]));
+        let mut changed = tx.clone();
+        changed.lock_time = 1;
+        differs(&changed, NET, spent.clone());
+        let mut changed = tx.clone();
+        changed.inputs[0].sequence = 0;
+        differs(&changed, NET, spent.clone());
+        let mut changed = tx.clone();
+        changed.inputs[0].prev_output_index = 1;
+        differs(&changed, NET, spent.clone());
+        let mut changed = tx;
+        changed.outputs[0].amount += 1;
+        differs(&changed, NET, spent);
+    }
+
+    #[test]
+    fn signature_is_worthless_on_another_network() {
+        let key = mldsa_key();
+        let spent = [output_owned_by(&key, 60_000_000)];
+        let mut tx = one_input_tx(2);
+        sign_with(&key, &mut tx, &spent);
+        let prevout = |_: &[u8; 32], _: u32| Some(spent[0].clone());
+        assert!(tx.verify_authorization(NET, prevout).is_ok());
+        for other in [NetworkProfile::Mainnet, NetworkProfile::Testnet] {
+            assert!(tx.verify_authorization(other, prevout).is_err());
+        }
+    }
+
+    /// A signer that was told a wrong amount must not be able to overpay the fee.
+    #[test]
+    fn signature_made_for_a_wrong_amount_is_refused() {
+        let key = mldsa_key();
+        let real = output_owned_by(&key, 90_000_000);
+        let claimed = output_owned_by(&key, 60_000_000);
+        let mut tx = one_input_tx(2);
+        sign_with(&key, &mut tx, &[claimed]);
+        assert!(tx.verify_authorization(NET, |_, _| Some(real.clone())).is_err());
+    }
+
+    /// Unused signature data is not covered by the txid, so anybody could add it to somebody
+    /// else's transaction to make it heavier.
+    #[test]
+    fn unused_authorization_is_refused() {
+        let key = mldsa_key();
+        let spent = [output_owned_by(&key, 60_000_000)];
+        let mut tx = one_input_tx(2);
+        sign_with(&key, &mut tx, &spent);
+        let whole = tx.signature_data.clone().unwrap();
+        let own = encode_input_sig_witness(&whole).unwrap();
+        let prevout = |_: &[u8; 32], _: u32| Some(spent[0].clone());
+
+        tx.inputs[0].witness = vec![own.clone()];
+        assert!(tx.verify_authorization(NET, prevout).is_err(), "both kinds at once");
+        assert!(tx.check_authorization_format().is_err());
+        tx.signature_data = None;
+        assert!(tx.verify_authorization(NET, prevout).is_ok());
+        assert!(tx.check_authorization_format().is_ok());
+
+        // A signature that is too short cannot be valid, whatever it spends.
+        let mut short = whole.clone();
+        short.data.pop();
+        tx.inputs[0].witness = vec![encode_input_sig_witness(&short).unwrap()];
+        assert!(tx.check_authorization_format().is_err());
+
+        tx.signature_data = Some(whole);
+        for witness in [vec![vec![]], vec![vec![0; 1_000]], vec![own.clone(), own]] {
+            tx.inputs[0].witness = witness;
+            assert!(tx.verify_authorization(NET, prevout).is_err());
+        }
+    }
+
+    /// A later soft fork may give the witness of a reserved output version a meaning, so
+    /// consensus must accept arbitrary witness stacks without requiring legacy `signature_data`.
+    #[test]
+    fn witness_of_a_reserved_version_is_left_alone() {
+        let key = mldsa_key();
+        let mut script = vec![7, 32];
+        script.extend(crate::types::witness_program::pq_pubkey_commitment(&key.public_key));
+        let spent = [TransactionOutput::new(60_000_000, script)];
+        let mut tx = one_input_tx(2);
+        tx.inputs[0].witness = vec![vec![0x42; 10]];
+        assert!(tx.verify_authorization(NET, |_, _| Some(spent[0].clone())).is_ok());
+    }
+
+    /// A bare 32-byte key hash does not say which signature scheme owns the coins.
+    #[test]
+    fn unversioned_outputs_can_be_neither_created_nor_spent() {
+        let key = mldsa_key();
+        let script = crate::types::witness_program::pq_pubkey_commitment(&key.public_key).to_vec();
+        assert_eq!(script.len(), UNVERSIONED_SCRIPT_LEN);
+        let unversioned = TransactionOutput::new(60_000_000, script);
+
+        let mut spend = one_input_tx(2);
+        sign_with(&key, &mut spend, std::slice::from_ref(&unversioned));
+        assert!(spend.validate_basic());
+        assert!(spend.verify_authorization(NET, |_, _| Some(unversioned.clone())).is_err());
+
+        let mut create = one_input_tx(2);
+        create.outputs = vec![unversioned.clone()];
+        assert!(!create.validate_basic());
+        let coinbase = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
+            vec![unversioned],
+            0,
+        );
+        assert!(!coinbase.validate_basic());
     }
 
     #[test]
@@ -2022,65 +1871,39 @@ mod tests {
 
     // --- audit Critical #1: real, bound, fail-closed signature verification ---
 
-    /// Build a valid signed Dilithium transaction and the prevout script that
-    /// authorizes it. Returns `(tx, owner_pubkey, owner_script)`.
-    fn signed_quantum_tx() -> (Transaction, Vec<u8>, Vec<u8>) {
-        let keypair = QuantumKeyPair::generate(QuantumParameters::new(QuantumScheme::Dilithium))
-            .expect("keypair generation");
-        let owner_script = pubkey_commitment(&keypair.public_key);
-
-        let inputs = vec![TransactionInput::new([7u8; 32], 0, vec![], 0xffffffff)];
-        let outputs = vec![TransactionOutput::new(40_000_000, vec![0xab; 32])];
-        let mut tx = Transaction::new(2, inputs, outputs, 0);
-
-        // Sign exactly the bytes the verifier will check.
-        let message = tx.signature_hash();
-        let signature = keypair.sign(&message).expect("sign");
-        tx.set_signature_data(TransactionSignatureData {
-            scheme: SignatureSchemeType::Dilithium,
-            security_level: keypair.parameters.security_level,
-            data: signature,
-            public_key: keypair.public_key.clone(),
-        });
-        // `keypair.public_key` cloned: QuantumKeyPair is ZeroizeOnDrop, so we
-        // cannot move fields out of it.
-        (tx, keypair.public_key.clone(), owner_script)
+    /// Build a valid signed Dilithium transaction and the output it spends.
+    fn signed_quantum_tx() -> (Transaction, TransactionOutput) {
+        let key = mldsa_key();
+        let spent = output_owned_by(&key, 50_000_001);
+        let mut tx = one_input_tx(2);
+        sign_with(&key, &mut tx, std::slice::from_ref(&spent));
+        (tx, spent)
     }
 
     #[test]
     fn valid_signed_tx_is_authorized() {
-        let (tx, _pk, script) = signed_quantum_tx();
-        let get_prevout =
-            move |_h: &[u8; 32], _i: u32| Some(TransactionOutput::new(50_000_000, script.clone()));
-        assert!(tx.verify_authorization(&get_prevout).is_ok());
+        let (tx, spent) = signed_quantum_tx();
+        assert!(tx.verify_authorization(NET, |_, _| Some(spent.clone())).is_ok());
     }
 
     #[test]
     fn tampered_output_breaks_signature() {
-        let (mut tx, _pk, script) = signed_quantum_tx();
+        let (mut tx, spent) = signed_quantum_tx();
         // Mutate an output AFTER signing -> sighash changes -> crypto must fail.
-        let keep_script = tx.outputs[0].pub_key_script.clone();
-        tx.outputs[0] = TransactionOutput::new(999_999_999, keep_script);
-        let get_prevout =
-            move |_h: &[u8; 32], _i: u32| Some(TransactionOutput::new(50_000_000, script.clone()));
-        assert!(tx.verify_authorization(&get_prevout).is_err());
+        tx.outputs[0].amount -= 1;
+        assert!(tx.verify_authorization(NET, |_, _| Some(spent.clone())).is_err());
     }
 
     #[test]
     fn attacker_key_cannot_spend_victim_utxo() {
-        // The attacker produces a perfectly valid signature with their OWN key,
-        // but the prevout is locked to a DIFFERENT (victim) key. Step (1) passes;
-        // the key->UTXO binding in step (2) must reject it. This is the core of
-        // Critical #1: "anyone can spend anyone's UTXO".
-        let (tx, _attacker_pk, _attacker_script) = signed_quantum_tx();
-        let victim = QuantumKeyPair::generate(QuantumParameters::new(QuantumScheme::Dilithium))
-            .expect("victim keypair");
-        let victim_script = pubkey_commitment(&victim.public_key);
-        let get_prevout = move |_h: &[u8; 32], _i: u32| {
-            Some(TransactionOutput::new(50_000_000, victim_script.clone()))
-        };
+        // The attacker signs correctly with their OWN key for an output that belongs to the
+        // victim. The key->UTXO binding must reject it. This is the core of Critical #1:
+        // "anyone can spend anyone's UTXO".
+        let victims = output_owned_by(&mldsa_key(), 50_000_001);
+        let mut tx = one_input_tx(2);
+        sign_with(&mldsa_key(), &mut tx, std::slice::from_ref(&victims));
         assert!(
-            tx.verify_authorization(&get_prevout).is_err(),
+            tx.verify_authorization(NET, |_, _| Some(victims.clone())).is_err(),
             "an attacker's own key must NOT authorize spending a victim-locked UTXO"
         );
     }
@@ -2090,15 +1913,15 @@ mod tests {
         let inputs = vec![TransactionInput::new([7u8; 32], 0, vec![], 0xffffffff)];
         let outputs = vec![TransactionOutput::new(10, vec![0u8; 32])];
         let tx = Transaction::new(2, inputs, outputs, 0); // no signature_data
-        let get_prevout = |_h: &[u8; 32], _i: u32| Some(TransactionOutput::new(50, vec![0u8; 32]));
-        assert!(tx.verify_authorization(&get_prevout).is_err());
+        let prevout = output_owned_by(&mldsa_key(), 50);
+        assert!(tx.verify_authorization(NET, |_, _| Some(prevout.clone())).is_err());
     }
 
     #[test]
     fn missing_prevout_is_rejected() {
-        let (tx, _pk, _script) = signed_quantum_tx();
+        let (tx, _) = signed_quantum_tx();
         let get_prevout = |_h: &[u8; 32], _i: u32| None;
-        assert!(tx.verify_authorization(&get_prevout).is_err());
+        assert!(tx.verify_authorization(NET, &get_prevout).is_err());
     }
 
     #[test]
@@ -2108,16 +1931,7 @@ mod tests {
         let tx = Transaction::new(1, inputs, outputs, 0);
         assert!(tx.is_coinbase());
         let get_prevout = |_h: &[u8; 32], _i: u32| None;
-        assert!(tx.verify_authorization(&get_prevout).is_ok());
-    }
-
-    #[test]
-    fn ecdsa_verification_no_longer_blanket_accepts() {
-        // The old stub returned `true` for any input; garbage must now be rejected.
-        let inputs = vec![TransactionInput::new([0u8; 32], 0, vec![], 0xffffffff)];
-        let outputs = vec![TransactionOutput::new(1, vec![])];
-        let tx = Transaction::new(1, inputs, outputs, 0);
-        assert!(!tx.verify_ecdsa_signature(&[0u8; 64], &[2u8; 33], &[9u8; 32]));
+        assert!(tx.verify_authorization(NET, &get_prevout).is_ok());
     }
 
     #[test]
@@ -2165,7 +1979,7 @@ mod tests {
 
     /// P0-3 & P0-4 regression:
     /// 1. Multi-input transaction spending 2 distinct PQ keys (v0 ML-DSA-65 + v1 ML-DSA-87)
-    ///    via per-input `SNIG` witnesses MUST pass both `verify_signature_only` and
+    ///    via per-input `SNIG` witnesses MUST pass both `check_authorization_format` and
     ///    `verify_authorization_with_heights`, and reject key-swap/tampering.
     /// 2. `v3` Recovery Vault `HotTimelockedSpend` MUST fail closed when
     ///    `authoritative_confirm_height` is `None`.
@@ -2203,7 +2017,7 @@ mod tests {
             vec![TransactionOutput::new(24_900_000_000, desc_b.to_script_pubkey())],
             0,
         );
-        let sighash = tx.signature_hash();
+        let sighash = tx.signature_hash(NET, &[prev_a.clone(), prev_b.clone()]).unwrap();
         let sig_a = TransactionSignatureData {
             scheme: SignatureSchemeType::Dilithium,
             security_level: 3,
@@ -2219,7 +2033,7 @@ mod tests {
         tx.inputs_mut()[0].set_witness(vec![encode_input_sig_witness(&sig_a).expect("enc a")]);
         tx.inputs_mut()[1].set_witness(vec![encode_input_sig_witness(&sig_b).expect("enc b")]);
 
-        assert!(tx.verify_signature_only().is_ok());
+        assert!(tx.check_authorization_format().is_ok());
         let lookup = |h: &[u8; 32], v: u32| -> Option<(TransactionOutput, Option<u64>)> {
             if *h == txid_a && v == 0 {
                 Some((prev_a.clone(), Some(10)))
@@ -2229,12 +2043,12 @@ mod tests {
                 None
             }
         };
-        assert!(tx.verify_authorization_with_heights(50, lookup).is_ok());
+        assert!(tx.verify_authorization_with_heights(NET, 50, lookup).is_ok());
 
         // Swapping input 1 witness to kp_a MUST fail prevout binding!
         let mut bad_tx = tx.clone();
         bad_tx.inputs_mut()[1].set_witness(vec![encode_input_sig_witness(&sig_a).expect("enc a")]);
-        assert!(bad_tx.verify_authorization_with_heights(50, lookup).is_err());
+        assert!(bad_tx.verify_authorization_with_heights(NET, 50, lookup).is_err());
 
         // P0-4: v3 Recovery Vault HotTimelockedSpend with authoritative_confirm_height = None MUST fail closed!
         let recovery_kp = crate::crypto::quantum::SlhDsaVaultKeyPair::generate()
@@ -2253,7 +2067,7 @@ mod tests {
             vec![TransactionOutput::new(4_900_000_000, desc_b.to_script_pubkey())],
             0,
         );
-        let v3_sighash = v3_tx.signature_hash();
+        let v3_sighash = v3_tx.signature_hash(NET, &[v3_prev.clone()]).unwrap();
         let hot_digest = crate::types::witness_program::vault_hot_sighash(&v3_sighash);
         let hot_witness = VaultSpendWitness {
             path: VaultSpendPath::HotTimelockedSpend {
@@ -2277,24 +2091,83 @@ mod tests {
         };
         assert!(
             v3_tx
-                .verify_authorization_with_heights(500, none_height_lookup)
+                .verify_authorization_with_heights(NET, 500, none_height_lookup)
                 .is_err(),
             "v3 hot spend MUST fail closed when authoritative DB confirm height is None"
         );
     }
-}
 
-/// Enum representing different types of transaction scripts
-#[derive(Debug, Clone, PartialEq)]
-pub enum ScriptType {
-    /// Pay to Public Key Hash
-    P2PKH,
-    /// Pay to Script Hash
-    P2SH,
-    /// Pay to Witness Public Key Hash
-    P2WPKH,
-    /// Pay to Witness Script Hash
-    P2WSH,
+    #[test]
+    fn reserved_soft_fork_accepts_arbitrary_witness_without_legacy_signature() {
+        use crate::types::witness_program::OutputDescriptor;
+
+        let v4_desc = OutputDescriptor::reserved_soft_fork(4, vec![0x42; 32]).unwrap();
+        let v4_prev = TransactionOutput::new(10_000, v4_desc.to_script_pubkey());
+        let v4_txid = [0x44u8; 32];
+        let dest = OutputDescriptor::reserved_soft_fork(5, vec![0x55; 32])
+            .unwrap()
+            .to_script_pubkey();
+
+        let lookup = |h: &[u8; 32], v: u32| -> Option<(TransactionOutput, Option<u64>)> {
+            if *h == v4_txid && v == 0 {
+                Some((v4_prev.clone(), Some(10)))
+            } else {
+                None
+            }
+        };
+
+        // 1. Multi-item witness with SNIG-prefixed first item + >64 KiB STARK-sized proof item,
+        //    with NO legacy transaction-level signature_data, must pass consensus.
+        let mut tx = Transaction::new(
+            2,
+            vec![TransactionInput::new_with_witness(
+                v4_txid,
+                0,
+                vec![],
+                0xffff_ffff,
+                vec![
+                    b"SNIG_future_soft_fork_payload".to_vec(),
+                    vec![0xaa; 150_000],
+                    b"control_block".to_vec(),
+                ],
+            )],
+            vec![TransactionOutput::new(9_000, dest.clone())],
+            0,
+        );
+        assert!(
+            tx.verify_authorization_with_heights(NET, 50, lookup)
+                .is_ok(),
+            "v4 soft-fork spend with multi-item/SNIG-prefixed/large witness and no signature_data must pass consensus"
+        );
+        // Relay policy still rejects it (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`).
+        assert!(tx.spends_reserved_soft_fork(|h, v| lookup(h, v).map(|(o, _)| o)));
+        assert!(tx.check_authorization_format().is_err());
+
+        // 2. Empty witness without signature_data also passes consensus.
+        tx.inputs_mut()[0].set_witness(vec![]);
+        assert!(tx
+            .verify_authorization_with_heights(NET, 50, lookup)
+            .is_ok());
+
+        // 3. Non-empty signature_script is still forbidden (txid non-malleability).
+        let mut bad_script = tx.clone();
+        bad_script.inputs_mut()[0].signature_script = vec![0x01];
+        assert!(bad_script
+            .verify_authorization_with_heights(NET, 50, lookup)
+            .is_err());
+
+        // 4. Unused legacy signature_data when only v4 inputs are spent is still rejected.
+        let mut unused_sig = tx.clone();
+        unused_sig.set_signature_data(TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: 5,
+            public_key: vec![0x55; 2592],
+            data: vec![0x11; 4627],
+        });
+        assert!(unused_sig
+            .verify_authorization_with_heights(NET, 50, lookup)
+            .is_err());
+    }
 }
 
 // Type aliases for compatibility

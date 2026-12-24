@@ -7,6 +7,7 @@ pub mod connection;
 pub mod peer_identity;
 pub mod discovery;
 pub mod eclipse_prevention;
+mod event_feed;
 pub mod identity_verification;
 pub mod message;
 pub mod network_proxy;

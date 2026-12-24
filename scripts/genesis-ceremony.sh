@@ -135,9 +135,9 @@ echo
 
 if [[ "$SKIP_SPECS" -eq 0 && -x "./scripts/verify-specs.sh" ]]; then
   if command -v everystate >/dev/null 2>&1; then
-    echo "[1/2] Running 43/43 everystate TLA+ formal verification suite..."
+    echo "[1/2] Running the everystate TLA+ formal verification suite..."
     ./scripts/verify-specs.sh >/dev/null
-    echo "✓ All 43/43 formal proofs passed."
+    echo "✓ All formal proofs passed."
     echo
   else
     echo "[1/2] Note: everystate CLI not installed on this host; skipping local TLA+ check (run ./scripts/verify-specs.sh on workstation/CI)."

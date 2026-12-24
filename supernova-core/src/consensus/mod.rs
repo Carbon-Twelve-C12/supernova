@@ -3,6 +3,7 @@
 /// Provides algorithms and rules governing the blockchain consensus,
 /// including difficulty adjustment, block validation, and fork resolution.
 pub mod capabilities;
+pub mod chain_params;
 pub mod chainwork;
 pub mod checkpoint;
 pub mod difficulty;
@@ -28,6 +29,7 @@ mod security_fix_tests;
 pub use capabilities::{
     CapabilityError, ConsensusCapabilityManifest, NetworkProfile, WitnessCapability,
 };
+pub use chain_params::ChainParams;
 pub use chainwork::{work_from_target, work_to_u64_saturating, Work};
 pub use header_mmr::{
     HeaderMmr, HeaderMmrError, HeaderMmrLeaf, HeaderMmrProof, MmrProofStep, WeightedMmrNode,

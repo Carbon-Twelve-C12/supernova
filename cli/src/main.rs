@@ -55,7 +55,7 @@ struct Cli {
     rpc_password: Option<String>,
 
     /// Bearer API key for authenticated JSON-RPC (required on mainnet)
-    #[arg(long, env = "SUPERNOVA_API_KEY")]
+    #[arg(long, env = "SUPERNOVA_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     #[arg(short, long)]

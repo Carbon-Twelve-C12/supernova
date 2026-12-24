@@ -453,6 +453,11 @@ impl MempoolConfig {
 }
 
 impl GeneralConfig {
+    /// Whether `chain_id` names the real network.
+    pub fn is_mainnet(&self) -> bool {
+        matches!(self.chain_id.as_str(), "mainnet" | "supernova-mainnet")
+    }
+
     pub fn validate(&self) -> Result<(), NodeConfigValidationError> {
         if self.chain_id.trim().is_empty() {
             return Err(NodeConfigValidationError::MissingField(
@@ -903,6 +908,11 @@ impl NodeConfig {
         Ok(())
     }
 
+    /// Whether mainnet safeguards apply.
+    pub fn is_production_or_mainnet(&self) -> bool {
+        matches!(self.node.environment, NetworkEnvironment::Production) || self.node.is_mainnet()
+    }
+
     pub fn validate(&self) -> Result<(), NodeConfigValidationError> {
         // Validate per-module config first
         self.network.validate()?;
@@ -946,13 +956,34 @@ impl NodeConfig {
         }
 
         // P0-5 & P0-6: Hard-gate Lightning and Testnet/Faucet off in Production / Mainnet.
-        let is_production_or_mainnet = matches!(
-            self.node.environment,
-            NetworkEnvironment::Production
-        ) || matches!(
-            self.node.chain_id.as_str(),
-            "mainnet" | "supernova-mainnet"
-        );
+        let is_production_or_mainnet = self.is_production_or_mainnet();
+        // `environment` and `chain_id` are separate settings that must agree. An unknown
+        // chain id starts a private chain with testnet rules, so a misspelled mainnet id
+        // would leave the operator on the wrong chain without the mainnet safeguards.
+        let is_mainnet_id = self.node.is_mainnet();
+        let is_production = matches!(self.node.environment, NetworkEnvironment::Production);
+        if is_production != is_mainnet_id
+            || (!is_mainnet_id && self.node.chain_id.to_ascii_lowercase().contains("mainnet"))
+        {
+            return Err(NodeConfigValidationError::InvalidValue(format!(
+                "node.chain_id '{}' and node.environment {:?} do not match: mainnet needs \
+                 chain_id \"supernova-mainnet\" and environment \"Production\", and no other \
+                 network may use either",
+                self.node.chain_id, self.node.environment
+            )));
+        }
+        if is_production_or_mainnet && !self.api.enable_auth {
+            return Err(NodeConfigValidationError::InvalidValue(
+                "api.enable_auth must be true on mainnet: any local program could spend from \
+                 the node's wallet"
+                    .to_string(),
+            ));
+        }
+        if let Err(e) = crate::api::client_ip::TrustedProxies::parse(&self.api.trusted_proxies) {
+            return Err(NodeConfigValidationError::InvalidValue(format!(
+                "api.trusted_proxies: {e}"
+            )));
+        }
         if is_production_or_mainnet && self.node.enable_lightning {
             return Err(NodeConfigValidationError::InvalidValue(
                 "node.enable_lightning must be false in Production/mainnet v1.0 \
@@ -973,20 +1004,6 @@ impl NodeConfig {
             self.node.environment,
             NetworkEnvironment::Production | NetworkEnvironment::Testnet
         );
-        const PLACEHOLDER_MARKERS: &[&str] = &[
-            "change-me",
-            "changeme",
-            "replace-me",
-            "replaceme",
-            "replace_with",
-            "replace",
-            "placeholder",
-            "example",
-            "default",
-            "test",
-            "secret",
-            "demo",
-        ];
         let has_invalid_or_missing_keys = match self.api.api_keys.as_ref() {
             None => true,
             Some(keys) if keys.is_empty() => true,
@@ -994,7 +1011,7 @@ impl NodeConfig {
                 let trimmed = k.trim();
                 let lowered = trimmed.to_ascii_lowercase();
                 trimmed.len() < 32
-                    || PLACEHOLDER_MARKERS.iter().any(|m| lowered.contains(m))
+                    || crate::api::PLACEHOLDER_KEY_MARKERS.iter().any(|m| lowered.contains(m))
             }),
         };
 
@@ -1137,6 +1154,95 @@ mod env_override_tests {
             cfg.storage.db_path,
             std::path::PathBuf::from("/tmp/supernova-env-test-db")
         );
+    }
+}
+
+#[cfg(test)]
+mod shipped_config_tests {
+    use super::*;
+    use config::{Config, File};
+
+    fn load(path: &std::path::Path) -> NodeConfig {
+        Config::builder()
+            .add_source(Config::try_from(&NodeConfig::default()).unwrap())
+            .add_source(File::from(path))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Every configuration we ship must start and accept a full block from a miner.
+    #[test]
+    fn shipped_configs_are_usable() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut problems = Vec::new();
+        for file in [
+            "config/mainnet.toml",
+            "config/mainnet.docker.toml",
+            "config/node.toml",
+            "config/testnet.toml",
+            "deployments/exchange-kit/node.mainnet.toml",
+            "deployments/exchange-kit/node.testnet.toml",
+            "deployments/testnet/config/bootstrap-node.toml",
+            "deployments/testnet/config/faucet-node.toml",
+            "deployments/testnet/config/miner-node.toml",
+            "deployments/testnet/config/seed-node-1.toml",
+            "deployments/testnet/config/seed-node-2.toml",
+        ] {
+            let mut cfg = load(&root.join(file));
+            // submitblock carries the block as hex: two characters per byte.
+            if cfg.api.max_json_payload_size * 1024 * 1024
+                <= 2 * supernova_core::types::block::MAX_BLOCK_SIZE
+            {
+                problems.push(format!("{file}: max_json_payload_size refuses full blocks"));
+            }
+            if cfg.node.enable_lightning {
+                problems.push(format!("{file}: enables unaudited Lightning"));
+            }
+            cfg.storage.db_path = tmp.path().join("data");
+            cfg.backup.backup_dir = tmp.path().join("backups");
+            cfg.checkpoint.data_dir = tmp.path().join("checkpoints");
+            cfg.api.api_keys = Some(vec!["0123456789abcdef".repeat(3)]);
+            if let Err(e) = cfg.validate() {
+                problems.push(format!("{file}: {e}"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        assert!(
+            NodeConfig::default().api.max_json_payload_size * 1024 * 1024
+                > 2 * supernova_core::types::block::MAX_BLOCK_SIZE
+        );
+    }
+
+    #[test]
+    fn unsafe_mainnet_settings_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mainnet = NodeConfig::default();
+        mainnet.network.max_peers = 500;
+        mainnet.storage.db_path = tmp.path().join("data");
+        mainnet.backup.backup_dir = tmp.path().join("backups");
+        mainnet.node.chain_id = "supernova-mainnet".to_string();
+        mainnet.node.environment = NetworkEnvironment::Production;
+        mainnet.testnet.enabled = false;
+        mainnet.testnet.enable_faucet = false;
+        mainnet.api.api_keys = Some(vec!["0123456789abcdef".repeat(3)]);
+        mainnet.validate().expect("baseline mainnet config");
+
+        type Change = fn(&mut NodeConfig);
+        let cases: [(&str, Change); 4] = [
+            // A typo would silently start a private chain with testnet rules.
+            ("misspelled chain id", |c| c.node.chain_id = "Mainnet".to_string()),
+            ("production on another chain", |c| c.node.chain_id = "supernova-testnet".to_string()),
+            ("mainnet marked as development", |c| c.node.environment = NetworkEnvironment::Development),
+            ("no authentication", |c| c.api.enable_auth = false),
+        ];
+        for (name, change) in cases {
+            let mut cfg = mainnet.clone();
+            change(&mut cfg);
+            assert!(cfg.validate().is_err(), "{name} was accepted");
+        }
     }
 }
 

@@ -1,8 +1,16 @@
 # ADR-0005: Fork resolution v2
 
-**Status:** Accepted (supersedes v1 heuristic that shipped in 0.9.9-FRC)
+**Status:** Superseded in part by [ADR-0011](0011-pre-genesis-consensus-changes.md) (2026-12-23).
+Originally accepted as the replacement of the v1 heuristic in 0.9.9-FRC.
 **Date ratified:** 2025-09-29 (RC4 consistency)
 **Scope:** Consensus
+
+> **What applies today.** The valid chain with the most work wins, without a timing score and
+> without a limit on the depth of a reorg. With equal work, the chain that was active first stays.
+> Points 3 and "Max reorg depth" below no longer apply. Checkpoints (1), counting only validated
+> work (2) and the timestamp rules (4) still do. The live rule is in
+> `node/src/storage/persistence.rs`; the modules named below are a library that running nodes do
+> not use to choose their chain.
 
 ---
 

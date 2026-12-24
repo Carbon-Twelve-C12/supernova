@@ -230,10 +230,19 @@ pub enum MLDSASecurityLevel {
     Level5,
 }
 
+/// Returns `true` if `pk` is a degenerate ML-DSA public key whose `t1` polynomial vector
+/// (`pk[32..]`) is all zero. Per FIPS 204, `t1 == 0` collapses `Az - c·t1·2^d` to `Az` and
+/// allows trivial universal forgeries on any verifier that only checks key length.
+pub fn is_degenerate_mldsa_pubkey(pk: &[u8]) -> bool {
+    pk.len() <= 32 || pk[32..].iter().all(|&b| b == 0)
+}
+
 impl Default for MLDSAPublicKey {
     fn default() -> Self {
+        // Fill with 0x55 rather than 0x00 so an uninitialized placeholder can never form
+        // a degenerate `t1 = 0` public key that accepts trivial FIPS 204 forgeries.
         Self {
-            bytes: vec![0u8; ML_DSA_65_PK_LEN], // ML-DSA-65 public key size (1952 bytes)
+            bytes: vec![0x55u8; ML_DSA_65_PK_LEN], // ML-DSA-65 public key size (1952 bytes)
             security_level: MLDSASecurityLevel::default(),
         }
     }
@@ -494,6 +503,11 @@ impl SlhDsaVaultKeyPair {
 impl MLDSAPublicKey {
     /// Verify a signature using finalized NIST FIPS 204 ML-DSA.
     pub fn verify(&self, message: &[u8], signature: &MLDSASignature) -> Result<bool, QuantumError> {
+        if is_degenerate_mldsa_pubkey(&self.bytes) {
+            return Err(QuantumError::InvalidKey(
+                "Degenerate ML-DSA public key (all-zero t1 vector)".to_string(),
+            ));
+        }
         match self.security_level {
             MLDSASecurityLevel::Level2 => {
                 let pk_arr: [u8; ML_DSA_44_PK_LEN] =
@@ -624,15 +638,16 @@ impl MLDSAPrivateKey {
     pub fn sign(&self, message: &[u8]) -> Result<MLDSASignature, QuantumError> {
         match self.public_key.security_level {
             MLDSASecurityLevel::Level2 => {
-                let sk_arr: [u8; ML_DSA_44_SK_LEN] =
+                let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_44_SK_LEN]> = zeroize::Zeroizing::new(
                     self.secret_bytes.as_slice().try_into().map_err(|_| {
                         QuantumError::InvalidKey(format!(
                             "Invalid ML-DSA-44 secret key length: expected {}, got {}",
                             ML_DSA_44_SK_LEN,
                             self.secret_bytes.len()
                         ))
-                    })?;
-                let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    })?,
+                );
+                let sk = ml_dsa_44::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                     QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
                 })?;
                 let sig = sk
@@ -643,15 +658,16 @@ impl MLDSAPrivateKey {
                 })
             }
             MLDSASecurityLevel::Level3 => {
-                let sk_arr: [u8; ML_DSA_65_SK_LEN] =
+                let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_65_SK_LEN]> = zeroize::Zeroizing::new(
                     self.secret_bytes.as_slice().try_into().map_err(|_| {
                         QuantumError::InvalidKey(format!(
                             "Invalid ML-DSA-65 secret key length: expected {}, got {}",
                             ML_DSA_65_SK_LEN,
                             self.secret_bytes.len()
                         ))
-                    })?;
-                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    })?,
+                );
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                     QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
                 })?;
                 let sig = sk
@@ -662,15 +678,16 @@ impl MLDSAPrivateKey {
                 })
             }
             MLDSASecurityLevel::Level5 => {
-                let sk_arr: [u8; ML_DSA_87_SK_LEN] =
+                let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_87_SK_LEN]> = zeroize::Zeroizing::new(
                     self.secret_bytes.as_slice().try_into().map_err(|_| {
                         QuantumError::InvalidKey(format!(
                             "Invalid ML-DSA-87 secret key length: expected {}, got {}",
                             ML_DSA_87_SK_LEN,
                             self.secret_bytes.len()
                         ))
-                    })?;
-                let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                    })?,
+                );
+                let sk = ml_dsa_87::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                     QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
                 })?;
                 let sig = sk
@@ -1311,15 +1328,16 @@ impl QuantumKeyPair {
         match self.parameters.scheme {
             QuantumScheme::Dilithium => match SecurityLevel::from(self.parameters.security_level) {
                 SecurityLevel::Low => {
-                    let sk_arr: [u8; ML_DSA_44_SK_LEN] =
+                    let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_44_SK_LEN]> = zeroize::Zeroizing::new(
                         self.secret_key.as_slice().try_into().map_err(|_| {
                             QuantumError::InvalidKey(format!(
                                 "Invalid ML-DSA-44 secret key length: expected {}, got {}",
                                 ML_DSA_44_SK_LEN,
                                 self.secret_key.len()
                             ))
-                        })?;
-                    let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        })?,
+                    );
+                    let sk = ml_dsa_44::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                         QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
                     })?;
                     let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
@@ -1328,15 +1346,16 @@ impl QuantumKeyPair {
                     Ok(signature.to_vec())
                 }
                 SecurityLevel::Medium => {
-                    let sk_arr: [u8; ML_DSA_65_SK_LEN] =
+                    let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_65_SK_LEN]> = zeroize::Zeroizing::new(
                         self.secret_key.as_slice().try_into().map_err(|_| {
                             QuantumError::InvalidKey(format!(
                                 "Invalid ML-DSA-65 secret key length: expected {}, got {}",
                                 ML_DSA_65_SK_LEN,
                                 self.secret_key.len()
                             ))
-                        })?;
-                    let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        })?,
+                    );
+                    let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                         QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
                     })?;
                     let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
@@ -1345,15 +1364,16 @@ impl QuantumKeyPair {
                     Ok(signature.to_vec())
                 }
                 SecurityLevel::High => {
-                    let sk_arr: [u8; ML_DSA_87_SK_LEN] =
+                    let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_87_SK_LEN]> = zeroize::Zeroizing::new(
                         self.secret_key.as_slice().try_into().map_err(|_| {
                             QuantumError::InvalidKey(format!(
                                 "Invalid ML-DSA-87 secret key length: expected {}, got {}",
                                 ML_DSA_87_SK_LEN,
                                 self.secret_key.len()
                             ))
-                        })?;
-                    let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        })?,
+                    );
+                    let sk = ml_dsa_87::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                         QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
                     })?;
                     let signature = sk.try_sign(message, FIPS_PURE_CONTEXT).map_err(|e| {
@@ -1510,10 +1530,13 @@ impl QuantumKeyPair {
                 // Generate quantum signature (NIST FIPS 204 ML-DSA)
                 let quantum_sig = match SecurityLevel::from(self.parameters.security_level) {
                     SecurityLevel::Low => {
-                        let sk_arr: [u8; ML_DSA_44_SK_LEN] = quantum_sk.try_into().map_err(|_| {
-                            QuantumError::InvalidKey("Invalid ML-DSA-44 secret key length".to_string())
-                        })?;
-                        let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_44_SK_LEN]> =
+                            zeroize::Zeroizing::new(quantum_sk.try_into().map_err(|_| {
+                                QuantumError::InvalidKey(
+                                    "Invalid ML-DSA-44 secret key length".to_string(),
+                                )
+                            })?);
+                        let sk = ml_dsa_44::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                             QuantumError::InvalidKey(format!("Invalid ML-DSA-44 secret key: {}", e))
                         })?;
                         sk.try_sign(message, FIPS_PURE_CONTEXT)
@@ -1521,10 +1544,13 @@ impl QuantumKeyPair {
                             .to_vec()
                     }
                     SecurityLevel::Medium => {
-                        let sk_arr: [u8; ML_DSA_65_SK_LEN] = quantum_sk.try_into().map_err(|_| {
-                            QuantumError::InvalidKey("Invalid ML-DSA-65 secret key length".to_string())
-                        })?;
-                        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_65_SK_LEN]> =
+                            zeroize::Zeroizing::new(quantum_sk.try_into().map_err(|_| {
+                                QuantumError::InvalidKey(
+                                    "Invalid ML-DSA-65 secret key length".to_string(),
+                                )
+                            })?);
+                        let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                             QuantumError::InvalidKey(format!("Invalid ML-DSA-65 secret key: {}", e))
                         })?;
                         sk.try_sign(message, FIPS_PURE_CONTEXT)
@@ -1532,10 +1558,13 @@ impl QuantumKeyPair {
                             .to_vec()
                     }
                     SecurityLevel::High => {
-                        let sk_arr: [u8; ML_DSA_87_SK_LEN] = quantum_sk.try_into().map_err(|_| {
-                            QuantumError::InvalidKey("Invalid ML-DSA-87 secret key length".to_string())
-                        })?;
-                        let sk = ml_dsa_87::PrivateKey::try_from_bytes(sk_arr).map_err(|e| {
+                        let sk_arr: zeroize::Zeroizing<[u8; ML_DSA_87_SK_LEN]> =
+                            zeroize::Zeroizing::new(quantum_sk.try_into().map_err(|_| {
+                                QuantumError::InvalidKey(
+                                    "Invalid ML-DSA-87 secret key length".to_string(),
+                                )
+                            })?);
+                        let sk = ml_dsa_87::PrivateKey::try_from_bytes(*sk_arr).map_err(|e| {
                             QuantumError::InvalidKey(format!("Invalid ML-DSA-87 secret key: {}", e))
                         })?;
                         sk.try_sign(message, FIPS_PURE_CONTEXT)
@@ -1565,6 +1594,11 @@ impl QuantumKeyPair {
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<bool, QuantumError> {
         match self.parameters.scheme {
             QuantumScheme::Dilithium => {
+                if is_degenerate_mldsa_pubkey(&self.public_key) {
+                    return Err(QuantumError::InvalidKey(
+                        "Degenerate ML-DSA public key (all-zero t1 vector)".to_string(),
+                    ));
+                }
                 match SecurityLevel::from(self.parameters.security_level) {
                     SecurityLevel::Low => {
                         let pk_arr: [u8; ML_DSA_44_PK_LEN] =
@@ -2120,6 +2154,27 @@ mod tests {
             !result,
             "Verification with wrong message should return false"
         );
+    }
+
+    #[test]
+    fn test_degenerate_all_zero_mldsa_pubkey_rejected() {
+        let zero_65 = MLDSAPublicKey {
+            bytes: vec![0u8; ML_DSA_65_PK_LEN],
+            security_level: MLDSASecurityLevel::Level3,
+        };
+        let sig_65 = MLDSASignature {
+            bytes: vec![0u8; ML_DSA_65_SIG_LEN],
+        };
+        assert!(zero_65.verify(b"msg", &sig_65).is_err());
+        assert!(verify_quantum_signature(
+            &vec![0u8; ML_DSA_87_PK_LEN],
+            b"msg",
+            &vec![0u8; ML_DSA_87_SIG_LEN],
+            QuantumParameters::with_security_level(QuantumScheme::Dilithium, 5),
+        )
+        .is_err());
+        // Default placeholder must never be all-zero t1.
+        assert!(!is_degenerate_mldsa_pubkey(&MLDSAPublicKey::default().bytes));
     }
 
     #[test]

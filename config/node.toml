@@ -52,7 +52,7 @@ duplicate_cache_size = 1000
 duplicate_cache_ttl = 120
 heartbeat_interval = 10
 validation_mode = "Strict"
-max_transmit_size = 5242880
+max_transmit_size = 16777216
 explicit_relays = 3
 
 [storage]
@@ -129,9 +129,9 @@ enable_docs = true
 # to reduce log volume and avoid surfacing operator queries.
 detailed_logging = true
 
-# Maximum JSON payload size in megabytes. 5 MB covers block-template / batch
-# transaction submission without exposing the server to memory pressure.
-max_json_payload_size = 5
+# Maximum JSON payload size in megabytes. submitblock carries a block of up to
+# 16 MiB as hex (32 MiB), so a lower limit refuses the miner's own full blocks.
+max_json_payload_size = 36
 
 # Per-request timeout in seconds.
 request_timeout = 30

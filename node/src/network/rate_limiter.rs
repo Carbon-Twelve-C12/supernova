@@ -4,7 +4,7 @@
 //! to prevent DoS attacks and ensure fair resource usage.
 
 use serde_json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -23,7 +23,14 @@ pub enum MessageType {
     PeerDiscovery,
     /// General messages (Ping, Pong, Status, etc.)
     General,
+    /// Newly mined blocks (Block, NewBlock, CompactBlock)
+    BlockRelay,
 }
+
+/// How long a violation counts towards a ban.
+const VIOLATION_MEMORY: Duration = Duration::from_secs(600);
+/// Window for the gossip budgets, which are stated per minute.
+const RELAY_WINDOW: Duration = Duration::from_secs(60);
 
 /// Rate limiting errors
 #[derive(Debug, Error)]
@@ -81,6 +88,10 @@ pub struct RateLimitConfig {
     pub general_message_limit: usize,
     /// Global message limit (total messages per minute)
     pub global_message_limit: usize,
+    /// Maximum gossiped transactions accepted from one IP per minute
+    pub relayed_transaction_limit: usize,
+    /// Maximum gossiped blocks accepted from one IP per minute
+    pub relayed_block_limit: usize,
     /// Enable exponential backoff for violations
     pub exponential_backoff_enabled: bool,
     /// Base backoff duration (multiplied by 2^violations)
@@ -92,7 +103,9 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            per_ip_limit: 100,
+            // Covers all of a peer's own messages together, so it must not be lower than
+            // the per-type limits below: at 100 it banned peers for ordinary sync.
+            per_ip_limit: 1500,
             ip_window: Duration::from_secs(60),
             per_subnet_limit: 1000,
             subnet_window: Duration::from_secs(60),
@@ -109,9 +122,11 @@ impl Default for RateLimitConfig {
             // protecting against runaway block/header request floods.
             block_request_limit: 300,         // Max 300 block/header requests per minute per peer
             transaction_broadcast_limit: 100, // Max 100 transaction broadcasts per minute per peer
-            peer_discovery_limit: 5,          // Max 5 peer discovery messages per minute per peer
+            peer_discovery_limit: 30,         // Max 30 status/discovery messages per minute per peer
             general_message_limit: 1000,      // Max 1000 general messages per minute per peer
             global_message_limit: 10000,      // Max 10000 messages per minute total
+            relayed_transaction_limit: 2000,
+            relayed_block_limit: 240,
             exponential_backoff_enabled: true,
             base_backoff_duration: Duration::from_secs(1),  // Base: 1 second
             max_backoff_duration: Duration::from_secs(300), // Max: 5 minutes
@@ -128,6 +143,11 @@ struct IpRateLimit {
     message_type_requests: HashMap<MessageType, Vec<Instant>>,
     /// Number of violations
     violations: usize,
+    /// Gossip accepted per type. Kept apart from `message_type_requests` because the
+    /// delivering peer is usually not its author.
+    relayed: HashMap<MessageType, VecDeque<Instant>>,
+    /// When the last violation happened, so old ones can lapse
+    last_violation: Option<Instant>,
     /// Number of violations per message type
     message_type_violations: HashMap<MessageType, usize>,
     /// Ban expiry time if banned
@@ -147,6 +167,8 @@ impl IpRateLimit {
             requests: Vec::new(),
             message_type_requests: HashMap::new(),
             violations: 0,
+            relayed: HashMap::new(),
+            last_violation: None,
             message_type_violations: HashMap::new(),
             banned_until: None,
             backoff_until: None,
@@ -168,6 +190,20 @@ impl IpRateLimit {
             
             self.last_cleanup = now;
         }
+    }
+
+    /// Count one violation, first forgetting earlier ones that have lapsed. Without
+    /// this, a long-lived connection is eventually banned for rare, unrelated bursts.
+    fn count_violation(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_violation
+            .is_some_and(|t| now.duration_since(t) > VIOLATION_MEMORY)
+        {
+            self.violations = 0;
+        }
+        self.last_violation = Some(now);
+        self.violations += 1;
     }
 
     /// Check if currently banned
@@ -252,7 +288,7 @@ impl IpRateLimit {
 
     /// SECURITY FIX [P1-010]: Record a violation and apply exponential backoff
     fn record_violation(&mut self, config: &RateLimitConfig) {
-        self.violations += 1;
+        self.count_violation();
         
         if config.exponential_backoff_enabled {
             let backoff = self.calculate_backoff_duration(
@@ -270,7 +306,7 @@ impl IpRateLimit {
             .or_insert(0);
         *violations += 1;
 
-        self.violations += 1;
+        self.count_violation();
         if config.exponential_backoff_enabled {
             let backoff = self.calculate_backoff_duration(
                 config.base_backoff_duration,
@@ -506,6 +542,7 @@ impl NetworkRateLimiter {
             MessageType::TransactionBroadcast => self.config.transaction_broadcast_limit,
             MessageType::PeerDiscovery => self.config.peer_discovery_limit,
             MessageType::General => self.config.general_message_limit,
+            MessageType::BlockRelay => self.config.relayed_block_limit,
         };
 
         // Check per-message-type rate limit
@@ -525,7 +562,9 @@ impl NetworkRateLimiter {
                     MessageType::BlockRequest => metrics.block_request_violations += 1,
                     MessageType::TransactionBroadcast => metrics.transaction_broadcast_violations += 1,
                     MessageType::PeerDiscovery => metrics.peer_discovery_violations += 1,
-                    MessageType::General => metrics.general_message_violations += 1,
+                    MessageType::General | MessageType::BlockRelay => {
+                        metrics.general_message_violations += 1
+                    }
                 }
             }
 
@@ -729,6 +768,57 @@ impl NetworkRateLimiter {
         Ok(())
     }
 
+    /// Whether `ip` is currently banned.
+    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        self.ip_limits
+            .read()
+            .map(|limits| limits.get(&ip).is_some_and(IpRateLimit::is_banned))
+            .unwrap_or(false)
+    }
+
+    /// Charge one gossiped message to the peer that delivered it.
+    ///
+    /// Over the limit the message is dropped, but no violation is recorded: the peer
+    /// is normally relaying somebody else's data, and banning it would let any
+    /// attacker split the network by flooding through honest nodes. Each type has its
+    /// own budget, so a transaction flood cannot use up the one blocks need.
+    pub fn check_relayed(&self, ip: IpAddr, msg_type: MessageType) -> Result<(), RateLimitError> {
+        let max = match msg_type {
+            MessageType::TransactionBroadcast => self.config.relayed_transaction_limit,
+            MessageType::BlockRelay => self.config.relayed_block_limit,
+            MessageType::BlockRequest => self.config.block_request_limit,
+            MessageType::PeerDiscovery => self.config.peer_discovery_limit,
+            MessageType::General => self.config.general_message_limit,
+        };
+        if let Ok(mut metrics) = self.metrics.write() {
+            metrics.total_requests += 1;
+        }
+        let mut limits = self.ip_limits.write().map_err(|_| {
+            warn!("IP limits lock poisoned");
+            RateLimitError::GlobalRateLimitExceeded
+        })?;
+        let limit = limits.entry(ip).or_insert_with(IpRateLimit::new);
+        limit.clear_expired_ban();
+        if let Some(until) = limit.banned_until {
+            return Err(RateLimitError::IpBanned(ip, until));
+        }
+        let now = Instant::now();
+        let accepted = limit.relayed.entry(msg_type).or_default();
+        while accepted
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > RELAY_WINDOW)
+        {
+            accepted.pop_front();
+        }
+        if accepted.len() >= max {
+            drop(limits);
+            self.record_rejection();
+            return Err(RateLimitError::MessageTypeRateLimitExceeded(ip, msg_type, max));
+        }
+        accepted.push_back(now);
+        Ok(())
+    }
+
     /// Check subnet rate limit
     fn check_subnet_limit(&self, ip: IpAddr) -> Result<(), RateLimitError> {
         let subnet = match ip {
@@ -812,6 +902,11 @@ impl NetworkRateLimiter {
                             .requests
                             .iter()
                             .any(|&t| now.duration_since(t) <= self.config.ip_window * 2)
+                        || limit
+                            .relayed
+                            .values()
+                            .filter_map(|accepted| accepted.back())
+                            .any(|&t| now.duration_since(t) <= RELAY_WINDOW)
                 });
             }
         }

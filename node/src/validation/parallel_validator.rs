@@ -14,6 +14,7 @@
 //! - UTXO lookups can be parallelized (with proper locking)
 
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,8 +24,9 @@ use tracing::{debug, info, warn};
 
 use super::sig_cache::{SignatureCache, SignatureCacheKey, SignatureType};
 use super::checkpoints::is_checkpoint;
+use supernova_core::consensus::capabilities::NetworkProfile;
 use supernova_core::types::Block;
-use supernova_core::types::transaction::Transaction;
+use supernova_core::types::transaction::{Transaction, TransactionOutput};
 
 // ============================================================================
 // Configuration
@@ -54,6 +56,8 @@ pub struct ParallelValidatorConfig {
     pub enable_checkpoints: bool,
     /// Current chain tip height (for IBD detection)
     pub current_height: u64,
+    /// Network whose signatures are accepted
+    pub network: NetworkProfile,
 }
 
 impl Default for ParallelValidatorConfig {
@@ -66,6 +70,7 @@ impl Default for ParallelValidatorConfig {
             enable_sig_cache: true,
             enable_checkpoints: true,
             current_height: 0,
+            network: NetworkProfile::Mainnet,
         }
     }
 }
@@ -225,7 +230,7 @@ impl ParallelBlockValidator {
     ///
     /// # Arguments
     /// * `block` - The block to validate
-    /// * `get_prev_output` - Closure to fetch previous output script for an input
+    /// * `get_prev_output` - Closure to fetch a previous output and its confirmation height
     ///
     /// # Returns
     /// * `Ok(BlockValidationResult)` - Validation succeeded
@@ -236,7 +241,7 @@ impl ParallelBlockValidator {
         get_prev_output: F,
     ) -> Result<BlockValidationResult, ParallelValidationError>
     where
-        F: Fn(&[u8; 32], u32) -> Option<Vec<u8>> + Sync,
+        F: Fn(&[u8; 32], u32) -> Option<(TransactionOutput, Option<u64>)> + Sync,
     {
         let start = Instant::now();
         let block_hash = block.hash();
@@ -286,13 +291,13 @@ impl ParallelBlockValidator {
                 // Parallel validation using rayon
                 non_coinbase_txs
                     .par_iter()
-                    .map(|(idx, tx)| self.validate_transaction_scripts(*idx, tx, &get_prev_output))
+                    .map(|(idx, tx)| self.validate_transaction_scripts(*idx, tx, height, &get_prev_output))
                     .collect()
             } else {
                 // Sequential validation for small blocks
                 non_coinbase_txs
                     .iter()
-                    .map(|(idx, tx)| self.validate_transaction_scripts(*idx, tx, &get_prev_output))
+                    .map(|(idx, tx)| self.validate_transaction_scripts(*idx, tx, height, &get_prev_output))
                     .collect()
             };
 
@@ -333,10 +338,11 @@ impl ParallelBlockValidator {
         &self,
         tx_index: usize,
         tx: &Transaction,
+        height: u64,
         get_prev_output: &F,
     ) -> Result<TxValidationResult, ParallelValidationError>
     where
-        F: Fn(&[u8; 32], u32) -> Option<Vec<u8>> + Sync,
+        F: Fn(&[u8; 32], u32) -> Option<(TransactionOutput, Option<u64>)> + Sync,
     {
         let start = Instant::now();
         let tx_hash = tx.hash();
@@ -348,63 +354,55 @@ impl ParallelBlockValidator {
             return Err(ParallelValidationError::Cancelled);
         }
 
-        // Validate each input
-        for (input_index, input) in tx.inputs().iter().enumerate() {
-            // Check for timeout on this transaction
-            if start.elapsed() > self.config.max_tx_validation_time {
-                return Err(ParallelValidationError::TxValidationTimeout {
-                    tx_index,
-                    tx_hash,
-                });
-            }
-
-            // Get the previous output script
-            let prev_tx_hash = input.prev_tx_hash();
-            let prev_output_index = input.prev_output_index();
-
-            let prev_script = get_prev_output(&prev_tx_hash, prev_output_index).ok_or_else(|| {
+        let mut prevouts = HashMap::with_capacity(tx.inputs().len());
+        for input in tx.inputs() {
+            let outpoint = (input.prev_tx_hash(), input.prev_output_index());
+            let prevout = get_prev_output(&outpoint.0, outpoint.1).ok_or_else(|| {
                 ParallelValidationError::TransactionValidation {
                     tx_index,
                     reason: format!(
                         "Previous output not found: {:02x?}:{}",
-                        &prev_tx_hash[..4],
-                        prev_output_index
+                        &outpoint.0[..4],
+                        outpoint.1
                     ),
                 }
             })?;
+            prevouts.insert(outpoint, prevout);
+        }
 
-            // Check signature cache
-            let cache_key = SignatureCacheKey::from_scripts(
-                tx_hash,
-                input_index as u32,
-                input.signature_script(),
-                &prev_script,
-            );
+        // Everything the verdict depends on: the transaction with its witnesses, the spent
+        // outputs and the height.
+        let spent: Vec<_> = tx
+            .inputs()
+            .iter()
+            .filter_map(|i| prevouts.get(&(i.prev_tx_hash(), i.prev_output_index())))
+            .collect();
+        let context = bincode::serialize(&(height, spent))
+            .map_err(|e| ParallelValidationError::Internal(e.to_string()))?;
+        let cache_key = SignatureCacheKey::from_scripts(tx.wtxid(), 0, &[], &context);
 
-            if let Some(cached_valid) = self.sig_cache.check_key(&cache_key) {
+        let valid = match self.sig_cache.check_key(&cache_key) {
+            Some(cached) => {
                 cache_hits += 1;
-                if !cached_valid {
-                    return Err(ParallelValidationError::SignatureVerification {
-                        tx_index,
-                        input_index,
-                    });
-                }
-                continue; // Skip to next input
+                cached
             }
-
-            // Actually verify the script
-            let valid = self.verify_script(input.signature_script(), &prev_script, tx, input_index);
-
-            // Cache the result
-            self.sig_cache.insert_key(cache_key, valid, SignatureType::Unknown);
-            sigs_verified += 1;
-
-            if !valid {
-                return Err(ParallelValidationError::SignatureVerification {
-                    tx_index,
-                    input_index,
-                });
+            None => {
+                let valid = tx
+                    .verify_authorization_with_heights(self.config.network, height, |txid, vout| {
+                        prevouts.get(&(*txid, vout)).cloned()
+                    })
+                    .is_ok();
+                self.sig_cache
+                    .insert_key(cache_key, valid, SignatureType::Unknown);
+                sigs_verified += 1;
+                valid
             }
+        };
+        if !valid {
+            return Err(ParallelValidationError::SignatureVerification {
+                tx_index,
+                input_index: 0,
+            });
         }
 
         Ok(TxValidationResult {
@@ -416,29 +414,6 @@ impl ParallelBlockValidator {
             cache_hits,
             sigs_verified,
         })
-    }
-
-    /// Verify a script pair (sig_script + prev_script)
-    ///
-    /// Delegates to `Transaction::verify_signature`, the canonical
-    /// signature/script verification path used elsewhere in supernova-core
-    /// (legacy P2PKH ECDSA, extended/quantum signature data, and fail-closed
-    /// rejection of unsupported script types). This ensures parallel
-    /// validation enforces the exact same rules as the serial path rather
-    /// than a separate, weaker approximation.
-    fn verify_script(
-        &self,
-        sig_script: &[u8],
-        prev_script: &[u8],
-        tx: &Transaction,
-        input_index: usize,
-    ) -> bool {
-        // Empty scripts are invalid
-        if sig_script.is_empty() && prev_script.is_empty() {
-            return false;
-        }
-
-        tx.verify_signature(sig_script, prev_script, input_index)
     }
 
     /// Check if validation should be skipped for a checkpoint
@@ -475,7 +450,7 @@ impl ParallelBlockValidator {
 pub async fn validate_with_timeout(
     validator: &ParallelBlockValidator,
     block: &Block,
-    get_prev_output: impl Fn(&[u8; 32], u32) -> Option<Vec<u8>> + Sync,
+    get_prev_output: impl Fn(&[u8; 32], u32) -> Option<(TransactionOutput, Option<u64>)> + Sync,
 ) -> Result<BlockValidationResult, ParallelValidationError> {
     let max_time = validator.config.max_validation_time;
     let block_hash = block.hash();
@@ -562,37 +537,23 @@ mod tests {
         assert!(validator.cancelled.load(Ordering::Relaxed));
     }
 
-    /// Regression test for the verify_script() stub: it used to accept any
-    /// non-empty (sig_script, prev_script) pair unconditionally. It must now
-    /// delegate to `Transaction::verify_signature` and reject scripts that
-    /// don't correspond to a supported, correctly-signed script type.
+    /// An unsigned spend must be refused, whatever its scripts contain.
     #[test]
-    fn test_verify_script_rejects_forged_nonempty_scripts() {
-        use supernova_core::types::transaction::{
-            Transaction, TransactionInput, TransactionOutput,
-        };
+    fn unauthorized_spends_are_refused() {
+        use supernova_core::types::transaction::TransactionInput;
 
-        let config = create_test_config();
-        let validator = ParallelBlockValidator::new(config);
-
+        let validator = ParallelBlockValidator::new(create_test_config());
         let input = TransactionInput::new([1u8; 32], 0, vec![0xde, 0xad, 0xbe, 0xef], 0xffffffff);
-        let output = TransactionOutput::new(50, vec![0x76, 0xa9]); // dummy, unused directly
-        let tx = Transaction::new(1, vec![input], vec![output], 0);
-
-        // Non-empty sig_script + non-empty prev_script that does not match any
-        // known script type (P2PKH/P2SH/P2WPKH/P2WSH) must be rejected, not
-        // rubber-stamped as valid.
-        let sig_script = vec![0xde, 0xad, 0xbe, 0xef];
-        let bogus_prev_script = vec![0xff, 0xff, 0xff];
-
-        let valid = validator.verify_script(&sig_script, &bogus_prev_script, &tx, 0);
-        assert!(
-            !valid,
-            "verify_script must not accept a forged/unsupported script pair"
-        );
-
-        // Both-empty case remains explicitly rejected (unchanged behavior).
-        assert!(!validator.verify_script(&[], &[], &tx, 0));
+        let tx = Transaction::new(1, vec![input], vec![TransactionOutput::new(50, vec![1])], 0);
+        for script in [vec![], vec![0xff, 0xff, 0xff], vec![0x76, 0xa9]] {
+            let result = validator.validate_transaction_scripts(1, &tx, 10, &|_, _| {
+                Some((TransactionOutput::new(100, script.clone()), Some(1)))
+            });
+            assert!(matches!(
+                result,
+                Err(ParallelValidationError::SignatureVerification { .. })
+            ));
+        }
     }
 }
 

@@ -448,6 +448,9 @@ impl Block {
 
     /// Verify the coinbase witness commitment per BIP-141 rules.
     ///
+    /// - The coinbase MUST NOT carry `signature_data`, and may carry a witness only together
+    ///   with a commitment output. Neither the txid nor the wtxid of a coinbase covers these
+    ///   bytes, so otherwise any relayer could pad a block without changing its hash.
     /// - Whenever ANY non-coinbase transaction carries `signature_data` or per-input
     ///   witness data, a valid `WITNESS_COMMITMENT_HEADER` output in the coinbase is
     ///   **mandatory** (omitting it fails consensus).
@@ -459,15 +462,18 @@ impl Block {
         let Some(coinbase) = self.transactions.first() else {
             return false;
         };
+        if coinbase.signature_data().is_some() {
+            return false;
+        }
         let commitment_output = coinbase.outputs().iter().rev().find(|out| {
             out.script_pubkey().len() >= 38
                 && out.script_pubkey().starts_with(&WITNESS_COMMITMENT_HEADER)
         });
         let Some(out) = commitment_output else {
             // Only witness-free blocks (e.g., genesis or coinbase-only blocks) may omit
-            // the witness commitment output. Any block carrying PQ signatures or witnesses
-            // MUST commit to them in the coinbase.
-            return !self.has_witness_transactions();
+            // the witness commitment output. Any block carrying PQ signatures or witnesses,
+            // in the coinbase too, MUST commit to them.
+            return !self.has_witness_transactions() && !coinbase.has_witness();
         };
         let Some(first_input) = coinbase.inputs().first() else {
             return false;
@@ -929,7 +935,9 @@ mod tests {
         );
         let unsigned_txid = spend_tx.txid();
 
-        let sig_bytes = vault_kp.sign(&spend_tx.signature_hash()).unwrap();
+        let network = crate::consensus::capabilities::NetworkProfile::Regtest;
+        let sighash = spend_tx.signature_hash(network, std::slice::from_ref(&prevout)).unwrap();
+        let sig_bytes = vault_kp.sign(&sighash).unwrap();
         spend_tx.set_signature_data(TransactionSignatureData {
             scheme: SignatureSchemeType::SlhDsaVault,
             security_level: 5,
@@ -947,7 +955,7 @@ mod tests {
 
         // Consensus authorization with versioned SLH-DSA Cold Vault output succeeds
         assert!(spend_tx
-            .verify_authorization(|txid, vout| {
+            .verify_authorization(network, |txid, vout| {
                 if *txid == [0xAAu8; 32] && vout == 0 {
                     Some(prevout.clone())
                 } else {
@@ -999,6 +1007,29 @@ mod tests {
         );
         stripped_cb_block.transactions[0] = cb_no_commit;
         assert!(!stripped_cb_block.verify_witness_commitment());
+
+        // Neither the txid nor the wtxid of a coinbase covers its signature data, so a relayer
+        // could use it to pad the block without changing its hash.
+        let mut padded = block.clone();
+        if let Some(sig) = block.transactions[1].signature_data().cloned() {
+            padded.transactions[0].set_signature_data(sig);
+        }
+        assert_eq!(padded.hash(), block.hash());
+        assert!(padded.verify_merkle_root());
+        assert!(!padded.verify_witness_commitment());
+
+        // The same goes for a coinbase witness in a block without a commitment.
+        let mut plain = Block::new_with_params(
+            2,
+            [0u8; 32],
+            vec![Transaction::new_coinbase()],
+            0x1d00ffff,
+        );
+        assert!(plain.verify_witness_commitment());
+        let unpadded = plain.hash();
+        plain.transactions[0].inputs_mut()[0].set_witness(vec![vec![0; 1_000]]);
+        assert_eq!(plain.hash(), unpadded);
+        assert!(!plain.verify_witness_commitment());
 
         // 3. Archival witness pruning preserves header.merkle_root bit-for-bit & slashes size >80%
         let pruned = block.prune_witnesses();

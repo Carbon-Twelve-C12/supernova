@@ -5,6 +5,7 @@
 
 use super::safe_arithmetic::{safe_add, safe_sub, ArithmeticError};
 use super::transaction::{Transaction, TransactionOutput};
+use crate::consensus::capabilities::NetworkProfile;
 
 /// Extension trait for Transaction to add safe arithmetic methods
 pub trait TransactionSafe {
@@ -20,6 +21,7 @@ pub trait TransactionSafe {
     /// Validate transaction with overflow checking
     fn validate_safe(
         &self,
+        network: NetworkProfile,
         get_output: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> bool;
 }
@@ -47,6 +49,7 @@ impl TransactionSafe for Transaction {
 
     fn validate_safe(
         &self,
+        network: NetworkProfile,
         get_output: impl Fn(&[u8; 32], u32) -> Option<TransactionOutput>,
     ) -> bool {
         // Check basic structure
@@ -70,19 +73,7 @@ impl TransactionSafe for Transaction {
             None => return false, // Missing inputs
         }
 
-        // Verify signatures (delegates to existing method)
-        for (i, input) in self.inputs().iter().enumerate() {
-            let prev_output = match get_output(&input.prev_tx_hash(), input.prev_output_index()) {
-                Some(output) => output,
-                None => return false,
-            };
-
-            if !self.verify_signature(input.signature_script(), &prev_output.pub_key_script, i) {
-                return false;
-            }
-        }
-
-        true
+        self.verify_authorization(network, get_output).is_ok()
     }
 }
 
@@ -137,6 +128,6 @@ mod tests {
         let get_output = |_: &[u8; 32], _: u32| Some(TransactionOutput::new(100_000, vec![]));
 
         // Should fail due to output overflow
-        assert!(!tx.validate_safe(&get_output));
+        assert!(!tx.validate_safe(NetworkProfile::Regtest, &get_output));
     }
 }

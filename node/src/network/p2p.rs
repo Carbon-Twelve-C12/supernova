@@ -6,6 +6,7 @@ use crate::{
         behaviour::{SupernovaBehaviour, SupernovaBehaviourEvent},
         discovery::PeerDiscovery,
         eclipse_prevention::EclipseRiskLevel,
+        event_feed::EventFeed,
         identity_verification::IdentityVerificationSystem,
         peer::{self, PeerInfo, PeerState},
         peer_manager::{ConnectionLimits, PeerManager},
@@ -16,6 +17,7 @@ use crate::{
         },
     },
 };
+use supernova_core::consensus::chainwork::{work_from_target, Work};
 use supernova_core::{Block, BlockHeader, Transaction};
 use futures::StreamExt;
 use libp2p::{
@@ -26,7 +28,7 @@ use libp2p::{
     kad::{store::MemoryStore, Behaviour as Kademlia},
     mdns::{self, tokio::Behaviour as Mdns},
     noise,
-    swarm::{Swarm, SwarmEvent},
+    swarm::{dial_opts::DialOpts, Swarm, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId,
 };
 use sha2::{Digest, Sha256};
@@ -34,7 +36,10 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, RwLock};
@@ -143,6 +148,10 @@ pub enum NetworkCommand {
         total_difficulty: u64,
     },
 
+    /// Difficulty the chain currently requires. Blocks with far less work are not
+    /// relayed, so passing junk through honest nodes costs real proof of work.
+    SetRelayDifficulty { bits: u32 },
+
     /// Ban a peer for misbehavior
     BanPeer {
         peer_id: PeerId,
@@ -246,8 +255,11 @@ pub enum NetworkEvent {
     /// General network error
     NetworkError(String),
 
-    /// Peer banned
+    /// Peer banned. If it was connected, `PeerDisconnected` came first.
     PeerBanned(PeerId),
+
+    /// A message addressed to one peer could not be sent, so no answer will come
+    DirectedSendFailed { peer_id: PeerId, error: String },
 
     /// Peer added to trusted list
     PeerAddedToTrusted(PeerId),
@@ -264,6 +276,17 @@ pub enum NetworkEvent {
 enum SwarmCommand {
     Dial(Multiaddr),
     Publish(TopicHash, Vec<u8>),
+    /// Send a directed envelope to one connected peer
+    PublishDirected {
+        target: PeerId,
+        data: Vec<u8>,
+    },
+    /// Tell gossipsub whether a received message may be passed on
+    ReportValidation {
+        message_id: gossipsub::MessageId,
+        source: PeerId,
+        acceptance: gossipsub::MessageAcceptance,
+    },
     /// Forcibly disconnect a peer (e.g. when the peer cap is exceeded)
     Disconnect(PeerId),
     Stop,
@@ -281,6 +304,259 @@ struct PqAndSecurityCtx {
     pending_pq_handshakes:
         Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>>>,
     banned_peers: Arc<RwLock<HashMap<PeerId, Instant>>>,
+    limits: InboundLimits,
+    /// Compact difficulty from `SetRelayDifficulty`; 0 until the chain reports it.
+    relay_bits: Arc<AtomicU32>,
+    /// How often each block hash was passed on recently. See `MAX_RELAYS_PER_BLOCK`.
+    relayed_blocks: Arc<Mutex<HashMap<[u8; 32], u8>>>,
+}
+
+/// Limits on connections other nodes open to us. Outbound connections are chosen by
+/// the operator and only count towards the overall cap.
+#[derive(Debug, Clone, Copy)]
+struct InboundLimits {
+    max_inbound: usize,
+    max_per_subnet: usize,
+}
+
+impl Default for InboundLimits {
+    fn default() -> Self {
+        Self {
+            max_inbound: ConnectionLimits::default().max_inbound,
+            max_per_subnet: 3,
+        }
+    }
+}
+
+/// A block is relayed only if it has at least 1/16 of the work the tip requires. That
+/// leaves room for two maximum downward retargets, more than any allowed reorg spans.
+const RELAY_WORK_DIVISOR: u64 = 16;
+
+/// Variants of one block passed on before the rest are ignored. Data the block hash
+/// does not cover can be altered for free, and each variant is a new gossip message.
+const MAX_RELAYS_PER_BLOCK: u8 = 4;
+
+/// Largest header and block batches this node requests, and so accepts.
+const MAX_HEADERS_PER_MESSAGE: usize = 256;
+const MAX_BLOCKS_PER_MESSAGE: usize = 128;
+
+/// Bytes per minute sent over the shared `messages` topic, which reaches every peer,
+/// to nodes that predate per-peer inboxes.
+const LEGACY_DIRECTED_BYTES_PER_MINUTE: usize = 16 * 1024 * 1024;
+
+/// Messages, and bytes in them, on their way from the swarm thread to the event loop.
+const EVENT_QUEUE_LEN: usize = 512;
+const EVENT_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+
+/// What may wait for one peer to announce its topics. Only small requests are sent that
+/// early.
+const MAX_HELD_MESSAGES: usize = 16;
+const MAX_HELD_BYTES: usize = 64 * 1024;
+
+fn inbox_topic_name(prefix: &str, peer: &PeerId) -> String {
+    format!("{}/inbox/{}", prefix, peer)
+}
+
+/// Identity of a gossip message for the duplicate cache.
+///
+/// Blocks and transactions are passed on by everybody, so equal content is one message.
+/// Everything else is between neighbours. There each publication counts, or a request
+/// could not be repeated until the cache forgets the first one. The topic is part of
+/// the identity because the cache also remembers messages on topics nobody reads.
+fn gossip_message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
+    let topic = message.topic.as_str();
+    let mut hasher = Sha256::new();
+    hasher.update((topic.len() as u64).to_le_bytes());
+    hasher.update(topic);
+    if matches!(topic.rsplit('/').next(), Some("blocks" | "transactions")) {
+        hasher.update([0]);
+    } else {
+        let source = message.source.map(|p| p.to_bytes()).unwrap_or_default();
+        hasher.update([1]);
+        hasher.update((source.len() as u64).to_le_bytes());
+        hasher.update(source);
+        hasher.update(message.sequence_number.unwrap_or_default().to_le_bytes());
+    }
+    hasher.update(&message.data);
+    gossipsub::MessageId::from(hasher.finalize().to_vec())
+}
+
+/// Directed messages for connected peers whose topics are not known yet. gossipsub
+/// learns them shortly after the connection opens; until then a message has nowhere to
+/// go, and the first request to a new peer would be lost.
+#[derive(Default)]
+struct HeldMessages(HashMap<PeerId, Vec<Vec<u8>>>);
+
+impl HeldMessages {
+    /// Returns `false` if there is no room for `data`.
+    fn hold(&mut self, target: PeerId, data: Vec<u8>) -> bool {
+        let held = self.0.entry(target).or_default();
+        let bytes: usize = held.iter().map(Vec::len).sum();
+        let fits =
+            held.len() < MAX_HELD_MESSAGES && bytes.saturating_add(data.len()) <= MAX_HELD_BYTES;
+        if fits {
+            held.push(data);
+        }
+        fits
+    }
+
+    fn take(&mut self, target: &PeerId) -> Vec<Vec<u8>> {
+        self.0.remove(target).unwrap_or_default()
+    }
+}
+
+/// Sends directed envelopes from the swarm thread.
+struct DirectedSender {
+    topic_prefix: String,
+    held: HeldMessages,
+    /// Start of the current minute and bytes sent over the shared topic in it.
+    legacy_window: (Instant, usize),
+}
+
+impl DirectedSender {
+    fn new(topic_prefix: String) -> Self {
+        Self {
+            topic_prefix,
+            held: HeldMessages::default(),
+            legacy_window: (Instant::now(), 0),
+        }
+    }
+
+    /// Publish `data` for `target`, or keep it until the peer has announced its topics.
+    fn send(
+        &mut self,
+        gossip: &mut Gossipsub,
+        target: PeerId,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        let inbox = scoped_inbox_hash(&self.topic_prefix, &target);
+        let (ready, has_inbox) = gossip
+            .all_peers()
+            .find(|(id, _)| **id == target)
+            .map(|(_, topics)| (!topics.is_empty(), topics.contains(&&inbox)))
+            .ok_or("not connected")?;
+        if !ready {
+            return if self.held.hold(target, data) {
+                Ok(())
+            } else {
+                Err("too much is waiting for it to announce its topics".to_string())
+            };
+        }
+        let topic = if has_inbox {
+            inbox
+        } else {
+            // Older node: only the shared topic reaches it, and that goes to every
+            // peer, so spend little there.
+            if self.legacy_window.0.elapsed() > Duration::from_secs(60) {
+                self.legacy_window = (Instant::now(), 0);
+            }
+            self.legacy_window.1 = self.legacy_window.1.saturating_add(data.len());
+            if self.legacy_window.1 > LEGACY_DIRECTED_BYTES_PER_MINUTE {
+                return Err("shared-topic budget used up".to_string());
+            }
+            scoped_topic_hash(&self.topic_prefix, "messages")
+        };
+        gossip
+            .publish(topic, data)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// `peer` announced its topics: send what was waiting for them.
+    fn topics_known(&mut self, gossip: &mut Gossipsub, peer: PeerId) -> Result<(), String> {
+        self.held
+            .take(&peer)
+            .into_iter()
+            .map(|data| self.send(gossip, peer, data))
+            .fold(Ok(()), Result::and)
+    }
+}
+
+/// Tell whoever waits for an answer from `peer_id` that there will be none.
+fn report_unsent(feed: &mut EventFeed<SwarmEventWrapper>, peer_id: PeerId, error: String) {
+    warn!("Failed to send directed message to {}: {}", peer_id, error);
+    if !feed.offer(SwarmEventWrapper::DirectedSendFailed { peer_id, error }, 0) {
+        warn!("Dropping DirectedSendFailed event (event loop is busy)");
+    }
+}
+
+/// Recipient of a directed `(peer id, Message)` envelope, read without decoding the
+/// rest. bincode writes a string as a little-endian u64 length followed by its bytes.
+fn envelope_target(data: &[u8]) -> Option<PeerId> {
+    let (len, rest) = data.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+    if len > 128 {
+        return None;
+    }
+    std::str::from_utf8(rest.get(..len)?).ok()?.parse().ok()
+}
+
+/// The /24 (IPv4) or /64 (IPv6) an address belongs to. `None` for loopback and private
+/// addresses, where many nodes legitimately share a network (containers, NAT, labs).
+fn public_subnet(ip: IpAddr) -> Option<[u8; 8]> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    if let Some(v4) = v4 {
+        let [a, b, c, _] = v4.octets();
+        return (!v4.is_loopback() && !v4.is_private() && !v4.is_link_local())
+            .then_some([0, 0, 0, 0, 4, a, b, c]);
+    }
+    let IpAddr::V6(v6) = ip else { return None };
+    if v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 {
+        return None;
+    }
+    let mut net = [0u8; 8];
+    net.copy_from_slice(&v6.octets()[..8]);
+    Some(net)
+}
+
+impl PqAndSecurityCtx {
+    async fn forget_peer(
+        &self,
+        peer_id: &PeerId,
+        connected_peers: &RwLock<HashMap<PeerId, PeerInfo>>,
+        stats: &RwLock<NetworkStats>,
+        event_sender: &mpsc::Sender<NetworkEvent>,
+    ) -> bool {
+        P2PNetwork::forget_peer(
+            peer_id,
+            connected_peers,
+            &self.pq_sessions,
+            &self.pending_pq_handshakes,
+            stats,
+            event_sender,
+        )
+        .await
+    }
+
+    /// Whether a block with valid proof of work is worth passing on. Its header chooses
+    /// its own difficulty, so on its own that proof can cost next to nothing.
+    fn worth_relaying(&self, block: &Block) -> bool {
+        let bits = self.relay_bits.load(Ordering::Relaxed);
+        if bits != 0 {
+            let header = BlockHeader::new(1, [0; 32], [0; 32], 0, bits, 0);
+            let required = work_from_target(&header.target()).unwrap_or(Work::zero());
+            let actual = work_from_target(&block.header.target()).unwrap_or(Work::zero());
+            if actual < required / Work::from(RELAY_WORK_DIVISOR) {
+                return false;
+            }
+        }
+        let Ok(mut relayed) = self.relayed_blocks.lock() else {
+            return true;
+        };
+        if relayed.len() >= 1024 {
+            relayed.clear();
+        }
+        let count = relayed.entry(block.hash()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count <= MAX_RELAYS_PER_BLOCK
+    }
+}
+
+fn scoped_inbox_hash(prefix: &str, peer: &PeerId) -> TopicHash {
+    gossipsub::IdentTopic::new(inbox_topic_name(prefix, peer)).hash()
 }
 
 fn scoped_topic_name(prefix: &str, name: &str) -> String {
@@ -300,11 +576,14 @@ enum SwarmEventWrapper {
     },
     ConnectionClosed {
         peer_id: PeerId,
+        /// Connections to this peer that are still open
+        remaining: u32,
     },
     IncomingConnection {
         local_addr: Multiaddr,
     },
     Message {
+        message_id: gossipsub::MessageId,
         peer_id: PeerId,
         source_peer: Option<PeerId>,
         topic: String,
@@ -315,6 +594,10 @@ enum SwarmEventWrapper {
     },
     Discovered {
         peers: Vec<PeerId>,
+    },
+    DirectedSendFailed {
+        peer_id: PeerId,
+        error: String,
     },
 }
 
@@ -331,9 +614,14 @@ impl SwarmEventWrapper {
                 endpoint: endpoint.get_remote_address().to_string(),
                 is_inbound: !endpoint.is_dialer(),
             }),
-            SwarmEvent::ConnectionClosed { peer_id, .. } => {
-                Ok(SwarmEventWrapper::ConnectionClosed { peer_id })
-            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            } => Ok(SwarmEventWrapper::ConnectionClosed {
+                peer_id,
+                remaining: num_established,
+            }),
             SwarmEvent::IncomingConnection { local_addr, .. } => {
                 Ok(SwarmEventWrapper::IncomingConnection { local_addr })
             }
@@ -344,8 +632,9 @@ impl SwarmEventWrapper {
                         gossipsub::Event::Message {
                             propagation_source,
                             message,
-                            ..
+                            message_id,
                         } => Ok(SwarmEventWrapper::Message {
+                            message_id,
                             peer_id: propagation_source,
                             source_peer: message.source,
                             topic: message.topic.to_string(),
@@ -433,6 +722,12 @@ pub struct P2PNetwork {
     quantum_p2p: Arc<supernova_core::network::quantum_p2p::QuantumP2PConfig>,
     /// Active post-quantum hybrid AEAD sessions indexed by peer
     pq_sessions: Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridPqSession>>>,
+    /// Handshakes we initiated that have not been answered yet
+    pending_pq_handshakes:
+        Arc<RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>>>,
+    /// Overall and inbound connection limits (see `set_connection_limits`)
+    max_peers: usize,
+    inbound_limits: InboundLimits,
     /// Storage backend
     storage: Arc<dyn crate::storage::Storage>,
 }
@@ -607,7 +902,10 @@ impl P2PNetwork {
                 )),
                 quantum_p2p,
                 pq_sessions: Arc::new(RwLock::new(HashMap::new())),
+                pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
                 storage,
+                max_peers: ConnectionLimits::default().max_peers,
+                inbound_limits: InboundLimits::default(),
             },
             command_sender,
             event_receiver,
@@ -654,6 +952,20 @@ impl P2PNetwork {
         session.decrypt_frame(frame)
     }
     
+    /// Set the connection limits from configuration (call before `start()`).
+    pub fn set_connection_limits(
+        &mut self,
+        max_peers: usize,
+        max_inbound: usize,
+        max_inbound_per_subnet: usize,
+    ) {
+        self.max_peers = max_peers;
+        self.inbound_limits = InboundLimits {
+            max_inbound,
+            max_per_subnet: max_inbound_per_subnet,
+        };
+    }
+
     /// Configure whether local mDNS peer discovery is active (call before `start()`).
     pub fn set_enable_mdns(&mut self, enable: bool) {
         self.enable_mdns = enable;
@@ -801,32 +1113,69 @@ impl P2PNetwork {
 
     /// Disconnect from a peer
     pub async fn disconnect_from_peer(&self, peer_id: &PeerId) -> Result<(), String> {
-        if let Some(tx) = self.swarm_cmd_tx.read().await.as_ref() {
-            debug!("Disconnecting from peer: {}", peer_id);
+        let swarm_cmd_tx = self.swarm_cmd_tx.read().await.clone();
+        let Some(tx) = swarm_cmd_tx else {
+            return Err("Network not running".to_string());
+        };
+        debug!("Disconnecting from peer: {}", peer_id);
 
-            // Actually close the underlying libp2p connection on the swarm thread
-            if let Err(e) = tx.try_send(SwarmCommand::Disconnect(*peer_id)) {
-                warn!("Failed to queue SwarmCommand::Disconnect for {}: {}", peer_id, e);
-            }
-
-            // Remove from connected peers
-            self.connected_peers.write().await.remove(peer_id);
-
-            // Update stats
-            let mut stats = self.stats.write().await;
-            stats.peers_connected = stats.peers_connected.saturating_sub(1);
-            drop(stats);
-
-            // Send event
-            let _ = self
-                .event_sender
-                .send(NetworkEvent::PeerDisconnected(*peer_id))
-                .await;
-
-            Ok(())
-        } else {
-            Err("Network not running".to_string())
+        // Actually close the underlying libp2p connection on the swarm thread
+        if let Err(e) = tx.send(SwarmCommand::Disconnect(*peer_id)).await {
+            warn!(
+                "Failed to queue SwarmCommand::Disconnect for {}: {}",
+                peer_id, e
+            );
         }
+        self.forget_peer_state(peer_id).await;
+        Ok(())
+    }
+
+    /// `forget_peer` for callers outside the event loop.
+    async fn forget_peer_state(&self, peer_id: &PeerId) -> bool {
+        Self::forget_peer(
+            peer_id,
+            &self.connected_peers,
+            &self.pq_sessions,
+            &self.pending_pq_handshakes,
+            &self.stats,
+            &self.event_sender,
+        )
+        .await
+    }
+
+    /// Drop everything kept for a connected peer. Returns whether there was anything.
+    ///
+    /// This is the only place that does so. We call it as soon as we decide to
+    /// disconnect, because a peer can hold up the closing of its connection, and again
+    /// when the connection has closed, when it finds nothing left to do.
+    async fn forget_peer(
+        peer_id: &PeerId,
+        connected_peers: &RwLock<HashMap<PeerId, PeerInfo>>,
+        pq_sessions: &RwLock<
+            HashMap<PeerId, supernova_core::network::quantum_p2p::HybridPqSession>,
+        >,
+        pending_pq_handshakes: &RwLock<
+            HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>,
+        >,
+        stats: &RwLock<NetworkStats>,
+        event_sender: &mpsc::Sender<NetworkEvent>,
+    ) -> bool {
+        {
+            // Held to the end, so a peer that reconnects meanwhile keeps its new state.
+            let mut peers = connected_peers.write().await;
+            let was_connected = peers.remove(peer_id).is_some();
+            pq_sessions.write().await.remove(peer_id);
+            pending_pq_handshakes.write().await.remove(peer_id);
+            if !was_connected {
+                return false;
+            }
+            stats.write().await.peers_connected = peers.len();
+        }
+        let _ = event_sender
+            .send(NetworkEvent::PeerDisconnected(*peer_id))
+            .await;
+        info!("Peer disconnected: {}", peer_id);
+        true
     }
 
     /// Start the network
@@ -857,11 +1206,12 @@ impl P2PNetwork {
                 .heartbeat_interval(Duration::from_secs(1)) // Fast mesh formation & maintenance
                 // 16 MiB transmit limit (aligned with 16M WU PQ blocks & config/mainnet.toml)
                 .max_transmit_size(16 * 1024 * 1024)
-                .message_id_fn(|msg| {
-                    use sha2::{Digest, Sha256};
-                    let digest = Sha256::digest(&msg.data);
-                    gossipsub::MessageId::from(digest.to_vec())
-                })
+                // Nothing is passed on until `admit_message` has checked it. The longer
+                // history gives a busy event loop time to answer before the message
+                // leaves the cache it would be forwarded from.
+                .validate_messages()
+                .history_length(20)
+                .message_id_fn(gossip_message_id)
                 .build()
                 .map_err(|e| format!("Failed to build gossipsub config: {}", e))?;
 
@@ -899,8 +1249,9 @@ impl P2PNetwork {
             );
 
             // Create behaviour
-            let behaviour =
+            let mut behaviour =
                 SupernovaBehaviour::new(self.local_peer_id, gossipsub, kademlia, mdns, identify);
+            behaviour.limit_inbound_connections(self.max_peers);
 
             // Create swarm with extended 60s idle connection timeout
             info!("Configuring swarm with 60-second idle connection timeout");
@@ -932,6 +1283,14 @@ impl P2PNetwork {
                 } else {
                     info!("✓ Subscribed to topic: {}", full_name);
                 }
+            }
+            let inbox = inbox_topic_name(&topic_prefix, &self.local_peer_id);
+            if let Err(e) = swarm
+                .behaviour_mut()
+                .gossipsub
+                .subscribe(&gossipsub::IdentTopic::new(inbox))
+            {
+                warn!("Failed to subscribe to own inbox topic: {}", e);
             }
             info!("All gossipsub topics configured successfully");
 
@@ -997,10 +1356,11 @@ impl P2PNetwork {
         &self,
         mut proxy_request_rx: Option<mpsc::Receiver<crate::network::network_proxy::ProxyRequest>>,
     ) -> Result<(), Box<dyn Error>> {
-        // Create larger channels and use non-blocking `try_send` from the swarm thread
-        // to eliminate bidirectional bounded-channel deadlock under bursts (W2-05).
+        // The swarm thread never blocks on the event loop, which eliminates bidirectional
+        // bounded-channel deadlock under bursts (W2-05).
         let (swarm_cmd_tx, mut swarm_cmd_rx) = mpsc::channel::<SwarmCommand>(512);
-        let (swarm_event_tx, mut swarm_event_rx) = mpsc::channel::<SwarmEventWrapper>(512);
+        let (mut swarm_events, mut swarm_event_rx) =
+            EventFeed::<SwarmEventWrapper>::new(EVENT_QUEUE_LEN, EVENT_QUEUE_BYTES);
 
         let event_sender = self.event_sender.clone();
         let stats = Arc::clone(&self.stats);
@@ -1010,14 +1370,13 @@ impl P2PNetwork {
         let banned_peers = Arc::clone(&self.banned_peers);
         let quantum_p2p = Arc::clone(&self.quantum_p2p);
         let pq_sessions = Arc::clone(&self.pq_sessions);
-        let pending_pq_handshakes: Arc<
-            RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>>,
-        > = Arc::new(RwLock::new(HashMap::new()));
+        let pending_pq_handshakes = Arc::clone(&self.pending_pq_handshakes);
         let local_peer_id = self.local_peer_id;
         let running = Arc::clone(&self.running);
         let network_id = self.network_id.clone();
         let topic_prefix = self.topic_prefix();
         let pq_topic_for_swarm = scoped_topic_hash(&topic_prefix, "pq-handshake");
+        let mut directed = DirectedSender::new(topic_prefix.clone());
         let bootstrap_nodes_for_loop = self.bootstrap_nodes.clone();
         let proxy_cached_stats = self.proxy_cached_stats.clone();
 
@@ -1053,11 +1412,37 @@ impl P2PNetwork {
             runtime.block_on(async move {
                 loop {
                     tokio::select! {
+                        () = swarm_events.deliver() => {}
+
                         // Handle commands to the swarm
                         Some(cmd) = swarm_cmd_rx.recv() => {
                             match cmd {
                                 SwarmCommand::Dial(addr) => {
-                                    let _ = swarm.dial(addr);
+                                    // Naming the peer makes libp2p skip the dial when we
+                                    // are already connected to it.
+                                    let peer = addr.iter().find_map(|p| match p {
+                                        libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+                                        _ => None,
+                                    });
+                                    let opts = match peer {
+                                        Some(id) => DialOpts::peer_id(id).addresses(vec![addr]).build(),
+                                        None => DialOpts::from(addr),
+                                    };
+                                    if let Err(e) = swarm.dial(opts) {
+                                        debug!("Dial not started: {}", e);
+                                    }
+                                }
+                                SwarmCommand::PublishDirected { target, data } => {
+                                    let gossip = &mut swarm.behaviour_mut().gossipsub;
+                                    if let Err(e) = directed.send(gossip, target, data) {
+                                        report_unsent(&mut swarm_events, target, e);
+                                    }
+                                }
+                                SwarmCommand::ReportValidation { message_id, source, acceptance } => {
+                                    swarm
+                                        .behaviour_mut()
+                                        .gossipsub
+                                        .report_message_validation_result(&message_id, &source, acceptance);
                                 }
                                 SwarmCommand::Publish(topic, data) => {
                                     info!("Executing SwarmCommand::Publish to topic: {:?}, data len: {}", topic, data.len());
@@ -1109,9 +1494,7 @@ impl P2PNetwork {
                                             endpoint: endpoint.get_remote_address().to_string(),
                                             is_inbound: !endpoint.is_dialer(),
                                         };
-                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
-                                            warn!("Dropping ConnectionEstablished event (channel full): {}", e);
-                                        }
+                                        swarm_events.connected(peer_id, num_established.get(), wrapped);
                                     }
                                     SwarmEvent::ConnectionClosed { peer_id, endpoint, cause, num_established, .. } => {
                                         warn!("✗ CONNECTION CLOSED with peer: {}", peer_id);
@@ -1136,9 +1519,14 @@ impl P2PNetwork {
                                             }
                                         }
                                         
-                                        let wrapped = SwarmEventWrapper::ConnectionClosed { peer_id };
-                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
-                                            warn!("Dropping ConnectionClosed event (channel full): {}", e);
+                                        if num_established == 0 {
+                                            swarm_events.closed(peer_id, SwarmEventWrapper::ConnectionClosed {
+                                                peer_id,
+                                                remaining: 0,
+                                            });
+                                            if !directed.held.take(&peer_id).is_empty() {
+                                                report_unsent(&mut swarm_events, peer_id, "disconnected".to_string());
+                                            }
                                         }
                                     }
                                     SwarmEvent::IncomingConnection { local_addr, send_back_addr, connection_id } => {
@@ -1148,8 +1536,8 @@ impl P2PNetwork {
                                         info!("  └─ Connection ID: {}", connection_id);
                                         
                                         let wrapped = SwarmEventWrapper::IncomingConnection { local_addr };
-                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
-                                            warn!("Dropping IncomingConnection event (channel full): {}", e);
+                                        if !swarm_events.offer(wrapped, 0) {
+                                            warn!("Dropping IncomingConnection event (event loop is busy)");
                                         }
                                     }
                                     SwarmEvent::OutgoingConnectionError { peer_id, error, connection_id } => {
@@ -1201,25 +1589,32 @@ impl P2PNetwork {
                                         match behaviour_event {
                                             SupernovaBehaviourEvent::Gossipsub(gossipsub_event) => {
                                                 match gossipsub_event {
-                                                    gossipsub::Event::Message { propagation_source, message, .. } => {
+                                                    gossipsub::Event::Message { propagation_source, message, message_id } => {
+                                                        let bytes = message.data.len();
                                                         let wrapped = SwarmEventWrapper::Message {
+                                                            message_id: message_id.clone(),
                                                             peer_id: propagation_source,
                                                             source_peer: message.source,
                                                             topic: message.topic.to_string(),
                                                             data: message.data,
                                                         };
-                                                        if let Err(e) = swarm_event_tx.try_send(wrapped) {
-                                                            warn!("Dropping gossipsub Message event (channel full): {}", e);
+                                                        if !swarm_events.offer(wrapped, bytes) {
+                                                            warn!("Dropping gossipsub Message event (event loop is busy)");
+                                                            swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                                                                &message_id,
+                                                                &propagation_source,
+                                                                gossipsub::MessageAcceptance::Ignore,
+                                                            );
                                                         }
                                                     }
                                                     gossipsub::Event::Subscribed { peer_id, topic } => {
                                                         info!("✓ Peer {} SUBSCRIBED to topic: {}", peer_id, topic);
                                                         if topic == pq_topic_for_swarm {
-                                                            if let Err(e) = swarm_event_tx
-                                                                .try_send(SwarmEventWrapper::PqTopicSubscribed { peer_id })
-                                                            {
-                                                                warn!("Dropping PqTopicSubscribed event (channel full): {}", e);
-                                                            }
+                                                            swarm_events.subscribed(peer_id, SwarmEventWrapper::PqTopicSubscribed { peer_id });
+                                                        }
+                                                        let gossip = &mut swarm.behaviour_mut().gossipsub;
+                                                        if let Err(e) = directed.topics_known(gossip, peer_id) {
+                                                            report_unsent(&mut swarm_events, peer_id, e);
                                                         }
                                                     }
                                                     gossipsub::Event::Unsubscribed { peer_id, topic } => {
@@ -1227,6 +1622,9 @@ impl P2PNetwork {
                                                     }
                                                     gossipsub::Event::GossipsubNotSupported { peer_id } => {
                                                         warn!("✗ Peer {} does NOT support gossipsub!", peer_id);
+                                                        if !directed.held.take(&peer_id).is_empty() {
+                                                            report_unsent(&mut swarm_events, peer_id, "gossipsub not supported".to_string());
+                                                        }
                                                     }
                                                     // All other gossipsub events are already handled above
                                                     #[allow(unreachable_patterns)]
@@ -1239,8 +1637,8 @@ impl P2PNetwork {
                                                 if let mdns::Event::Discovered(list) = mdns_event {
                                                     let peers: Vec<PeerId> = list.into_iter().map(|(peer_id, _)| peer_id).collect();
                                                     let wrapped = SwarmEventWrapper::Discovered { peers };
-                                                    if let Err(e) = swarm_event_tx.try_send(wrapped) {
-                                                        warn!("Dropping mDNS Discovered event (channel full): {}", e);
+                                                    if !swarm_events.offer(wrapped, 0) {
+                                                        warn!("Dropping mDNS Discovered event (event loop is busy)");
                                                     }
                                                 }
                                             }
@@ -1349,7 +1747,7 @@ impl P2PNetwork {
         // Maximum number of simultaneously connected peers (DoS bound on the
         // connected_peers map). Captured by value so the event-loop task can
         // enforce the cap without holding a reference to `self`.
-        let max_peers = self.peer_manager.max_peers();
+        let max_peers = self.max_peers;
 
         let pq_ctx = PqAndSecurityCtx {
             local_peer_id,
@@ -1358,6 +1756,9 @@ impl P2PNetwork {
             pq_sessions,
             pending_pq_handshakes,
             banned_peers: Arc::clone(&banned_peers),
+            limits: self.inbound_limits,
+            relay_bits: Arc::new(AtomicU32::new(0)),
+            relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let task = tokio::spawn(async move {
@@ -1409,7 +1810,7 @@ impl P2PNetwork {
                             &stats,
                             &connected_peers,
                             &bandwidth_tracker,
-                            &pq_ctx.banned_peers,
+                            &pq_ctx,
                             &topic_prefix,
                         ).await;
                         
@@ -1423,7 +1824,7 @@ impl P2PNetwork {
                                 &stats,
                                 &connected_peers,
                                 &bandwidth_tracker,
-                                &pq_ctx.banned_peers,
+                                &pq_ctx,
                                 &topic_prefix,
                             ).await;
                         }
@@ -1442,14 +1843,16 @@ impl P2PNetwork {
                             &connected_peers,
                             &bandwidth_tracker,
                             &swarm_cmd_tx,
+                            &event_sender,
+                            &pq_ctx,
                             (&network_id, &local_listen_addrs, &running),
                         ).await;
                     }
 
                     // Process swarm events with mandatory command checks to prevent starvation
-                    Some(event) = swarm_event_rx.recv() => {
+                    Some(queued) = swarm_event_rx.recv() => {
                         Self::handle_wrapped_swarm_event(
-                            event,
+                            queued.event,
                             &event_sender,
                             &stats,
                             &connected_peers,
@@ -1471,7 +1874,7 @@ impl P2PNetwork {
                                 &stats,
                                 &connected_peers,
                                 &bandwidth_tracker,
-                                &pq_ctx.banned_peers,
+                                &pq_ctx,
                                 &topic_prefix,
                             ).await;
                         }
@@ -1491,7 +1894,7 @@ impl P2PNetwork {
                                     &stats,
                                     &connected_peers,
                                     &bandwidth_tracker,
-                                    &pq_ctx.banned_peers,
+                                    &pq_ctx,
                                     &topic_prefix,
                                 ).await;
                                 continue; // Process more commands if available
@@ -1499,9 +1902,9 @@ impl P2PNetwork {
                             
                             // Then process one swarm event if available
                             match swarm_event_rx.try_recv() {
-                                Ok(event) => {
+                                Ok(queued) => {
                                     Self::handle_wrapped_swarm_event(
-                                        event,
+                                        queued.event,
                                         &event_sender,
                                         &stats,
                                         &connected_peers,
@@ -1527,7 +1930,7 @@ impl P2PNetwork {
                                 &stats,
                                 &connected_peers,
                                 &bandwidth_tracker,
-                                &pq_ctx.banned_peers,
+                                &pq_ctx,
                                 &topic_prefix,
                             ).await;
                         }
@@ -1593,7 +1996,7 @@ impl P2PNetwork {
         stats: &Arc<RwLock<NetworkStats>>,
         connected_peers: &Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
         bandwidth_tracker: &Arc<Mutex<BandwidthTracker>>,
-        banned_peers: &Arc<RwLock<HashMap<PeerId, Instant>>>,
+        pq_ctx: &PqAndSecurityCtx,
         topic_prefix: &str,
     ) {
         // Helper to broadcast a message
@@ -1681,12 +2084,13 @@ impl P2PNetwork {
             }
 
             NetworkCommand::SendToPeer { peer_id, message } => {
-                // Directed message envelope: `(target_peer_id_str, message)` published on scoped `"messages"`.
-                // Receivers decode this tuple on `"messages"` and process it ONLY if target == local_peer_id.
-                let topic = scoped_topic_hash(topic_prefix, "messages");
+                // Directed envelope `(target_peer_id_str, message)`. Receivers process it ONLY
+                // if target == local_peer_id.
                 if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
                     let data_len = data.len() as u64;
-                    let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                    let _ = swarm_cmd_tx
+                        .send(SwarmCommand::PublishDirected { target: peer_id, data })
+                        .await;
                     let mut stats_guard = stats.write().await;
                     stats_guard.messages_sent += 1;
                     stats_guard.bytes_sent += data_len;
@@ -1746,10 +2150,11 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = scoped_topic_hash(topic_prefix, "messages");
-                    let data =
-                        bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
-                    let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                    if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
+                        let _ = swarm_cmd_tx
+                            .send(SwarmCommand::PublishDirected { target: peer_id, data })
+                            .await;
+                    }
                 } else {
                     broadcast_message(
                         &message,
@@ -1770,10 +2175,11 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = scoped_topic_hash(topic_prefix, "messages");
-                    let data =
-                        bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
-                    let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                    if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
+                        let _ = swarm_cmd_tx
+                            .send(SwarmCommand::PublishDirected { target: peer_id, data })
+                            .await;
+                    }
                 } else {
                     broadcast_message(
                         &message,
@@ -1798,10 +2204,11 @@ impl P2PNetwork {
 
                 if let Some(peer_id) = preferred_peer {
                     // Handle SendToPeer directly without recursion
-                    let topic = scoped_topic_hash(topic_prefix, "messages");
-                    let data =
-                        bincode::serialize(&(peer_id.to_string(), message)).unwrap_or_default();
-                    let _ = swarm_cmd_tx.send(SwarmCommand::Publish(topic, data)).await;
+                    if let Ok(data) = bincode::serialize(&(peer_id.to_string(), message)) {
+                        let _ = swarm_cmd_tx
+                            .send(SwarmCommand::PublishDirected { target: peer_id, data })
+                            .await;
+                    }
                 } else {
                     broadcast_message(
                         &message,
@@ -1841,18 +2248,27 @@ impl P2PNetwork {
                 .await;
             }
 
+            NetworkCommand::SetRelayDifficulty { bits } => {
+                pq_ctx.relay_bits.store(bits, Ordering::Relaxed);
+            }
+
             NetworkCommand::BanPeer {
                 peer_id,
                 reason,
                 duration,
             } => {
                 let ban_duration = duration.unwrap_or(Duration::from_secs(3600));
-                banned_peers
+                pq_ctx
+                    .banned_peers
                     .write()
                     .await
                     .insert(peer_id, Instant::now() + ban_duration);
-                connected_peers.write().await.remove(&peer_id);
-                let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
+                // Waits for room: the swarm thread always gets to its commands, and a
+                // lost one would leave the connection open.
+                let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
+                pq_ctx
+                    .forget_peer(&peer_id, connected_peers, stats, event_sender)
+                    .await;
                 warn!(
                     "Banned and disconnected peer {} for {:?} (reason: {})",
                     peer_id, ban_duration, reason
@@ -1861,10 +2277,9 @@ impl P2PNetwork {
             }
 
             NetworkCommand::DisconnectPeer(peer_id) => {
-                connected_peers.write().await.remove(&peer_id);
-                let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
-                let _ = event_sender
-                    .send(NetworkEvent::PeerDisconnected(peer_id))
+                let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
+                pq_ctx
+                    .forget_peer(&peer_id, connected_peers, stats, event_sender)
                     .await;
             }
 
@@ -1918,6 +2333,9 @@ impl P2PNetwork {
             Message::Transaction { .. }
             | Message::BroadcastTransaction(_)
             | Message::TransactionAnnouncement { .. } => MessageType::TransactionBroadcast,
+            Message::Block(_) | Message::NewBlock { .. } | Message::CompactBlock(_) => {
+                MessageType::BlockRelay
+            }
             Message::GetBlocks(_)
             | Message::GetBlocksByHeight { .. }
             | Message::GetBlocksByHash { .. }
@@ -1952,6 +2370,200 @@ impl P2PNetwork {
         out
     }
 
+    /// Why a new connection must be refused, or `None` to keep it.
+    fn refuse_connection(
+        peers: &HashMap<PeerId, PeerInfo>,
+        remote_ip: Option<IpAddr>,
+        is_inbound: bool,
+        max_peers: usize,
+        limits: &InboundLimits,
+        rate_limiter: &RateLimiter,
+    ) -> Option<&'static str> {
+        if peers.len() >= max_peers {
+            return Some("peer cap reached");
+        }
+        if !is_inbound {
+            return None;
+        }
+        if remote_ip.is_some_and(|ip| rate_limiter.is_ip_banned(ip)) {
+            return Some("address is banned");
+        }
+        if peers.values().filter(|p| p.is_inbound).count() >= limits.max_inbound {
+            return Some("inbound cap reached");
+        }
+        let subnet = remote_ip.and_then(public_subnet)?;
+        let same_subnet = peers
+            .values()
+            .filter(|p| {
+                p.addresses
+                    .iter()
+                    .find_map(Self::multiaddr_to_ip)
+                    .and_then(public_subnet)
+                    == Some(subnet)
+            })
+            .count();
+        (same_subnet >= limits.max_per_subnet).then_some("too many peers from this network")
+    }
+
+    /// Address the limiter charges for `peer`. Peers dialled by DNS name have no IP in
+    /// their address, so they get a stable stand-in from the discard-only 100::/64.
+    fn limiter_key(peer: &PeerInfo) -> IpAddr {
+        if let Some(ip) = peer.addresses.iter().find_map(Self::multiaddr_to_ip) {
+            return ip;
+        }
+        let digest = Sha256::digest(peer.peer_id.to_bytes());
+        let mut octets = [0u8; 16];
+        octets[0] = 1;
+        octets[8..].copy_from_slice(&digest[..8]);
+        IpAddr::from(octets)
+    }
+
+    /// Decide what to do with one gossip message: the message to act on, if any, and
+    /// whether gossipsub may pass it on.
+    ///
+    /// Only blocks and transactions travel more than one hop, and only once decoded and
+    /// (for blocks) checked for proof of work. Everything else concerns a direct
+    /// neighbour, whose copy arrives first-hand because gossipsub publishes to all peers.
+    async fn admit_message(
+        ctx: &PqAndSecurityCtx,
+        connected_peers: &Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
+        rate_limiter: &RateLimiter,
+        via: PeerId,
+        author: PeerId,
+        topic: &str,
+        data: &[u8],
+    ) -> (Option<Message>, gossipsub::MessageAcceptance) {
+        use crate::network::message::{bincode_deserialize_bounded, MessageSizeLimits};
+        use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
+
+        let (key, author_connected) = {
+            let mut peers = connected_peers.write().await;
+            let author_connected = peers.contains_key(&author);
+            match peers.get_mut(&via) {
+                Some(info) => {
+                    info.metadata.transactions_received += 1;
+                    info.last_seen = Instant::now();
+                    (Self::limiter_key(info), author_connected)
+                }
+                // Refused or already dropped. Without an entry there is nothing to
+                // charge, and nobody is served for free.
+                None => return (None, Ignore),
+            }
+        };
+        // Decoding is the expensive part, so do none of it for a banned address.
+        if rate_limiter.is_ip_banned(key) {
+            return (None, Ignore);
+        }
+        let charge = |result: Result<(), RateLimitError>| {
+            result
+                .inspect_err(|e| debug!("Dropping message from peer {}: {}", via, e))
+                .is_ok()
+        };
+
+        // Data no honest node publishes. Its author answers for it. A neighbour that
+        // passed it on only uses up its relay budget.
+        let charge_malformed = || {
+            charge(if author == via {
+                rate_limiter.check_message(key, MessageType::General)
+            } else {
+                rate_limiter.check_relayed(key, MessageType::General)
+            })
+        };
+
+        let own_inbox = topic == inbox_topic_name(&ctx.topic_prefix, &ctx.local_peer_id);
+        let is_directed =
+            own_inbox || topic == scoped_topic_name(&ctx.topic_prefix, "messages");
+        let target = if is_directed { envelope_target(data) } else { None };
+        if target.is_some_and(|t| t != ctx.local_peer_id) {
+            if own_inbox {
+                charge_malformed();
+                return (None, Reject);
+            }
+            // Normal on the shared topic, where everybody sees everybody's messages.
+            charge(rate_limiter.check_relayed(key, MessageType::General));
+            return (None, Ignore);
+        }
+        let decoded = if data.len() > MessageSizeLimits::MAX_MESSAGE_SIZE {
+            None
+        } else if target.is_some() {
+            bincode_deserialize_bounded::<(String, Message)>(
+                data,
+                MessageSizeLimits::MAX_MESSAGE_SIZE,
+            )
+            .ok()
+            .map(|(_, message)| message)
+        } else {
+            bincode_deserialize_bounded::<Message>(data, MessageSizeLimits::MAX_MESSAGE_SIZE).ok()
+        };
+        let Some(message) = decoded else {
+            charge_malformed();
+            return (None, Reject);
+        };
+
+        let msg_type = Self::message_to_rate_type(&message);
+        match message {
+            Message::Block(_) | Message::NewBlock { .. } | Message::CompactBlock(_) => {
+                let block = match message {
+                    Message::Block(block) => Some(block),
+                    Message::NewBlock { block_data, .. } => bincode_deserialize_bounded::<Block>(
+                        &block_data,
+                        MessageSizeLimits::MAX_BLOCK_SIZE,
+                    )
+                    .ok(),
+                    // Proof of work comes before any decompression (W2-01).
+                    Message::CompactBlock(compact) if compact.header.meets_target() => {
+                        crate::network::compact_block::CompactBlockDecoder::new(0, 0, &[])
+                            .decode(&compact, &[])
+                            .ok()
+                    }
+                    _ => None,
+                };
+                let Some(block) = block.filter(|b| b.header.meets_target() && b.validate()) else {
+                    charge_malformed();
+                    return (None, Reject);
+                };
+                if !ctx.worth_relaying(&block) {
+                    charge(rate_limiter.check_relayed(key, MessageType::General));
+                    return (None, Ignore);
+                }
+                if !charge(rate_limiter.check_relayed(key, msg_type)) {
+                    return (None, Ignore);
+                }
+                (Some(Message::Block(block)), Accept)
+            }
+            Message::Transaction { ref transaction } => {
+                if !charge(rate_limiter.check_relayed(key, msg_type)) {
+                    return (None, Ignore);
+                }
+                // Structure only. Signatures need the UTXO set and are checked later, so
+                // a neighbour must not be blamed for passing on a bad one.
+                let well_formed = bincode_deserialize_bounded::<Transaction>(
+                    transaction,
+                    MessageSizeLimits::MAX_TRANSACTION_SIZE,
+                )
+                .is_ok_and(|tx| !tx.is_coinbase() && tx.validate_basic());
+                if well_formed {
+                    (Some(message), Accept)
+                } else {
+                    if author == via {
+                        charge_malformed();
+                    }
+                    (None, Reject)
+                }
+            }
+            _ if author == via => {
+                let allowed = charge(rate_limiter.check_message(key, msg_type));
+                (allowed.then_some(message), Ignore)
+            }
+            // Anyone can sign with fresh keys, so an author we are not connected to must
+            // not be able to create state here or make us answer.
+            _ => {
+                let allowed = charge(rate_limiter.check_relayed(key, MessageType::General));
+                ((allowed && author_connected).then_some(message), Ignore)
+            }
+        }
+    }
+
     /// Handle wrapped swarm events
     async fn handle_wrapped_swarm_event(
         event: SwarmEventWrapper,
@@ -1977,28 +2589,37 @@ impl P2PNetwork {
                         if Instant::now() < *banned_until {
                             drop(bans);
                             warn!("Rejecting connection from actively banned peer {}", peer_id);
-                            let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
+                            let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
                             return;
                         }
                     }
                 }
 
-                // DoS bound: enforce configured peer cap
+                let remote_addrs: Vec<Multiaddr> =
+                    endpoint.parse::<Multiaddr>().ok().into_iter().collect();
+
+                // DoS bound: enforce configured peer caps
                 {
                     let peers = connected_peers.read().await;
-                    if !peers.contains_key(&peer_id) && peers.len() >= max_peers {
+                    if peers.contains_key(&peer_id) {
+                        debug!("Additional connection to already connected peer {}", peer_id);
+                        return;
+                    }
+                    let remote_ip = remote_addrs.iter().find_map(Self::multiaddr_to_ip);
+                    if let Some(reason) = Self::refuse_connection(
+                        &peers,
+                        remote_ip,
+                        is_inbound,
+                        max_peers,
+                        &pq_ctx.limits,
+                        rate_limiter,
+                    ) {
                         drop(peers);
-                        warn!(
-                            "Peer cap reached ({} peers): rejecting new connection from {}",
-                            max_peers, peer_id
-                        );
-                        let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
+                        warn!("Rejecting connection from {}: {}", peer_id, reason);
+                        let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
                         return;
                     }
                 }
-
-                let remote_addrs: Vec<Multiaddr> =
-                    endpoint.parse::<Multiaddr>().ok().into_iter().collect();
 
                 let peer_info = PeerInfo {
                     peer_id,
@@ -2024,11 +2645,11 @@ impl P2PNetwork {
                     metadata: peer::PeerMetadata::default(),
                 };
 
-                connected_peers
-                    .write()
-                    .await
-                    .insert(peer_id, peer_info.clone());
-                stats.write().await.peers_connected += 1;
+                {
+                    let mut peers = connected_peers.write().await;
+                    peers.insert(peer_id, peer_info.clone());
+                    stats.write().await.peers_connected = peers.len();
+                }
 
                 // W2-02: Automatically initiate Hybrid X25519 + NIST FIPS 203 ML-KEM-1024
                 // handshake (outbound dialer initiates, bound to authenticated PeerIds).
@@ -2071,24 +2692,28 @@ impl P2PNetwork {
                     if is_inbound { "inbound" } else { "outbound" }
                 );
             }
-            SwarmEventWrapper::ConnectionClosed { peer_id } => {
-                connected_peers.write().await.remove(&peer_id);
-                pq_ctx.pq_sessions.write().await.remove(&peer_id);
-                pq_ctx.pending_pq_handshakes.write().await.remove(&peer_id);
-                {
-                    let mut s = stats.write().await;
-                    s.peers_connected = s.peers_connected.saturating_sub(1);
+            SwarmEventWrapper::ConnectionClosed { peer_id, remaining } => {
+                if remaining > 0 {
+                    debug!("{} connection(s) to {} still open", remaining, peer_id);
+                    return;
                 }
-
-                let _ = event_sender
-                    .send(NetworkEvent::PeerDisconnected(peer_id))
+                pq_ctx
+                    .forget_peer(&peer_id, connected_peers, stats, event_sender)
                     .await;
-                info!("Peer disconnected: {}", peer_id);
             }
             SwarmEventWrapper::IncomingConnection { local_addr } => {
                 debug!("Incoming connection on {}", local_addr);
             }
+            SwarmEventWrapper::DirectedSendFailed { peer_id, error } => {
+                let _ = event_sender
+                    .send(NetworkEvent::DirectedSendFailed { peer_id, error })
+                    .await;
+            }
             SwarmEventWrapper::PqTopicSubscribed { peer_id } => {
+                // Nothing would ever remove what we keep for a peer we refused.
+                if !connected_peers.read().await.contains_key(&peer_id) {
+                    return;
+                }
                 // Deterministic tie-breaker: lexicographically smaller PeerId initiates
                 // once the peer has actually subscribed to `pq-handshake`, avoiding the
                 // ConnectionEstablished pre-subscription race and duplicate inits.
@@ -2124,95 +2749,60 @@ impl P2PNetwork {
                 }
             }
             SwarmEventWrapper::Message {
+                message_id,
                 peer_id,
                 source_peer,
                 topic,
                 data,
             } => {
-                // Check size BEFORE deserialization
-                // Previous code deserialized first, allowing memory allocation attacks
-                use crate::network::message::MessageSizeLimits;
-                
-                if data.len() > MessageSizeLimits::MAX_MESSAGE_SIZE {
-                    warn!(
-                        "Rejecting oversized message from peer {}: {} bytes > {} max",
-                        peer_id,
-                        data.len(),
-                        MessageSizeLimits::MAX_MESSAGE_SIZE
-                    );
-                    
-                    // Update stats for monitoring
-                    stats.write().await.messages_received += 1;
-                    
-                    // Skip this message - return early (async function can't use continue)
-                    return;
+                {
+                    let mut stats = stats.write().await;
+                    stats.messages_received += 1;
+                    stats.bytes_received += data.len() as u64;
                 }
-                
-                // Update stats (only for valid-sized messages)
-                stats.write().await.messages_received += 1;
-                stats.write().await.bytes_received += data.len() as u64;
-
-                // Track bandwidth
                 if let Ok(mut tracker) = bandwidth_tracker.lock() {
                     tracker.record_received(data.len() as u64);
                 }
 
                 // Prefer authenticated gossipsub author when available, falling back to relay hop.
                 let origin_peer = source_peer.unwrap_or(peer_id);
-
-                // Update peer info and capture the peer's IP for rate limiting.
-                let mut peer_ip: Option<IpAddr> = None;
-                if let Some(peer_info) = connected_peers.write().await.get_mut(&peer_id) {
-                    peer_info.metadata.transactions_received += 1;
-                    peer_info.last_seen = Instant::now();
-                    peer_ip = peer_info.addresses.iter().find_map(Self::multiaddr_to_ip);
+                let (admitted, acceptance) = Self::admit_message(
+                    pq_ctx,
+                    connected_peers,
+                    rate_limiter,
+                    peer_id,
+                    origin_peer,
+                    &topic,
+                    &data,
+                )
+                .await;
+                // Answer before dispatching, so relaying never waits for our own processing.
+                let _ = swarm_cmd_tx.try_send(SwarmCommand::ReportValidation {
+                    message_id,
+                    source: peer_id,
+                    acceptance,
+                });
+                let banned = connected_peers
+                    .read()
+                    .await
+                    .get(&peer_id)
+                    .map(|info| rate_limiter.is_ip_banned(Self::limiter_key(info)));
+                match banned {
+                    Some(false) => {}
+                    Some(true) => {
+                        let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
+                        pq_ctx
+                            .forget_peer(&peer_id, connected_peers, stats, event_sender)
+                            .await;
+                    }
+                    // Already told to go. Its next message is another chance to say so.
+                    None => {
+                        let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
+                    }
                 }
 
-                // Decode directed `(target_peer_id, Message)` envelopes on scoped `"messages"` topic
-                let expected_messages_topic = scoped_topic_name(&pq_ctx.topic_prefix, "messages");
-                let decoded_message: Option<Message> = if topic == expected_messages_topic {
-                    match crate::network::message::bincode_deserialize_bounded::<(String, Message)>(
-                        &data,
-                        MessageSizeLimits::MAX_MESSAGE_SIZE,
-                    ) {
-                        Ok((target_peer_str, inner_msg)) => {
-                            if target_peer_str == pq_ctx.local_peer_id.to_string() {
-                                Some(inner_msg)
-                            } else {
-                                // Directed to another peer in the mesh; ignore cleanly.
-                                None
-                            }
-                        }
-                        Err(_) => crate::network::message::bincode_deserialize_bounded::<Message>(
-                            &data,
-                            MessageSizeLimits::MAX_MESSAGE_SIZE,
-                        )
-                        .ok(),
-                    }
-                } else {
-                    crate::network::message::bincode_deserialize_bounded::<Message>(
-                        &data,
-                        MessageSizeLimits::MAX_MESSAGE_SIZE,
-                    )
-                    .ok()
-                };
-
-                // NOW SAFE: Bounded deserialization after size validation (W2-07)
-                if let Some(message) = decoded_message {
-                    // SECURITY FIX [R5-88]: Per-peer, per-message-type rate limiting.
-                    if let Some(ip) = peer_ip {
-                        let msg_type = Self::message_to_rate_type(&message);
-                        if let Err(e) = rate_limiter.check_message(ip, msg_type) {
-                            warn!(
-                                "Dropping {:?} message from peer {} ({}): rate limited: {}",
-                                msg_type, peer_id, ip, e
-                            );
-                            if matches!(e, RateLimitError::IpBanned(..)) {
-                                let _ = swarm_cmd_tx.try_send(SwarmCommand::Disconnect(peer_id));
-                            }
-                            return;
-                        }
-                    }
+                use crate::network::message::MessageSizeLimits;
+                if let Some(message) = admitted {
                     match message {
                         Message::Transaction { transaction } => {
                             match crate::network::message::bincode_deserialize_bounded::<Transaction>(
@@ -2240,69 +2830,6 @@ impl P2PNetwork {
                                 total_difficulty: 1, // Will be calculated by chain
                                 from_peer: Some(peer_id),
                             }).await;
-                        }
-                        Message::NewBlock { block_data, height, total_difficulty } => {
-                            match crate::network::message::bincode_deserialize_bounded::<Block>(
-                                &block_data,
-                                MessageSizeLimits::MAX_BLOCK_SIZE,
-                            ) {
-                                Ok(block) => {
-                                    trace!("Dispatching new block announcement from peer {}", peer_id);
-                                    let _ = event_sender.send(NetworkEvent::NewBlock {
-                                        block,
-                                        height,
-                                        total_difficulty,
-                                        from_peer: Some(peer_id),
-                                    }).await;
-                                }
-                                Err(e) => {
-                                    warn!("Failed to deserialize block from peer {}: {}", peer_id, e);
-                                }
-                            }
-                        }
-                        Message::CompactBlock(compact_block) => {
-                            trace!("Received compact block from peer {}", peer_id);
-
-                            // W2-01: Verify header Proof-of-Work BEFORE doing any
-                            // compact-block decompression or full-block requests!
-                            if !compact_block.header.meets_target() {
-                                warn!(
-                                    "Dropping CompactBlock from peer {}: header fails PoW target",
-                                    peer_id
-                                );
-                                return;
-                            }
-
-                            let decoder =
-                                crate::network::compact_block::CompactBlockDecoder::new(0, 0, &[]);
-                            match decoder.decode(&compact_block, &[]) {
-                                Ok(block) => {
-                                    let height = block.height();
-                                    trace!(
-                                        "Reconstructed compact block from peer {} ({} txs, fully prefilled)",
-                                        peer_id,
-                                        block.transactions().len()
-                                    );
-                                    let _ = event_sender
-                                        .send(NetworkEvent::NewBlock {
-                                            block,
-                                            height,
-                                            total_difficulty: 1,
-                                            from_peer: Some(peer_id),
-                                        })
-                                        .await;
-                                }
-                                Err(e) => {
-                                    // Do NOT broadcast GetBlocksByHash to gossipsub (prevents
-                                    // gossip amplification); only log and let sync request cleanly.
-                                    debug!(
-                                        "Compact block {} from peer {} could not be reconstructed locally ({})",
-                                        hex::encode(&compact_block.header.hash()[..8]),
-                                        peer_id,
-                                        e,
-                                    );
-                                }
-                            }
                         }
                         Message::GetCompactBlockTxs { short_ids } => {
                             trace!(
@@ -2467,8 +2994,9 @@ impl P2PNetwork {
                             headers,
                             total_difficulty,
                         } => {
-                            let mut decoded = Vec::with_capacity(headers.len());
-                            for raw in headers {
+                            // We never ask for more than one batch at a time.
+                            let mut decoded = Vec::new();
+                            for raw in headers.into_iter().take(MAX_HEADERS_PER_MESSAGE) {
                                 if let Ok(h) =
                                     crate::network::message::bincode_deserialize_bounded::<
                                         supernova_core::types::block::BlockHeader,
@@ -2488,8 +3016,8 @@ impl P2PNetwork {
                             }
                         }
                         Message::Blocks { blocks } => {
-                            let mut decoded = Vec::with_capacity(blocks.len());
-                            for raw in blocks {
+                            let mut decoded = Vec::new();
+                            for raw in blocks.into_iter().take(MAX_BLOCKS_PER_MESSAGE) {
                                 if let Ok(b) =
                                     crate::network::message::bincode_deserialize_bounded::<Block>(
                                         &raw,
@@ -2537,6 +3065,8 @@ impl P2PNetwork {
         connected_peers: &Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
         bandwidth_tracker: &Arc<Mutex<BandwidthTracker>>,
         swarm_cmd_tx: &mpsc::Sender<SwarmCommand>,
+        event_sender: &mpsc::Sender<NetworkEvent>,
+        pq_ctx: &PqAndSecurityCtx,
         local_meta: (&str, &[String], &Arc<RwLock<bool>>),
     ) {
         use crate::network::network_proxy::ProxyRequest;
@@ -2712,7 +3242,9 @@ impl P2PNetwork {
             ProxyRequest::RemovePeer(peer_id_str, tx) => match peer_id_str.parse::<PeerId>() {
                 Ok(peer_id) => {
                     let _ = swarm_cmd_tx.send(SwarmCommand::Disconnect(peer_id)).await;
-                    let removed = connected_peers.write().await.remove(&peer_id).is_some();
+                    let removed = pq_ctx
+                        .forget_peer(&peer_id, connected_peers, stats, event_sender)
+                        .await;
                     let _ = tx.send(Ok(removed));
                 }
                 Err(e) => {
@@ -2742,10 +3274,6 @@ impl P2PNetwork {
             }
             ProxyRequest::UpdateStats(new_stats) => {
                 *stats.write().await = new_stats;
-            }
-            ProxyRequest::IsSyncing(tx) => {
-                // Simple implementation - could be enhanced with actual sync state
-                let _ = tx.send(false);
             }
         }
     }
@@ -2781,9 +3309,12 @@ impl P2PNetwork {
             task.abort();
         }
 
-        // Clear the swarm & PQ sessions
+        // Clear the swarm & everything kept per peer: no close events follow from here on
         *self.swarm.write().await = None;
+        self.connected_peers.write().await.clear();
         self.pq_sessions.write().await.clear();
+        self.pending_pq_handshakes.write().await.clear();
+        self.stats.write().await.peers_connected = 0;
 
         // Send stopped event
         let _ = self.event_sender.send(NetworkEvent::Stopped).await;
@@ -3154,25 +3685,11 @@ impl P2PNetwork {
             .parse::<PeerId>()
             .map_err(|e| format!("Invalid peer ID: {}", e))?;
 
-        // Check if peer exists
-        let peer_exists = self.connected_peers.read().await.contains_key(&peer_id);
-
-        if peer_exists {
-            // Disconnect from the peer
-            let mut swarm_guard = self.swarm.write().await;
-            if let Some(_swarm) = swarm_guard.as_mut() {
-                // In a full implementation, we would have a way to disconnect specific peers
-                // For now, we'll just remove them from our tracking
-                debug!("Disconnecting from peer {}", peer_id);
-            }
-
-            // Remove from connected peers
-            self.connected_peers.write().await.remove(&peer_id);
-
-            Ok(true)
-        } else {
-            Ok(false)
+        let swarm_cmd_tx = self.swarm_cmd_tx.read().await.clone();
+        if let Some(tx) = swarm_cmd_tx {
+            let _ = tx.send(SwarmCommand::Disconnect(peer_id)).await;
         }
+        Ok(self.forget_peer_state(&peer_id).await)
     }
 
     /// Get bandwidth usage for API
@@ -3199,8 +3716,9 @@ impl P2PNetwork {
         // Add to banned peers
         self.banned_peers.write().await.insert(*peer_id, ban_until);
 
-        // Remove from connected peers
-        self.connected_peers.write().await.remove(peer_id);
+        // Close the connection. Fails only if the network, and with it every
+        // connection, is down.
+        let _ = self.disconnect_from_peer(peer_id).await;
 
         // Update stats
         let mut stats = self.stats.write().await;
@@ -3632,7 +4150,10 @@ impl P2PNetwork {
             )),
             quantum_p2p,
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
+            pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
             storage,
+            max_peers: ConnectionLimits::default().max_peers,
+            inbound_limits: InboundLimits::default(),
         }
     }
 
@@ -3641,30 +4162,6 @@ impl P2PNetwork {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async { self.get_peer_count().await })
         })
-    }
-
-    /// Check if the node is currently syncing
-    pub fn is_syncing(&self) -> bool {
-        // Check if we have peers and if our height is significantly behind
-        // This is a simplified implementation
-        let stats = self.get_stats_sync();
-
-        // Consider syncing if we have peers but low block count
-        stats.peers_connected > 0 && stats.blocks_received < 100
-    }
-
-    /// Get sync progress (0.0 to 1.0)
-    pub fn get_sync_progress(&self) -> f64 {
-        // This is a simplified implementation
-        // In a real implementation, this would check actual sync state
-        if self.is_syncing() {
-            let stats = self.get_stats_sync();
-
-            // Simple progress based on blocks received
-            (stats.blocks_received as f64 / 1000.0).min(0.99)
-        } else {
-            1.0
-        }
     }
 
     /// Broadcast a transaction to all peers
@@ -3982,6 +4479,9 @@ mod tests {
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
             banned_peers: Arc::new(RwLock::new(HashMap::new())),
+            limits: InboundLimits::default(),
+            relay_bits: Arc::new(AtomicU32::new(0)),
+            relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
         };
         let event = SwarmEventWrapper::ConnectionEstablished {
             peer_id: new_peer,
@@ -4035,6 +4535,9 @@ mod tests {
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
             banned_peers: Arc::new(RwLock::new(HashMap::new())),
+            limits: InboundLimits::default(),
+            relay_bits: Arc::new(AtomicU32::new(0)),
+            relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
         };
         let event = SwarmEventWrapper::ConnectionEstablished {
             peer_id: new_peer,
@@ -4105,9 +4608,13 @@ mod tests {
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
             banned_peers: Arc::new(RwLock::new(HashMap::new())),
+            limits: InboundLimits::default(),
+            relay_bits: Arc::new(AtomicU32::new(0)),
+            relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
         };
         for _ in 0..3 {
             let event = SwarmEventWrapper::Message {
+                message_id: gossipsub::MessageId::from(vec![0]),
                 peer_id,
                 source_peer: Some(peer_id),
                 topic: "blocks".to_string(),
@@ -4189,7 +4696,12 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(16);
         let (swarm_cmd_tx, _swarm_cmd_rx) = mpsc::channel(16);
         let stats = Arc::new(RwLock::new(NetworkStats::default()));
-        let connected_peers = Arc::new(RwLock::new(HashMap::new()));
+        // Traffic is only accepted from, and on behalf of, connected peers.
+        let relay = PeerId::random();
+        let connected_peers = Arc::new(RwLock::new(HashMap::from([
+            (sender_peer, dummy_peer_info(sender_peer)),
+            (relay, dummy_peer_info(relay)),
+        ])));
         let bandwidth_tracker = Arc::new(Mutex::new(BandwidthTracker::new()));
         let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
 
@@ -4202,6 +4714,9 @@ mod tests {
             pq_sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
             banned_peers: Arc::new(RwLock::new(HashMap::new())),
+            limits: InboundLimits::default(),
+            relay_bits: Arc::new(AtomicU32::new(0)),
+            relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // 1. Envelope addressed to `other_peer` MUST be ignored by `local_peer`.
@@ -4215,6 +4730,7 @@ mod tests {
         .unwrap();
         P2PNetwork::handle_wrapped_swarm_event(
             SwarmEventWrapper::Message {
+                message_id: gossipsub::MessageId::from(vec![1]),
                 peer_id: sender_peer,
                 source_peer: Some(sender_peer),
                 topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
@@ -4246,7 +4762,8 @@ mod tests {
         .unwrap();
         P2PNetwork::handle_wrapped_swarm_event(
             SwarmEventWrapper::Message {
-                peer_id: PeerId::random(), // relay hop
+                message_id: gossipsub::MessageId::from(vec![2]),
+                peer_id: relay,
                 source_peer: Some(sender_peer),
                 topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
                 data: local_data,
@@ -4277,6 +4794,1060 @@ mod tests {
             }
             other => panic!("unexpected event: {:?}", other),
         }
+    }
+}
+
+/// Adversarial-peer regressions, driven through the production swarm-event handler.
+#[cfg(test)]
+mod hostile_peer_regressions {
+    use super::*;
+    use supernova_core::types::block::BlockHeader;
+    use supernova_core::types::transaction::{TransactionInput, TransactionOutput};
+
+    const PREFIX: &str = "supernova/0000000000000000";
+
+    struct Rig {
+        ctx: PqAndSecurityCtx,
+        peers: Arc<RwLock<HashMap<PeerId, PeerInfo>>>,
+        stats: Arc<RwLock<NetworkStats>>,
+        bandwidth: Arc<Mutex<BandwidthTracker>>,
+        limiter: Arc<RateLimiter>,
+        event_tx: mpsc::Sender<NetworkEvent>,
+        events: mpsc::Receiver<NetworkEvent>,
+        swarm_tx: mpsc::Sender<SwarmCommand>,
+        swarm: mpsc::Receiver<SwarmCommand>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let (event_tx, events) = mpsc::channel(4096);
+            let (swarm_tx, swarm) = mpsc::channel(4096);
+            Self {
+                ctx: PqAndSecurityCtx {
+                    local_peer_id: PeerId::random(),
+                    topic_prefix: PREFIX.to_string(),
+                    quantum_p2p: Arc::new(
+                        supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap(),
+                    ),
+                    pq_sessions: Arc::new(RwLock::new(HashMap::new())),
+                    pending_pq_handshakes: Arc::new(RwLock::new(HashMap::new())),
+                    banned_peers: Arc::new(RwLock::new(HashMap::new())),
+                    limits: InboundLimits::default(),
+                    relay_bits: Arc::new(AtomicU32::new(0)),
+                    relayed_blocks: Arc::new(Mutex::new(HashMap::new())),
+                },
+                peers: Arc::new(RwLock::new(HashMap::new())),
+                stats: Arc::new(RwLock::new(NetworkStats::default())),
+                bandwidth: Arc::new(Mutex::new(BandwidthTracker::new())),
+                limiter: Arc::new(RateLimiter::new(RateLimitConfig::default())),
+                event_tx,
+                events,
+                swarm_tx,
+                swarm,
+            }
+        }
+
+        async fn feed(&self, event: SwarmEventWrapper) {
+            P2PNetwork::handle_wrapped_swarm_event(
+                event,
+                &self.event_tx,
+                &self.stats,
+                &self.peers,
+                &self.bandwidth,
+                &self.swarm_tx,
+                125,
+                &self.limiter,
+                &self.ctx,
+            )
+            .await;
+        }
+
+        async fn command(&self, cmd: NetworkCommand) {
+            P2PNetwork::handle_command_with_channels(
+                cmd,
+                &self.swarm_tx,
+                &self.event_tx,
+                &self.stats,
+                &self.peers,
+                &self.bandwidth,
+                &self.ctx,
+                PREFIX,
+            )
+            .await;
+        }
+
+        async fn remove_through_api(&self, peer_id: PeerId) -> bool {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            P2PNetwork::handle_proxy_request(
+                crate::network::network_proxy::ProxyRequest::RemovePeer(peer_id.to_string(), tx),
+                &self.stats,
+                &self.peers,
+                &self.bandwidth,
+                &self.swarm_tx,
+                &self.event_tx,
+                &self.ctx,
+                ("test", &[], &Arc::new(RwLock::new(true))),
+            )
+            .await;
+            rx.await.unwrap().unwrap()
+        }
+
+        async fn connect(&self, peer_id: PeerId, ip: &str, is_inbound: bool) {
+            self.feed(SwarmEventWrapper::ConnectionEstablished {
+                peer_id,
+                endpoint: format!("/ip4/{ip}/tcp/4001"),
+                is_inbound,
+            })
+            .await;
+        }
+
+        async fn message(&self, via: PeerId, author: PeerId, topic: &str, data: Vec<u8>) {
+            self.feed(SwarmEventWrapper::Message {
+                message_id: gossipsub::MessageId::from(Sha256::digest(&data).to_vec()),
+                peer_id: via,
+                source_peer: Some(author),
+                topic: scoped_topic_name(PREFIX, topic),
+                data,
+            })
+            .await;
+        }
+
+        fn disconnected(&mut self) -> Vec<PeerId> {
+            let mut out = Vec::new();
+            while let Ok(cmd) = self.swarm.try_recv() {
+                if let SwarmCommand::Disconnect(id) = cmd {
+                    out.push(id);
+                }
+            }
+            out
+        }
+
+        /// What gossipsub was told to do with each message so far.
+        fn verdicts(&mut self) -> Vec<gossipsub::MessageAcceptance> {
+            let mut out = Vec::new();
+            while let Ok(cmd) = self.swarm.try_recv() {
+                if let SwarmCommand::ReportValidation { acceptance, .. } = cmd {
+                    out.push(acceptance);
+                }
+            }
+            out
+        }
+
+        fn drain_events(&mut self) -> Vec<NetworkEvent> {
+            let mut out = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                out.push(event);
+            }
+            out
+        }
+    }
+
+    fn mined_block() -> Block {
+        let coinbase = Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![1, 0, 0, 0])],
+            vec![TransactionOutput::new(5_000_000_000, vec![0x11; 34])],
+            0,
+        );
+        let header = BlockHeader::new(1, [7u8; 32], [0u8; 32], 1_750_000_000, 0x207f_ffff, 0);
+        let mut block = Block::new(header, vec![coinbase]);
+        block.set_height(1);
+        block.header.merkle_root = block.calculate_merkle_root();
+        while !block.header.meets_target() {
+            block.header.nonce += 1;
+        }
+        block
+    }
+
+    fn status(height: u64) -> Vec<u8> {
+        bincode::serialize(&Message::Status {
+            version: 1,
+            height,
+            best_hash: [0u8; 32],
+            total_difficulty: 1,
+            head_timestamp: height,
+        })
+        .unwrap()
+    }
+
+    /// Gossip arrives through honest relays. Somebody else's flood must neither get
+    /// the relay's IP banned nor use up the budget its blocks need.
+    #[tokio::test]
+    async fn relayed_flood_neither_bans_nor_silences_the_relay() {
+        for flood in ["ping", "status"] {
+            let mut rig = Rig::new();
+            let (relay, attacker) = (PeerId::random(), PeerId::random());
+            rig.connect(relay, "9.9.9.9", true).await;
+            for n in 0..2_000u64 {
+                let data = match flood {
+                    "ping" => bincode::serialize(&Message::Ping(n)).unwrap(),
+                    _ => status(n),
+                };
+                rig.message(relay, attacker, "general", data).await;
+            }
+            assert!(rig.disconnected().is_empty(), "{flood}: honest relay was banned");
+            rig.drain_events();
+            let block = bincode::serialize(&Message::Block(mined_block())).unwrap();
+            rig.message(relay, relay, "blocks", block).await;
+            assert!(
+                rig.drain_events()
+                    .iter()
+                    .any(|e| matches!(e, NetworkEvent::NewBlock { .. })),
+                "{flood}: block from the honest relay was dropped"
+            );
+        }
+    }
+
+    /// libp2p allows several connections per peer. Closing one of them must not take
+    /// the peer out of the limiter and the connection cap.
+    #[tokio::test]
+    async fn closing_one_of_two_connections_keeps_the_peer_limited() {
+        let mut rig = Rig::new();
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.feed(SwarmEventWrapper::ConnectionClosed { peer_id: peer, remaining: 1 }).await;
+        assert!(rig.peers.read().await.contains_key(&peer), "still connected");
+        rig.drain_events();
+        for n in 0..5_000u64 {
+            let ping = bincode::serialize(&Message::Ping(n)).unwrap();
+            rig.message(peer, peer, "general", ping).await;
+        }
+        let dispatched = rig
+            .drain_events()
+            .iter()
+            .filter(|e| matches!(e, NetworkEvent::MessageReceived { .. }))
+            .count();
+        assert!(dispatched <= 1_000, "{dispatched} messages bypassed the limiter");
+    }
+
+    /// Messages from a peer we do not track have no IP to charge, so they must be
+    /// refused instead of skipping the limiter.
+    #[tokio::test]
+    async fn untracked_peer_cannot_bypass_the_limiter() {
+        let mut rig = Rig::new();
+        let peer = PeerId::random();
+        let ping = bincode::serialize(&Message::Ping(1)).unwrap();
+        rig.message(peer, peer, "general", ping).await;
+        assert!(rig.drain_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_network_cannot_take_every_slot() {
+        let rig = Rig::new();
+        for i in 0..100 {
+            // One host, then one /24.
+            rig.connect(PeerId::random(), "9.9.9.9", true).await;
+            rig.connect(PeerId::random(), &format!("8.8.8.{}", i + 1), true).await;
+        }
+        let kept = rig.peers.read().await.len();
+        assert!(kept <= 10, "{kept} slots taken from two networks");
+    }
+
+    /// However many inbound peers there are, the node can still dial out.
+    #[tokio::test]
+    async fn inbound_peers_cannot_block_outbound_connections() {
+        let rig = Rig::new();
+        for i in 0..200u32 {
+            let ip = format!("{}.{}.1.1", 11 + i / 100, 1 + i % 100);
+            rig.connect(PeerId::random(), &ip, true).await;
+        }
+        let seed = PeerId::random();
+        rig.connect(seed, "203.0.113.1", false).await;
+        assert!(rig.peers.read().await.contains_key(&seed));
+    }
+
+    #[tokio::test]
+    async fn undecodable_data_is_charged_to_the_sender() {
+        let rig = Rig::new();
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        for n in 0..5u8 {
+            rig.message(peer, peer, "blocks", vec![0xff, n, 0xff, 0xff, 0xff]).await;
+        }
+        assert_eq!(rig.limiter.metrics().total_requests, 5);
+    }
+
+    /// Anyone can sign gossip with fresh keys, so per-author state must be limited to
+    /// peers we are connected to.
+    #[tokio::test]
+    async fn unconnected_authors_create_no_peer_state() {
+        let mut rig = Rig::new();
+        let relay = PeerId::random();
+        rig.connect(relay, "9.9.9.9", true).await;
+        rig.drain_events();
+        for n in 0..4u64 {
+            let author = PeerId::random();
+            rig.message(relay, author, "status", status(n)).await;
+            let remote =
+                supernova_core::network::quantum_p2p::QuantumP2PConfig::new(5).unwrap();
+            let binding = P2PNetwork::pq_channel_binding(&rig.ctx.local_peer_id, &author);
+            let (init, _) = remote.initiate_hybrid_handshake_bound(&binding).unwrap();
+            let init = Message::PqHandshakeInit {
+                target_peer: rig.ctx.local_peer_id.to_bytes(),
+                init,
+            };
+            let data = bincode::serialize(&init).unwrap();
+            rig.message(relay, author, "pq-handshake", data).await;
+        }
+        assert!(rig.ctx.pq_sessions.read().await.is_empty());
+        assert!(!rig
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, NetworkEvent::PeerStatus { .. })));
+    }
+
+    #[tokio::test]
+    async fn oversized_header_batches_are_truncated() {
+        let mut rig = Rig::new();
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        let header = bincode::serialize(mined_block().header()).unwrap();
+        let msg = Message::Headers {
+            headers: vec![header; 5_000],
+            total_difficulty: 1,
+        };
+        rig.message(peer, peer, "headers", bincode::serialize(&msg).unwrap()).await;
+        for event in rig.drain_events() {
+            if let NetworkEvent::BlockHeaders { headers, .. } = event {
+                assert!(headers.len() <= 256, "{} headers dispatched", headers.len());
+            }
+        }
+    }
+
+    /// A peer with a session and an unanswered handshake.
+    async fn give_handshake_state(
+        peer: PeerId,
+        local: PeerId,
+        config: &supernova_core::network::quantum_p2p::QuantumP2PConfig,
+        sessions: &RwLock<HashMap<PeerId, supernova_core::network::quantum_p2p::HybridPqSession>>,
+        pending: &RwLock<
+            HashMap<PeerId, supernova_core::network::quantum_p2p::HybridHandshakePending>,
+        >,
+    ) {
+        let binding = P2PNetwork::pq_channel_binding(&local, &peer);
+        let (init, unanswered) = config.initiate_hybrid_handshake_bound(&binding).unwrap();
+        let (_, session) = config
+            .respond_hybrid_handshake_bound(&init, &binding)
+            .unwrap();
+        sessions.write().await.insert(peer, session);
+        pending.write().await.insert(peer, unanswered);
+    }
+
+    fn times_disconnected(events: &[NetworkEvent], peer: PeerId) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, NetworkEvent::PeerDisconnected(p) if *p == peer))
+            .count()
+    }
+
+    /// Whoever decides that a peer has to go, all of its state goes at once, exactly one
+    /// event says so, and the close events that follow change nothing.
+    #[tokio::test]
+    async fn nothing_of_a_removed_peer_remains() {
+        for how in ["ban", "disconnect", "api", "close"] {
+            let mut rig = Rig::new();
+            let (peer, bystander) = (PeerId::random(), PeerId::random());
+            rig.connect(bystander, "8.8.4.4", true).await;
+            rig.connect(peer, "9.9.9.9", true).await;
+            rig.connect(peer, "9.9.9.9", true).await;
+            let ctx = &rig.ctx;
+            give_handshake_state(
+                peer,
+                ctx.local_peer_id,
+                &ctx.quantum_p2p,
+                &ctx.pq_sessions,
+                &ctx.pending_pq_handshakes,
+            )
+            .await;
+            assert_eq!(rig.stats.read().await.peers_connected, 2);
+
+            match how {
+                "ban" => {
+                    let reason = "test".to_string();
+                    rig.command(NetworkCommand::BanPeer {
+                        peer_id: peer,
+                        reason,
+                        duration: None,
+                    })
+                    .await
+                }
+                "disconnect" => rig.command(NetworkCommand::DisconnectPeer(peer)).await,
+                "api" => assert!(rig.remove_through_api(peer).await),
+                _ => {
+                    rig.feed(SwarmEventWrapper::ConnectionClosed {
+                        peer_id: peer,
+                        remaining: 0,
+                    })
+                    .await
+                }
+            }
+            let gone_before_close = times_disconnected(&rig.drain_events(), peer);
+            for remaining in [1, 0] {
+                rig.feed(SwarmEventWrapper::ConnectionClosed {
+                    peer_id: peer,
+                    remaining,
+                })
+                .await;
+            }
+
+            assert_eq!(rig.stats.read().await.peers_connected, 1, "{how}: count");
+            assert_eq!(rig.peers.read().await.len(), 1, "{how}: peer list");
+            assert!(
+                rig.ctx.pq_sessions.read().await.is_empty(),
+                "{how}: session"
+            );
+            assert!(
+                rig.ctx.pending_pq_handshakes.read().await.is_empty(),
+                "{how}: handshake"
+            );
+            assert_eq!(gone_before_close, 1, "{how}: has to be reported at once");
+            assert_eq!(
+                times_disconnected(&rig.drain_events(), peer),
+                0,
+                "{how}: reported twice"
+            );
+            if how != "close" {
+                assert_eq!(rig.disconnected(), [peer], "{how}: connection stays open");
+            }
+        }
+    }
+
+    /// The same through the methods that do not go through the event loop.
+    #[tokio::test]
+    async fn nothing_of_a_peer_removed_from_outside_remains() {
+        for how in ["ban", "disconnect", "remove"] {
+            let (net, _commands, mut events) =
+                P2PNetwork::new(None, [0u8; 32], "supernova-test", None, None)
+                    .await
+                    .unwrap();
+            let (swarm_tx, mut swarm) = mpsc::channel(16);
+            net.swarm_cmd_tx.write().await.replace(swarm_tx);
+            let peer = PeerId::random();
+            net.connected_peers
+                .write()
+                .await
+                .insert(peer, connected_peer(peer));
+            net.stats.write().await.peers_connected = 1;
+            give_handshake_state(
+                peer,
+                net.local_peer_id,
+                &net.quantum_p2p,
+                &net.pq_sessions,
+                &net.pending_pq_handshakes,
+            )
+            .await;
+
+            match how {
+                "ban" => net.ban_peer(&peer, "test", None).await,
+                "disconnect" => net.disconnect_from_peer(&peer).await.unwrap(),
+                _ => assert!(net.remove_peer(&peer.to_string()).await.unwrap()),
+            }
+            assert_eq!(net.stats.read().await.peers_connected, 0, "{how}: count");
+            assert!(
+                net.connected_peers.read().await.is_empty(),
+                "{how}: peer list"
+            );
+            assert!(net.pq_sessions.read().await.is_empty(), "{how}: session");
+            assert!(
+                net.pending_pq_handshakes.read().await.is_empty(),
+                "{how}: handshake"
+            );
+            assert!(
+                matches!(events.try_recv(), Ok(NetworkEvent::PeerDisconnected(p)) if p == peer),
+                "{how}: not reported"
+            );
+            assert!(
+                matches!(swarm.try_recv(), Ok(SwarmCommand::Disconnect(p)) if p == peer),
+                "{how}: connection stays open"
+            );
+        }
+    }
+
+    fn connected_peer(peer_id: PeerId) -> PeerInfo {
+        PeerInfo {
+            peer_id,
+            state: PeerState::Connected,
+            addresses: vec!["/ip4/9.9.9.9/tcp/4001".parse().unwrap()],
+            first_seen: Instant::now(),
+            last_seen: Instant::now(),
+            last_sent: None,
+            is_inbound: true,
+            protocol_version: None,
+            user_agent: None,
+            height: None,
+            best_hash: None,
+            total_difficulty: None,
+            network_info: None,
+            reputation: 0,
+            failed_attempts: 0,
+            ping_ms: None,
+            verified: false,
+            services: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            metadata: peer::PeerMetadata::default(),
+        }
+    }
+
+    /// A peer may be back before its old connection has finished closing.
+    #[tokio::test]
+    async fn reconnecting_peer_is_not_taken_for_the_old_connection() {
+        let mut rig = Rig::new();
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.command(NetworkCommand::DisconnectPeer(peer)).await;
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.feed(SwarmEventWrapper::ConnectionClosed {
+            peer_id: peer,
+            remaining: 1,
+        })
+        .await;
+        assert!(rig.peers.read().await.contains_key(&peer));
+        assert_eq!(rig.stats.read().await.peers_connected, 1);
+        rig.feed(SwarmEventWrapper::ConnectionClosed {
+            peer_id: peer,
+            remaining: 0,
+        })
+        .await;
+        assert_eq!(rig.stats.read().await.peers_connected, 0);
+
+        let seen: Vec<&str> = rig
+            .drain_events()
+            .iter()
+            .map(|e| match e {
+                NetworkEvent::PeerConnected(_) => "up",
+                NetworkEvent::PeerDisconnected(_) => "down",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(seen, ["up", "down", "up", "down"]);
+    }
+
+    /// Its connection can take a while to close, or never do so if it stops reading.
+    #[tokio::test]
+    async fn banned_peer_is_ignored_while_its_connection_lingers() {
+        let mut rig = Rig::new();
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        let reason = "test".to_string();
+        rig.command(NetworkCommand::BanPeer {
+            peer_id: peer,
+            reason,
+            duration: None,
+        })
+        .await;
+        rig.drain_events();
+        rig.disconnected();
+
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.feed(SwarmEventWrapper::PqTopicSubscribed { peer_id: peer })
+            .await;
+        let block = bincode::serialize(&Message::Block(mined_block())).unwrap();
+        rig.message(peer, peer, "blocks", block).await;
+        assert!(rig.drain_events().is_empty());
+        assert_eq!(rig.stats.read().await.peers_connected, 0);
+        assert_eq!(rig.disconnected(), [peer, peer]);
+    }
+
+    /// Refused peers announce their topics too, and no event ever cleans up after them.
+    #[tokio::test]
+    async fn refused_peers_leave_no_handshake_state() {
+        let rig = Rig::new();
+        for _ in 0..16 {
+            let peer = PeerId::random();
+            rig.feed(SwarmEventWrapper::PqTopicSubscribed { peer_id: peer })
+                .await;
+        }
+        assert_eq!(rig.ctx.pending_pq_handshakes.read().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_waits_for_room_in_the_command_queue() {
+        let mut rig = Rig::new();
+        let (swarm_tx, mut swarm) = mpsc::channel(1);
+        rig.swarm_tx = swarm_tx;
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        rig.swarm_tx
+            .try_send(SwarmCommand::Disconnect(PeerId::random()))
+            .unwrap();
+
+        let closed = async {
+            while let Some(cmd) = swarm.recv().await {
+                if matches!(cmd, SwarmCommand::Disconnect(id) if id == peer) {
+                    return;
+                }
+            }
+        };
+        let reason = "test".to_string();
+        let ban = NetworkCommand::BanPeer {
+            peer_id: peer,
+            reason,
+            duration: None,
+        };
+        let ((), closed) = tokio::join!(
+            rig.command(ban),
+            tokio::time::timeout(Duration::from_secs(5), closed)
+        );
+        assert!(closed.is_ok(), "banned peer stays connected");
+    }
+
+    /// Junk of every kind, as (what, topic, data).
+    fn junk(rig: &Rig) -> Vec<(&'static str, String, Vec<u8>)> {
+        let to =
+            |target: PeerId| bincode::serialize(&(target.to_string(), Message::GetStatus)).unwrap();
+        let own_inbox = format!("inbox/{}", rig.ctx.local_peer_id);
+        let mut no_work = mined_block();
+        while no_work.header.meets_target() {
+            no_work.header.nonce += 1;
+        }
+        let mut wrong_root = mined_block();
+        wrong_root.header.merkle_root = [1; 32];
+        while !wrong_root.header.meets_target() {
+            wrong_root.header.nonce += 1;
+        }
+        let block = |b: Block| bincode::serialize(&Message::Block(b)).unwrap();
+        let mut trailing = to(rig.ctx.local_peer_id);
+        trailing.push(0);
+        vec![
+            ("undecodable", "blocks".into(), vec![0xff; 40]),
+            (
+                "somebody else's mail in our inbox",
+                own_inbox.clone(),
+                to(PeerId::random()),
+            ),
+            ("trailing bytes", own_inbox, trailing),
+            ("block without work", "blocks".into(), block(no_work)),
+            (
+                "block with a wrong merkle root",
+                "blocks".into(),
+                block(wrong_root),
+            ),
+            (
+                "coinbase",
+                "transactions".into(),
+                transaction(mined_block().transactions()[0].clone()),
+            ),
+            (
+                "no inputs",
+                "transactions".into(),
+                transaction(Transaction::new(
+                    2,
+                    vec![],
+                    vec![TransactionOutput::new(1, vec![0x11; 34])],
+                    0,
+                )),
+            ),
+            (
+                "no outputs",
+                "transactions".into(),
+                transaction(Transaction::new(
+                    2,
+                    vec![TransactionInput::new([3; 32], 0, vec![], u32::MAX)],
+                    vec![],
+                    0,
+                )),
+            ),
+            (
+                "empty transaction",
+                "transactions".into(),
+                bincode::serialize(&Message::Transaction {
+                    transaction: vec![],
+                })
+                .unwrap(),
+            ),
+        ]
+    }
+
+    fn transaction(tx: Transaction) -> Vec<u8> {
+        let transaction = bincode::serialize(&tx).unwrap();
+        bincode::serialize(&Message::Transaction { transaction }).unwrap()
+    }
+
+    fn strict_limits() -> RateLimitConfig {
+        RateLimitConfig {
+            general_message_limit: 10,
+            violations_before_ban: 5,
+            exponential_backoff_enabled: false,
+            ..RateLimitConfig::default()
+        }
+    }
+
+    /// Junk is never dispatched or passed on, and whoever keeps publishing it is out.
+    #[tokio::test]
+    async fn publishing_junk_gets_a_peer_banned() {
+        for (index, (what, ..)) in junk(&Rig::new()).into_iter().enumerate() {
+            let mut rig = Rig::new();
+            rig.limiter = Arc::new(RateLimiter::new(strict_limits()));
+            let (_, topic, data) = junk(&rig).swap_remove(index);
+            let peer = PeerId::random();
+            rig.connect(peer, "9.9.9.9", true).await;
+            rig.drain_events();
+            rig.message(peer, peer, &topic, data.clone()).await;
+            assert!(
+                matches!(rig.verdicts()[..], [gossipsub::MessageAcceptance::Reject]),
+                "{what}: must not be passed on"
+            );
+            for _ in 0..20 {
+                rig.message(peer, peer, &topic, data.clone()).await;
+            }
+            let events = rig.drain_events();
+            assert_eq!(
+                times_disconnected(&events, peer),
+                1,
+                "{what}: free of charge"
+            );
+            assert_eq!(events.len(), 1, "{what}: dispatched");
+            assert!(
+                rig.disconnected().contains(&peer),
+                "{what}: connection stays open"
+            );
+        }
+    }
+
+    /// The same junk from somebody else, delivered by an honest neighbour.
+    #[tokio::test]
+    async fn relayed_junk_is_not_held_against_the_relay() {
+        for (index, (what, ..)) in junk(&Rig::new()).into_iter().enumerate() {
+            let mut rig = Rig::new();
+            rig.limiter = Arc::new(RateLimiter::new(strict_limits()));
+            let (_, topic, data) = junk(&rig).swap_remove(index);
+            let (relay, author) = (PeerId::random(), PeerId::random());
+            rig.connect(relay, "9.9.9.9", true).await;
+            for _ in 0..50 {
+                rig.message(relay, author, &topic, data.clone()).await;
+            }
+            assert!(
+                rig.disconnected().is_empty(),
+                "{what}: honest relay was banned"
+            );
+            rig.drain_events();
+            let ping = bincode::serialize(&Message::Ping(1)).unwrap();
+            rig.message(relay, relay, "general", ping).await;
+            assert_eq!(rig.drain_events().len(), 1, "{what}: relay was silenced");
+        }
+    }
+
+    /// On the shared topic everybody sees everybody's mail. That is no offence, but it
+    /// is not free either.
+    #[tokio::test]
+    async fn foreign_mail_on_the_shared_topic_is_counted_but_no_offence() {
+        let mut rig = Rig::new();
+        rig.limiter = Arc::new(RateLimiter::new(strict_limits()));
+        let peer = PeerId::random();
+        rig.connect(peer, "9.9.9.9", true).await;
+        let to_other =
+            bincode::serialize(&(PeerId::random().to_string(), Message::GetStatus)).unwrap();
+        for _ in 0..50 {
+            rig.message(peer, peer, "messages", to_other.clone()).await;
+        }
+        let metrics = rig.limiter.metrics();
+        assert_eq!(
+            (metrics.total_requests, metrics.rejected_requests),
+            (50, 40)
+        );
+        assert!(rig.disconnected().is_empty());
+    }
+
+    /// We cannot tell a bad signature without the UTXO set, so it is passed on.
+    #[tokio::test]
+    async fn well_formed_transaction_is_dispatched_and_passed_on() {
+        let mut rig = Rig::new();
+        let (relay, author) = (PeerId::random(), PeerId::random());
+        rig.connect(relay, "9.9.9.9", true).await;
+        rig.drain_events();
+        let tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([3; 32], 0, vec![], u32::MAX)],
+            vec![TransactionOutput::new(1, vec![0x11; 34])],
+            0,
+        );
+        rig.message(relay, author, "transactions", transaction(tx.clone()))
+            .await;
+        assert!(matches!(
+            rig.verdicts()[..],
+            [gossipsub::MessageAcceptance::Accept]
+        ));
+        assert!(matches!(
+            &rig.drain_events()[..],
+            [NetworkEvent::NewTransaction { transaction, .. }] if transaction.hash() == tx.hash()
+        ));
+    }
+
+    #[test]
+    fn only_shared_data_is_identified_by_its_content() {
+        let message = |topic: &str, source, sequence_number| gossipsub::Message {
+            source: Some(source),
+            data: vec![1, 2, 3],
+            sequence_number: Some(sequence_number),
+            topic: scoped_topic_hash(PREFIX, topic),
+        };
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let id = |topic: &str, source, seq| gossip_message_id(&message(topic, source, seq));
+
+        for shared in ["blocks", "transactions"] {
+            assert_eq!(
+                id(shared, a, 1),
+                id(shared, b, 2),
+                "{shared}: relayed twice"
+            );
+            // An unread topic must not make us miss the real thing.
+            assert_ne!(id(shared, a, 1), id("general", a, 1));
+        }
+        let inbox = format!("inbox/{b}");
+        for neighbourly in [inbox.as_str(), "messages", "status", "headers", "general"] {
+            assert_ne!(
+                id(neighbourly, a, 1),
+                id(neighbourly, a, 2),
+                "{neighbourly}: repeat"
+            );
+            assert_ne!(
+                id(neighbourly, a, 1),
+                id(neighbourly, b, 1),
+                "{neighbourly}: author"
+            );
+        }
+        assert_ne!(id(&inbox, a, 1), id("messages", a, 1));
+        assert_eq!(id(&inbox, a, 1), id(&inbox, a, 1));
+    }
+
+    #[test]
+    fn messages_held_for_a_peer_are_bounded() {
+        let (peer, other) = (PeerId::random(), PeerId::random());
+        let mut held = HeldMessages::default();
+        let kept = (0..100).filter(|_| held.hold(peer, vec![0; 10])).count();
+        assert_eq!(kept, MAX_HELD_MESSAGES);
+        assert!(held.hold(other, vec![0; MAX_HELD_BYTES]));
+        assert!(!held.hold(other, vec![0]));
+        assert_eq!(held.take(&peer).len(), MAX_HELD_MESSAGES);
+        assert!(held.take(&peer).is_empty());
+    }
+
+    struct LiveNode {
+        net: P2PNetwork,
+        commands: mpsc::Sender<NetworkCommand>,
+        events: mpsc::Receiver<NetworkEvent>,
+        port: u16,
+    }
+
+    impl LiveNode {
+        async fn start(dial: Option<&LiveNode>) -> Self {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .unwrap()
+                .port();
+            let listen = format!("127.0.0.1:{port}");
+            let (mut net, commands, events) =
+                P2PNetwork::new(None, [9u8; 32], "supernova-test", Some(listen), None)
+                    .await
+                    .unwrap();
+            if let Some(peer) = dial {
+                let id = peer.net.local_peer_id();
+                let addr = format!("/ip4/127.0.0.1/tcp/{}/p2p/{id}", peer.port);
+                net.add_bootstrap_node(id, addr.parse().unwrap());
+            }
+            net.start(None).await.unwrap();
+            Self { net, commands, events, port }
+        }
+
+        /// Events seen until one matches or `wait` runs out.
+        async fn until(
+            &mut self,
+            wait: Duration,
+            matches: impl Fn(&NetworkEvent) -> bool,
+        ) -> bool {
+            tokio::time::timeout(wait, async {
+                loop {
+                    match self.events.recv().await {
+                        Some(event) if matches(&event) => return true,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+    }
+
+    /// Three real nodes in a line, A - B - C, over loopback. Covers what the handler
+    /// tests cannot: that gossipsub really waits for our verdict, still relays valid
+    /// blocks, and that directed replies reach only their recipient.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_line_relays_blocks_but_not_junk_or_directed_traffic() {
+        let mut b = LiveNode::start(None).await;
+        let a = LiveNode::start(Some(&b)).await;
+        let mut c = LiveNode::start(Some(&b)).await;
+        for _ in 0..2 {
+            assert!(
+                b.until(Duration::from_secs(10), |e| matches!(e, NetworkEvent::PeerConnected(_)))
+                    .await
+            );
+        }
+        // Let subscriptions and meshes settle (heartbeat is one second).
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let before = c.net.stats.read().await.messages_received;
+
+        // Junk on the blocks topic, then a directed request from A to B, then a block.
+        let raw = a.net.swarm_cmd_tx.read().await.clone().unwrap();
+        let topic = scoped_topic_hash(&a.net.topic_prefix(), "blocks");
+        raw.send(SwarmCommand::Publish(topic, vec![0xff; 64])).await.unwrap();
+        let b_id = b.net.local_peer_id();
+        let request = Message::GetHeaders { start_height: 1, end_height: 2 };
+        a.commands
+            .send(NetworkCommand::SendToPeer { peer_id: b_id, message: request })
+            .await
+            .unwrap();
+        let block = mined_block();
+        a.commands
+            .send(NetworkCommand::AnnounceBlock {
+                block: block.clone(),
+                height: 1,
+                total_difficulty: 1,
+            })
+            .await
+            .unwrap();
+
+        let a_id = a.net.local_peer_id();
+        assert!(
+            b.until(Duration::from_secs(10), |e| matches!(
+                e,
+                NetworkEvent::MessageReceived { peer_id, message: Message::GetHeaders { .. } }
+                    if *peer_id == a_id
+            ))
+            .await,
+            "directed request did not reach its recipient"
+        );
+        assert!(
+            c.until(Duration::from_secs(10), |e| matches!(
+                e,
+                NetworkEvent::NewBlock { block: got, from_peer: Some(via), .. }
+                    if got.hash() == block.hash() && *via == b_id
+            ))
+            .await,
+            "valid block was not relayed A -> B -> C"
+        );
+        // C is connected only to B, so everything it received was relayed or sent by B.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let received = c.net.stats.read().await.messages_received - before;
+        assert_eq!(received, 1, "C must receive the block and nothing else");
+    }
+
+    /// The answer to a request can get lost, so the same request must work again at
+    /// once and not only when gossipsub has forgotten the first one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_identical_requests_all_arrive() {
+        let mut b = LiveNode::start(None).await;
+        let mut a = LiveNode::start(Some(&b)).await;
+        for node in [&mut a, &mut b] {
+            let up = |e: &NetworkEvent| matches!(e, NetworkEvent::PeerConnected(_));
+            assert!(node.until(Duration::from_secs(10), up).await);
+        }
+        // Let subscriptions settle, so that this test is about repetition only.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let peer_id = b.net.local_peer_id();
+        for _ in 0..3 {
+            a.commands
+                .send(NetworkCommand::RequestHeaders {
+                    start_height: 1,
+                    end_height: 2,
+                    preferred_peer: Some(peer_id),
+                })
+                .await
+                .unwrap();
+        }
+        for n in 1..=3 {
+            let request = |e: &NetworkEvent| {
+                matches!(
+                    e,
+                    NetworkEvent::MessageReceived {
+                        message: Message::GetHeaders { .. },
+                        ..
+                    }
+                )
+            };
+            assert!(
+                b.until(Duration::from_secs(5), request).await,
+                "request {n} was swallowed"
+            );
+        }
+    }
+
+    /// The node asks every new peer for its status right away. At that moment gossipsub
+    /// does not know the peer's topics yet.
+    #[tokio::test]
+    async fn request_to_a_brand_new_peer_waits_for_its_topics() {
+        use libp2p::{noise, tcp, yamux};
+
+        let swarm = || {
+            libp2p::SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(
+                    tcp::Config::default(),
+                    noise::Config::new,
+                    yamux::Config::default,
+                )
+                .unwrap()
+                .with_behaviour(|key| {
+                    let config = gossipsub::ConfigBuilder::default()
+                        .message_id_fn(gossip_message_id)
+                        .build()
+                        .unwrap();
+                    let author = gossipsub::MessageAuthenticity::Signed(key.clone());
+                    Gossipsub::new(author, config).unwrap()
+                })
+                .unwrap()
+                .build()
+        };
+        let (mut a, mut b) = (swarm(), swarm());
+        let target = *b.local_peer_id();
+        let inbox = gossipsub::IdentTopic::new(inbox_topic_name(PREFIX, &target));
+        b.behaviour_mut().subscribe(&inbox).unwrap();
+        b.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+
+        let mut directed = DirectedSender::new(PREFIX.to_string());
+        let exchange = async {
+            loop {
+                tokio::select! {
+                    event = a.select_next_some() => match event {
+                        SwarmEvent::ConnectionEstablished { .. } => {
+                            let sent = directed.send(a.behaviour_mut(), target, b"first".to_vec());
+                            assert_eq!(sent, Ok(()));
+                        }
+                        SwarmEvent::Behaviour(gossipsub::Event::Subscribed { peer_id, .. }) => {
+                            let sent = directed.topics_known(a.behaviour_mut(), peer_id);
+                            assert_eq!(sent, Ok(()));
+                        }
+                        _ => {}
+                    },
+                    event = b.select_next_some() => match event {
+                        SwarmEvent::NewListenAddr { address, .. } => a.dial(address).unwrap(),
+                        SwarmEvent::Behaviour(gossipsub::Event::Message { message, .. }) => {
+                            return message.data;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        };
+        let received = tokio::time::timeout(Duration::from_secs(10), exchange).await;
+        assert_eq!(received.expect("request was lost"), b"first");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_request_that_cannot_be_sent_is_reported() {
+        let mut a = LiveNode::start(None).await;
+        let stranger = PeerId::random();
+        let request = NetworkCommand::RequestHeaders {
+            start_height: 1,
+            end_height: 2,
+            preferred_peer: Some(stranger),
+        };
+        a.commands.send(request).await.unwrap();
+        let failed = |e: &NetworkEvent| matches!(e, NetworkEvent::DirectedSendFailed { peer_id, .. } if *peer_id == stranger);
+        assert!(a.until(Duration::from_secs(5), failed).await);
     }
 }
 

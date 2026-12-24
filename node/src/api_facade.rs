@@ -322,64 +322,7 @@ impl ApiFacade {
         &self,
         new_config: serde_json::Value,
     ) -> Result<serde_json::Value, NodeError> {
-        let updated_config: crate::config::NodeConfig = serde_json::from_value(new_config)
-            .map_err(|e| NodeError::ConfigError(format!("Invalid config: {}", e)))?;
-
-        updated_config
-            .validate()
-            .map_err(|e| NodeError::ConfigError(e.to_string()))?;
-
-        let mut config = self
-            .config
-            .write()
-            .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?;
-        *config = updated_config;
-
-        serde_json::to_value(&*config).map_err(|e| NodeError::ConfigError(e.to_string()))
-    }
-
-    /// Resolve a safe, confined backup directory inside the node's configured
-    /// `config.backup.backup_dir` (never `/tmp`, never arbitrary filesystem paths).
-    ///
-    /// If `destination` is provided, it must be a single relative subdirectory
-    /// label (`[A-Za-z0-9._-]+`, rejecting `.` / `..`, slashes, and NUL bytes).
-    fn resolve_safe_backup_dir(&self, destination: Option<&str>) -> Result<std::path::PathBuf, NodeError> {
-        let base_dir = self
-            .config
-            .read()
-            .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?
-            .backup
-            .backup_dir
-            .clone();
-
-        let target_dir = match destination.map(str::trim).filter(|s| !s.is_empty()) {
-            None => base_dir,
-            Some(label) => {
-                let valid = label != "."
-                    && label != ".."
-                    && label.len() <= 64
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-                if !valid {
-                    return Err(NodeError::ConfigError(
-                        "Invalid backup destination: only a relative alphanumeric subdirectory label is permitted"
-                            .to_string(),
-                    ));
-                }
-                base_dir.join(label)
-            }
-        };
-
-        std::fs::create_dir_all(&target_dir).map_err(NodeError::IoError)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(NodeError::IoError)?;
-        }
-
-        Ok(target_dir)
+        update_running_config(&self.config, new_config)
     }
 
     /// Create backup (async so Actix workers never panic via `Handle::block_on`)
@@ -389,49 +332,7 @@ impl ApiFacade {
         include_wallet: bool,
         encrypt: bool,
     ) -> Result<BackupInfo, NodeError> {
-        use crate::storage::backup::BackupManager;
-        use std::time::Duration;
-
-        // BackupManager performs a plaintext copy of the on-disk database and does
-        // not yet support at-rest encryption. Rather than silently honoring the
-        // `encrypt` flag and shipping an UNENCRYPTED backup (potentially including
-        // wallet key material when `include_wallet` is set) while reporting success,
-        // fail loudly so the caller is never given false assurance.
-        if encrypt {
-            return Err(NodeError::General(
-                "backup encryption not yet supported: refusing to create an \
-                 unencrypted backup while encrypt=true was requested"
-                    .to_string(),
-            ));
-        }
-
-        let backup_dir = self.resolve_safe_backup_dir(destination)?;
-        let backup_manager = BackupManager::new(
-            self.db.clone(),
-            backup_dir,
-            10,
-            Duration::from_secs(3600),
-        );
-
-        let backup_path = backup_manager
-            .create_backup()
-            .await
-            .map_err(NodeError::StorageError)?;
-
-        let metadata = std::fs::metadata(&backup_path).map_err(NodeError::IoError)?;
-
-        Ok(BackupInfo {
-            id: uuid::Uuid::new_v4().to_string(),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            size: metadata.len(),
-            backup_type: if include_wallet { "full" } else { "blockchain" }.to_string(),
-            status: "completed".to_string(),
-            file_path: backup_path.to_string_lossy().to_string(),
-            verified: true,
-        })
+        create_backup(&self.db, &self.config, destination, include_wallet, encrypt).await
     }
 
     /// Get backup info
@@ -603,13 +504,152 @@ impl ApiFacade {
     }
 }
 
+/// Replace the configuration of a running node, except for the parts that need a restart.
+pub(crate) fn update_running_config(
+    running: &StdRwLock<crate::config::NodeConfig>,
+    new_config: serde_json::Value,
+) -> Result<serde_json::Value, NodeError> {
+    let mut updated_config: crate::config::NodeConfig = serde_json::from_value(new_config)
+        .map_err(|e| NodeError::ConfigError(format!("Invalid config: {}", e)))?;
+
+    let mut config = running
+        .write()
+        .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?;
+
+    // The running node is built from these settings, so changing them here would only
+    // make it misreport its network or write backups to a path chosen by the caller.
+    // Checked before `validate`, which creates the configured directories.
+    let identity = |c: &crate::config::NodeConfig| {
+        serde_json::to_value((&c.node, &c.storage, &c.backup.backup_dir, &c.api, &c.testnet,
+            &c.checkpoint.data_dir, &c.network.key_path))
+            .map_err(|e| NodeError::ConfigError(e.to_string()))
+    };
+    if identity(&updated_config)? != identity(&config)? {
+        return Err(NodeError::ConfigError(
+            "The node, storage, backup.backup_dir, api, testnet, checkpoint.data_dir and \
+             network.key_path settings can only be changed in the configuration file, \
+             followed by a restart"
+                .to_string(),
+        ));
+    }
+    // API keys are never sent to clients, so the request cannot contain them.
+    updated_config.api.api_keys = config.api.api_keys.clone();
+
+    updated_config
+        .validate()
+        .map_err(|e| NodeError::ConfigError(e.to_string()))?;
+    *config = updated_config;
+
+    serde_json::to_value(&*config).map_err(|e| NodeError::ConfigError(e.to_string()))
+}
+
+/// Resolve a safe, confined backup directory inside the node's configured
+/// `config.backup.backup_dir` (never `/tmp`, never arbitrary filesystem paths).
+///
+/// If `destination` is provided, it must be a single relative subdirectory
+/// label (`[A-Za-z0-9._-]+`, rejecting `.` / `..`, slashes, and NUL bytes).
+fn resolve_safe_backup_dir(
+    config: &StdRwLock<crate::config::NodeConfig>,
+    destination: Option<&str>,
+) -> Result<std::path::PathBuf, NodeError> {
+    let base_dir = config
+        .read()
+        .map_err(|e| NodeError::ConfigError(format!("Config lock poisoned: {}", e)))?
+        .backup
+        .backup_dir
+        .clone();
+
+    let target_dir = match destination.map(str::trim).filter(|s| !s.is_empty()) {
+        None => base_dir,
+        Some(label) => {
+            let valid = label != "."
+                && label != ".."
+                && label.len() <= 64
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !valid {
+                return Err(NodeError::ConfigError(
+                    "Invalid backup destination: only a relative alphanumeric subdirectory label is permitted"
+                        .to_string(),
+                ));
+            }
+            base_dir.join(label)
+        }
+    };
+
+    std::fs::create_dir_all(&target_dir).map_err(NodeError::IoError)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(NodeError::IoError)?;
+    }
+
+    Ok(target_dir)
+}
+
+/// Copy the database, and the keys if `include_wallet` is set, to the backup directory.
+pub(crate) async fn create_backup(
+    db: &Arc<BlockchainDB>,
+    config: &StdRwLock<crate::config::NodeConfig>,
+    destination: Option<&str>,
+    include_wallet: bool,
+    encrypt: bool,
+) -> Result<BackupInfo, NodeError> {
+    use crate::storage::backup::BackupManager;
+    use std::time::Duration;
+
+    // BackupManager performs a plaintext copy of the on-disk database and does
+    // not yet support at-rest encryption. Rather than silently honoring the
+    // `encrypt` flag and shipping an UNENCRYPTED backup (potentially including
+    // wallet key material when `include_wallet` is set) while reporting success,
+    // fail loudly so the caller is never given false assurance.
+    if encrypt {
+        return Err(NodeError::General(
+            "backup encryption not yet supported: refusing to create an \
+             unencrypted backup while encrypt=true was requested"
+                .to_string(),
+        ));
+    }
+
+    let backup_dir = resolve_safe_backup_dir(config, destination)?;
+    let backup_manager = BackupManager::new(
+        Arc::clone(db),
+        backup_dir,
+        10,
+        Duration::from_secs(3600),
+    )
+    .with_keys(include_wallet);
+
+    let backup_path = backup_manager
+        .create_backup()
+        .await
+        .map_err(NodeError::StorageError)?;
+
+    let metadata = std::fs::metadata(&backup_path).map_err(NodeError::IoError)?;
+
+    Ok(BackupInfo {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        size: metadata.len(),
+        backup_type: if include_wallet { "full" } else { "blockchain" }.to_string(),
+        status: "completed".to_string(),
+        file_path: backup_path.to_string_lossy().to_string(),
+        verified: true,
+    })
+}
+
 /// Enumerate the backups present in `backup_dir`.
 ///
 /// Backups are the directories written by
 /// [`crate::storage::backup::BackupManager::create_backup`], named
 /// `supernova_backup_{unix_timestamp}.db`. A missing directory is treated as
 /// "no backups" rather than an error. Results are sorted most-recent first.
-fn enumerate_backups(backup_dir: &std::path::Path) -> Result<Vec<BackupInfo>, NodeError> {
+pub(crate) fn enumerate_backups(backup_dir: &std::path::Path) -> Result<Vec<BackupInfo>, NodeError> {
     let entries = match std::fs::read_dir(backup_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

@@ -45,8 +45,15 @@ impl Default for AuthRateLimiterConfig {
     }
 }
 
+/// How long an address may use a key without repeating it before it is forgotten.
+const KNOWN_KEY_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Only key holders add entries, so this is more than any node needs.
+const MAX_KNOWN_KEYS: usize = 10_000;
+
 /// Authentication rate limiter
 pub struct AuthRateLimiter {
+    /// Keys (by index) that worked from an address, and when they were last seen there.
+    known_keys: RwLock<HashMap<String, HashMap<usize, Instant>>>,
     /// Failed attempt tracking by IP
     failed_attempts: Arc<RwLock<HashMap<String, AuthAttempt>>>,
     /// Configuration
@@ -57,8 +64,40 @@ impl AuthRateLimiter {
     /// Create a new authentication rate limiter
     pub fn new(config: AuthRateLimiterConfig) -> Self {
         Self {
+            known_keys: RwLock::new(HashMap::new()),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
             config,
+        }
+    }
+
+    /// Whether any key has worked from this address lately.
+    pub fn knows_any_key(&self, ip: &str) -> bool {
+        self.known_keys.read().is_ok_and(|known| known.contains_key(ip))
+    }
+
+    /// Whether this key (by its index) has worked from this address lately.
+    pub fn knows_key(&self, ip: &str, key: usize) -> bool {
+        self.known_keys
+            .read()
+            .is_ok_and(|known| known.get(ip).is_some_and(|keys| keys.contains_key(&key)))
+    }
+
+    /// Note that a key worked from an address.
+    pub fn remember_key(&self, ip: &str, key: usize) {
+        const REFRESH: Duration = Duration::from_secs(60);
+        let is_fresh = self.known_keys.read().is_ok_and(|known| {
+            known
+                .get(ip)
+                .and_then(|keys| keys.get(&key))
+                .is_some_and(|seen| seen.elapsed() < REFRESH)
+        });
+        if is_fresh {
+            return;
+        }
+        if let Ok(mut known) = self.known_keys.write() {
+            if known.len() < MAX_KNOWN_KEYS || known.contains_key(ip) {
+                known.entry(ip.to_string()).or_default().insert(key, Instant::now());
+            }
         }
     }
 
@@ -143,6 +182,12 @@ impl AuthRateLimiter {
     /// Clean up expired entries
     pub fn cleanup(&self) {
         let now = Instant::now();
+        if let Ok(mut known) = self.known_keys.write() {
+            known.retain(|_, keys| {
+                keys.retain(|_, seen| now.duration_since(*seen) < KNOWN_KEY_LIFETIME);
+                !keys.is_empty()
+            });
+        }
         let mut attempts = match self.failed_attempts.write() {
             Ok(a) => a,
             Err(e) => {

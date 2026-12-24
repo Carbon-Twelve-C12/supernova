@@ -45,6 +45,15 @@ impl ApiRateLimitConfig {
     /// Endpoints like `generate` count as multiple requests.
     pub const EXPENSIVE_ENDPOINT_MULTIPLIER: usize = 10;
     
+    /// Cost of `getblock`. Its answers can be large, but block explorers and indexers send one
+    /// request per block, all from the address of their server.
+    pub const GETBLOCK_MULTIPLIER: usize = 3;
+
+    /// Most addresses, and most pairs of address and endpoint, tracked at once. Bounds the
+    /// memory that requests from many addresses can take up.
+    pub const MAX_TRACKED_IPS: usize = 20_000;
+    pub const MAX_TRACKED_ENDPOINTS: usize = 100_000;
+
     /// Batch request maximum size
     /// 
     /// SECURITY: Prevents batch request abuse.
@@ -74,10 +83,8 @@ impl IpRateLimit {
         }
     }
     
-    /// Check and consume tokens for a request
-    /// 
-    /// Returns true if request allowed, false if rate limited
-    fn check_and_consume(&mut self, cost: usize) -> bool {
+    /// Whether there are enough tokens for a request. Does not take them.
+    fn has_tokens(&mut self, cost: usize) -> bool {
         let now = Instant::now();
         
         // Refill tokens if window expired
@@ -87,14 +94,13 @@ impl IpRateLimit {
             self.request_count = 0;
         }
         
-        // Check if we have enough tokens
-        if self.tokens >= cost {
-            self.tokens -= cost;
-            self.request_count += 1;
-            true
-        } else {
-            false
-        }
+        self.tokens >= cost
+    }
+
+    fn consume(&mut self, cost: usize) {
+        self.tokens = self.tokens.saturating_sub(cost);
+        self.request_count += 1;
+        self.concurrent_requests += 1;
     }
 }
 
@@ -131,6 +137,32 @@ impl EndpointRateLimit {
         } else {
             false
         }
+    }
+}
+
+/// Make room for `key` by dropping idle entries, or if there are none, some others. Losing an
+/// entry only gives that address a fresh allowance; refusing new ones would lock everybody out.
+fn make_room<K: Eq + std::hash::Hash + Clone, V>(
+    map: &DashMap<K, V>,
+    key: &K,
+    max: usize,
+    is_idle: impl Fn(&V) -> bool,
+    is_in_use: impl Fn(&V) -> bool,
+) {
+    if map.len() < max || map.contains_key(key) {
+        return;
+    }
+    map.retain(|_, entry| !is_idle(entry));
+    // A tenth at once, so that the full map is not searched again for every request.
+    let excess = (map.len() + max / 10).saturating_sub(max);
+    let dropped: Vec<K> = map
+        .iter()
+        .filter(|entry| !is_in_use(entry.value()))
+        .take(excess)
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in dropped {
+        map.remove(&key);
     }
 }
 
@@ -185,11 +217,13 @@ impl ApiRateLimiter {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         
         // Determine request cost
-        let cost = if is_expensive {
-            ApiRateLimitConfig::EXPENSIVE_ENDPOINT_MULTIPLIER
-        } else {
-            1
+        let cost = match (is_expensive, endpoint) {
+            (true, "getblock") => ApiRateLimitConfig::GETBLOCK_MULTIPLIER,
+            (true, _) => ApiRateLimitConfig::EXPENSIVE_ENDPOINT_MULTIPLIER,
+            (false, _) => 1,
         };
+        let endpoint_key = format!("{}:{}", ip, endpoint);
+        self.make_room_for(&ip, &endpoint_key);
         
         // Check 1: Concurrent request limit FIRST (P0-6) so rejected concurrent
         // requests never refresh `last_refill` or consume rate-limit tokens.
@@ -206,8 +240,9 @@ impl ApiRateLimiter {
             ));
         }
 
-        // Check 2: Per-IP global rate limit
-        if !ip_limit.check_and_consume(cost) {
+        // Check 2: Per-IP global rate limit. The tokens are taken after the last check, so
+        // that a request refused by check 3 costs nothing.
+        if !ip_limit.has_tokens(cost) {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
 
             return Err(format!(
@@ -217,9 +252,8 @@ impl ApiRateLimiter {
         }
 
         // Check 3: Per-endpoint per-IP rate limit
-        let endpoint_key = format!("{}:{}", ip, endpoint);
         let mut endpoint_limit = self.endpoint_limits
-            .entry(endpoint_key.clone())
+            .entry(endpoint_key)
             .or_insert_with(EndpointRateLimit::new);
 
         if !endpoint_limit.check_and_update() {
@@ -231,10 +265,27 @@ impl ApiRateLimiter {
             ));
         }
 
-        // Increment concurrent counter
-        ip_limit.concurrent_requests += 1;
-        
+        ip_limit.consume(cost);
         Ok(())
+    }
+
+    fn make_room_for(&self, ip: &IpAddr, endpoint_key: &String) {
+        let now = Instant::now();
+        let window = ApiRateLimitConfig::RATE_LIMIT_WINDOW;
+        make_room(
+            &self.ip_limits,
+            ip,
+            ApiRateLimitConfig::MAX_TRACKED_IPS,
+            |l| l.concurrent_requests == 0 && now.duration_since(l.last_refill) >= window,
+            |l| l.concurrent_requests > 0,
+        );
+        make_room(
+            &self.endpoint_limits,
+            endpoint_key,
+            ApiRateLimitConfig::MAX_TRACKED_ENDPOINTS,
+            |l| now.duration_since(l.window_start) >= window,
+            |_| false,
+        );
     }
     
     /// Mark request as completed
@@ -318,13 +369,18 @@ pub struct ApiRateLimitStats {
     pub active_endpoint_limits: usize,
 }
 
-/// List of expensive RPC methods that count as multiple requests
+/// List of expensive RPC methods that count as multiple requests. `getblock` counts for less
+/// than the others, see [`ApiRateLimitConfig::GETBLOCK_MULTIPLIER`].
 pub fn is_expensive_endpoint(method: &str) -> bool {
     matches!(
         method,
         "generate" | "generatetoaddress" | "getblocktemplate" |
         "submitblock" | "sendrawtransaction" | "sendfrom" | "sendtoaddress" |
-        "requestfaucet" | "submitgreenattestation" | "bootstraptestnetgreenquorum"
+        "requestfaucet" | "submitgreenattestation" | "bootstraptestnetgreenquorum" |
+        // SLH-DSA key generation, and scans of the whole UTXO set.
+        "createcoldvault" | "createrecoveryvault" | "getaddressutxos" | "rescanwallet" |
+        // Writes a new key to disk; and answers of up to many megabytes.
+        "getnewaddress" | "getblock" | "getrawmempool"
     )
 }
 
@@ -393,5 +449,68 @@ mod tests {
         assert!(!handle.is_finished());
         handle.abort();
     }
-}
 
+    #[test]
+    fn heavy_methods_count_as_several_requests() {
+        for method in [
+            "createcoldvault",
+            "createrecoveryvault",
+            "getaddressutxos",
+            "rescanwallet",
+            "getnewaddress",
+            "getblock",
+            "getrawmempool",
+        ] {
+            assert!(is_expensive_endpoint(method), "{method}");
+        }
+        assert!(!is_expensive_endpoint("getblockcount"));
+    }
+
+    /// Requests that are refused because of one method must not use up the allowance for all
+    /// others.
+    #[test]
+    fn refused_requests_cost_nothing() {
+        let limiter = ApiRateLimiter::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ask = |method: &str| {
+            let allowed = limiter.check_rate_limit(ip, method, false).is_ok();
+            if allowed {
+                limiter.complete_request(ip);
+            }
+            allowed
+        };
+        for _ in 0..ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE {
+            assert!(ask("getblockcount"));
+        }
+        for _ in 0..1_000 {
+            assert!(!ask("getblockcount"));
+        }
+        let left = ApiRateLimitConfig::MAX_REQUESTS_PER_IP_PER_MINUTE
+            - ApiRateLimitConfig::MAX_REQUESTS_PER_ENDPOINT_PER_MINUTE;
+        assert_eq!((0..1_000).filter(|_| ask("getinfo")).count(), left);
+    }
+
+    #[test]
+    fn many_addresses_cannot_fill_the_memory() {
+        let limiter = ApiRateLimiter::new();
+        let busy = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+        limiter.check_rate_limit(busy, "getinfo", false).unwrap();
+        let last = ApiRateLimitConfig::MAX_TRACKED_IPS as u32 + 5_000;
+        for i in 0..last {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(limiter.check_rate_limit(ip, "getinfo", false).is_ok());
+            limiter.complete_request(ip);
+        }
+        let stats = limiter.get_stats();
+        assert!(stats.active_ip_limits <= ApiRateLimitConfig::MAX_TRACKED_IPS);
+        assert!(limiter.ip_limits.contains_key(&busy), "forgot a request in progress");
+
+        let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        for i in 0..ApiRateLimitConfig::MAX_TRACKED_ENDPOINTS + 100 {
+            limiter.endpoint_limits.insert(format!("filler:{i}"), EndpointRateLimit::new());
+        }
+        assert!(limiter.check_rate_limit(ip, "getinfo", false).is_ok());
+        let stats = limiter.get_stats();
+        assert!(stats.active_endpoint_limits <= ApiRateLimitConfig::MAX_TRACKED_ENDPOINTS);
+    }
+}

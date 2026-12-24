@@ -45,7 +45,7 @@ pub use database::{
 pub use database_shutdown::{DatabaseShutdownHandler, DatabaseStartupHandler, ShutdownConfig};
 pub use journal::{JournalEntry, WalError, WriteAheadLog};
 pub use memory::MemoryStorage;
-pub use persistence::ChainState;
+pub use persistence::{ChainState, TipChange};
 pub use traits::Storage;
 pub use transaction_index::{
     BlockLocation, IndexStatistics, IndexedTransaction, TransactionIndexConfig, TransactionIndexer,

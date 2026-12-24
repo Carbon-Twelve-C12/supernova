@@ -135,13 +135,15 @@ pub fn encapsulate(public_key: &[u8]) -> Result<(Vec<u8>, Vec<u8>), KemError> {
 
 /// Decapsulate a shared secret using finalized NIST FIPS 203 ML-KEM-1024 (Level 5).
 pub fn decapsulate(secret_key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemError> {
-    let dk_bytes: [u8; ML_KEM_1024_DK_LEN] = secret_key.try_into().map_err(|_| {
-        KemError::InvalidSecretKey(format!(
-            "Invalid secret key size: expected {} bytes (ML-KEM-1024), got {}",
-            ML_KEM_1024_DK_LEN,
-            secret_key.len()
-        ))
-    })?;
+    let dk_bytes: zeroize::Zeroizing<[u8; ML_KEM_1024_DK_LEN]> = zeroize::Zeroizing::new(
+        secret_key.try_into().map_err(|_| {
+            KemError::InvalidSecretKey(format!(
+                "Invalid secret key size: expected {} bytes (ML-KEM-1024), got {}",
+                ML_KEM_1024_DK_LEN,
+                secret_key.len()
+            ))
+        })?,
+    );
 
     let ct_bytes: [u8; ML_KEM_1024_CT_LEN] = ciphertext.try_into().map_err(|_| {
         KemError::InvalidCiphertext(format!(
@@ -151,7 +153,7 @@ pub fn decapsulate(secret_key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemE
         ))
     })?;
 
-    let dk = ml_kem_1024::DecapsKey::try_from_bytes(dk_bytes).map_err(|e| {
+    let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_bytes).map_err(|e| {
         KemError::InvalidSecretKey(format!("Failed to parse ML-KEM-1024 secret key: {}", e))
     })?;
 

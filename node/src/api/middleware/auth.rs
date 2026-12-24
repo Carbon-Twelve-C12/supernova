@@ -8,14 +8,15 @@ use actix_web::{
     dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform},
     error::ErrorUnauthorized,
     http::header,
-    Error,
+    web, Error,
 };
 use std::future::{ready, Ready};
 use std::rc::Rc;
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 use tracing::{error, warn};
 
+use crate::api::client_ip::{client_ip, TrustedProxies};
 use super::auth_rate_limiter::{AuthBlockedError, AuthRateLimiter, AuthRateLimiterConfig};
 
 /// API authentication middleware
@@ -126,24 +127,21 @@ fn is_public_path(path: &str) -> bool {
         .any(|prefix| path == *prefix || path.starts_with(&format!("{}/", prefix)))
 }
 
-/// Constant-time check that `presented` matches one of the configured API
-/// keys.
+/// Constant-time search for `presented` among the configured API keys. Returns its index.
 ///
 /// # Security
-/// Uses `subtle::ConstantTimeEq` and folds every key's comparison with
-/// bitwise-OR so that neither the per-byte match length nor the index of the
+/// Uses `subtle` to compare with every key and to select the index, so that neither the per-byte match length nor the index of the
 /// matching key leaks through timing / early-exit behaviour. A plain
 /// `Vec<String>::contains` (`String ==`) short-circuits on the first differing
 /// byte, giving an attacker a prefix-length timing oracle for incremental key
 /// recovery; this function does not.
-fn api_key_matches(keys: &[String], presented: &str) -> bool {
+fn matching_api_key(keys: &[String], presented: &str) -> Option<usize> {
     let presented_bytes = presented.as_bytes();
-    // Start false; OR in each key's constant-time equality without early exit.
-    let mut matched = subtle::Choice::from(0u8);
-    for key in keys {
-        matched |= key.as_bytes().ct_eq(presented_bytes);
+    let mut matched = u64::MAX;
+    for (index, key) in (0u64..).zip(keys) {
+        matched.conditional_assign(&index, key.as_bytes().ct_eq(presented_bytes));
     }
-    matched.into()
+    usize::try_from(matched).ok().filter(|index| *index < keys.len())
 }
 
 impl<S, B> Transform<S, ServiceRequest> for ApiAuth
@@ -201,48 +199,6 @@ where
             });
         }
 
-        // Get client IP for rate limiting. When the direct TCP peer is loopback
-        // (trusted local reverse proxy such as nginx), honor `X-Real-IP` so an
-        // external scanner failing auth only blocks its own IP — never 127.0.0.1.
-        let peer_ip = req
-            .peer_addr()
-            .map(|a| a.ip())
-            .or_else(|| {
-                req.connection_info()
-                    .peer_addr()
-                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-            });
-        let client_ip = if peer_ip.map(|ip| ip.is_loopback()).unwrap_or(false) {
-            req.headers()
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| {
-                    peer_ip
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                })
-        } else {
-            peer_ip
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "unknown".to_string())
-        };
-
-        // Check if IP is blocked due to too many failed attempts
-        if self.rate_limiter.is_blocked(&client_ip) {
-            warn!(
-                "SECURITY: Blocked IP {} attempted authentication",
-                client_ip
-            );
-            return Box::pin(async move {
-                Err(AuthBlockedError {
-                    block_duration_secs: 3600, // 1 hour default
-                }
-                .into())
-            });
-        }
-
         // Skip authentication for OPTIONS requests (pre-flight CORS)
         if req.method() == actix_web::http::Method::OPTIONS {
             let fut = self.service.call(req);
@@ -272,11 +228,25 @@ where
             });
         }
 
+        let client_ip = client_ip(
+            req.peer_addr().map(|a| a.ip()),
+            req.headers(),
+            req.app_data::<web::Data<TrustedProxies>>(),
+        )
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
         // Extract API key from Authorization header
         let auth_header = req.headers().get(header::AUTHORIZATION);
 
-        // Check if API key is valid
-        let is_authorized = match auth_header {
+        let has_credentials = auth_header.is_some();
+
+        let is_blocked = self.rate_limiter.is_blocked(&client_ip);
+
+        // Which API key was presented, if it is a valid one
+        let matching_key = match auth_header {
+            // Nobody has used a key from this address, so do not even compare.
+            _ if is_blocked && !self.rate_limiter.knows_any_key(&client_ip) => None,
             Some(auth) => {
                 if let Ok(auth_str) = auth.to_str() {
                     // Support "Bearer <token>" format for API keys
@@ -288,35 +258,46 @@ where
 
                     // SECURITY: Authentication is mandatory - no bypass allowed.
                     // Constant-time comparison across all keys (no timing oracle).
-                    api_key_matches(&self.api_keys, api_key)
+                    matching_api_key(&self.api_keys, api_key)
                 } else {
-                    false
+                    None
                 }
             }
-            None => false,
+            None => None,
         };
 
-        let rate_limiter = self.rate_limiter.clone();
-        let client_ip_clone = client_ip.clone();
-
-        if is_authorized {
-            // Record successful authentication
-            rate_limiter.record_successful_auth(&client_ip_clone);
-
-            let fut = self.service.call(req);
-            Box::pin(async move {
-                let res = fut.await?;
-                Ok(res)
-            })
-        } else {
-            // Record failed authentication attempt
-            rate_limiter.record_failed_attempt(&client_ip);
-
-            // Log unauthorized access attempt
-            warn!("Unauthorized API access attempt from {}", client_ip);
-
-            Box::pin(async move { Err(ErrorUnauthorized("Invalid API key")) })
+        // Clients behind one proxy or NAT share an address, and strangers there must not be
+        // able to lock key holders out. So a blocked address can still use a key that worked
+        // there before the block. Any other key gets the same answer whether it is right or
+        // wrong, so that guessing on is pointless.
+        if let Some(key) = matching_key {
+            if !is_blocked || self.rate_limiter.knows_key(&client_ip, key) {
+                self.rate_limiter.remember_key(&client_ip, key);
+                let fut = self.service.call(req);
+                return Box::pin(fut);
+            }
         }
+
+        if is_blocked {
+            warn!(
+                "SECURITY: Blocked IP {} attempted authentication",
+                client_ip
+            );
+            return Box::pin(async move {
+                Err(AuthBlockedError {
+                    block_duration_secs: 3600, // 1 hour default
+                }
+                .into())
+            });
+        }
+
+        // Only a wrong key is a guess. Counting requests without a key would let anyone who
+        // can reach the port block an address with five plain requests.
+        if has_credentials {
+            self.rate_limiter.record_failed_attempt(&client_ip);
+        }
+        warn!("Unauthorized API access attempt from {}", client_ip);
+        Box::pin(async move { Err(ErrorUnauthorized("Invalid API key")) })
     }
 }
 
@@ -326,7 +307,7 @@ mod tests {
     use actix_web::{
         http::StatusCode,
         test::{call_service, init_service, try_call_service, TestRequest},
-        web, App, HttpResponse,
+        App, HttpResponse,
     };
 
     async fn test_handler() -> HttpResponse {
@@ -413,17 +394,62 @@ mod tests {
         let keys = vec!["alpha-key".to_string(), "beta-key".to_string()];
 
         // Exact match against any configured key.
-        assert!(api_key_matches(&keys, "alpha-key"));
-        assert!(api_key_matches(&keys, "beta-key"));
+        assert_eq!(matching_api_key(&keys, "alpha-key"), Some(0));
+        assert_eq!(matching_api_key(&keys, "beta-key"), Some(1));
 
         // Non-matches: wrong value, a prefix, and an extension of a key.
-        assert!(!api_key_matches(&keys, "gamma-key"));
-        assert!(!api_key_matches(&keys, "alpha")); // prefix must not match
-        assert!(!api_key_matches(&keys, "alpha-key-extra"));
-        assert!(!api_key_matches(&keys, ""));
+        assert_eq!(matching_api_key(&keys, "gamma-key"), None);
+        assert_eq!(matching_api_key(&keys, "alpha"), None); // prefix must not match
+        assert_eq!(matching_api_key(&keys, "alpha-key-extra"), None);
+        assert_eq!(matching_api_key(&keys, ""), None);
 
         // Empty key set never authorizes.
-        assert!(!api_key_matches(&[], "alpha-key"));
+        assert_eq!(matching_api_key(&[], "alpha-key"), None);
+    }
+
+    /// Clients behind one proxy or NAT share an address. Strangers must not be able to
+    /// lock out key holders there, and guessing keys must still be limited.
+    #[actix_web::test]
+    async fn strangers_cannot_lock_out_key_holders() {
+        let app = init_service(
+            App::new()
+                .wrap(ApiAuth::from_validated_keys(vec![
+                    "test-key".to_string(),
+                    "other-key".to_string(),
+                ]))
+                .route("/", web::get().to(test_handler))
+                .route("/health", web::get().to(test_handler)),
+        )
+        .await;
+        let status = |path: &'static str, key: Option<&'static str>| {
+            let mut req = TestRequest::get()
+                .uri(path)
+                .peer_addr("203.0.113.9:1000".parse().unwrap());
+            if let Some(key) = key {
+                req = req.insert_header((header::AUTHORIZATION, format!("Bearer {key}")));
+            }
+            let call = try_call_service(&app, req.to_request());
+            async move {
+                match call.await {
+                    Ok(resp) => resp.status(),
+                    Err(err) => err.error_response().status(),
+                }
+            }
+        };
+        assert_eq!(status("/", Some("test-key")).await, StatusCode::OK);
+        for _ in 0..20 {
+            assert_eq!(status("/", None).await, StatusCode::UNAUTHORIZED);
+        }
+        for _ in 0..5 {
+            assert_eq!(status("/", Some("guess")).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(status("/", Some("guess")).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(status("/health", None).await, StatusCode::OK);
+        assert_eq!(status("/", Some("test-key")).await, StatusCode::OK);
+        // Never used from here before the block: a right guess must look like a wrong one.
+        assert_eq!(status("/", Some("other-key")).await, StatusCode::TOO_MANY_REQUESTS);
+        // A valid key does not clear the block for the guesser.
+        assert_eq!(status("/", Some("guess")).await, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[actix_web::test]

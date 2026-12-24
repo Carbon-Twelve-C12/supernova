@@ -151,15 +151,21 @@ pub fn create_mainnet_genesis_block() -> Result<Block, String> {
 }
 
 /// Testnet Genesis Block Constants
-/// These values are IMMUTABLE and define the testnet's origin
+/// These values are IMMUTABLE and define the testnet's origin.
+///
+/// The chain was restarted on 2026-12-23, because the signature hash and the rules for
+/// outputs and coinbases changed (see `docs/adr/0011-pre-genesis-consensus-changes.md`).
+/// Data of the earlier testnet cannot be used with this genesis block.
 
-pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1730044800; // October 27, 2025 16:00:00 UTC
+pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_797_984_000; // December 23, 2026 00:00:00 UTC
 pub const TESTNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1e0fffff;
 pub const TESTNET_GENESIS_VERSION: u32 = 1;
 pub const TESTNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 NOVA in attaNova
 
-/// Pre-mined nonce (NIST FIPS 202 SHA3-512 PoW, re-mined 2026-12-02).
-pub const TESTNET_GENESIS_NONCE: u32 = 597435;
+pub const TESTNET_GENESIS_COINBASE_MESSAGE: &[u8] = b"Supernova testnet 2026-12-23: most work wins";
+
+/// Pre-mined nonce (NIST FIPS 202 SHA3-512 PoW).
+pub const TESTNET_GENESIS_NONCE: u32 = 37297;
 
 /// Pre-calculated merkle root.
 ///
@@ -168,25 +174,25 @@ pub const TESTNET_GENESIS_NONCE: u32 = 597435;
 /// its inputs, so this is `SHA256(tx.hash())` for a single-tx block,
 /// not `tx.hash()` itself. The diagnostic helper uses the canonical
 /// path so this constant always matches what consensus computes.
-/// Hex: 3671b404d424fcbf2a7639a2c46811299c8c79b41600418eb3ed5c3bafe1306d
+/// Hex: 225883cce83876f144a0b9268aab6d2de5ecb78037a1320eba22d6ca1124e2a8
 pub const TESTNET_GENESIS_MERKLE_ROOT: [u8; 32] = [
-    0x36, 0x71, 0xb4, 0x04, 0xd4, 0x24, 0xfc, 0xbf,
-    0x2a, 0x76, 0x39, 0xa2, 0xc4, 0x68, 0x11, 0x29,
-    0x9c, 0x8c, 0x79, 0xb4, 0x16, 0x00, 0x41, 0x8e,
-    0xb3, 0xed, 0x5c, 0x3b, 0xaf, 0xe1, 0x30, 0x6d
+    0x22, 0x58, 0x83, 0xcc, 0xe8, 0x38, 0x76, 0xf1,
+    0x44, 0xa0, 0xb9, 0x26, 0x8a, 0xab, 0x6d, 0x2d,
+    0xe5, 0xec, 0xb7, 0x80, 0x37, 0xa1, 0x32, 0x0e,
+    0xba, 0x22, 0xd6, 0xca, 0x11, 0x24, 0xe2, 0xa8,
 ];
 
 /// Expected genesis block hash (NIST FIPS 202 SHA3-512 PoW).
 ///
 /// `BlockHeader::hash()` of the genesis header constructed with the
 /// constants above. Meets the testnet difficulty floor
-/// (`TESTNET_GENESIS_DIFFICULTY_BITS = 0x1e0fffff`) at nonce 597435.
-/// Hex: 966e68851cbdbf68422e7326685c000cd6f180815b9308ecf0d83d7a81030000
+/// (`TESTNET_GENESIS_DIFFICULTY_BITS = 0x1e0fffff`) at nonce 37297.
+/// Hex: 57f2fcdaaf25dcd38304c2e5d84df549340ba3dfb4aa4609895e8dbdd7020000
 pub const TESTNET_GENESIS_HASH: [u8; 32] = [
-    0x96, 0x6e, 0x68, 0x85, 0x1c, 0xbd, 0xbf, 0x68,
-    0x42, 0x2e, 0x73, 0x26, 0x68, 0x5c, 0x00, 0x0c,
-    0xd6, 0xf1, 0x80, 0x81, 0x5b, 0x93, 0x08, 0xec,
-    0xf0, 0xd8, 0x3d, 0x7a, 0x81, 0x03, 0x00, 0x00
+    0x57, 0xf2, 0xfc, 0xda, 0xaf, 0x25, 0xdc, 0xd3,
+    0x83, 0x04, 0xc2, 0xe5, 0xd8, 0x4d, 0xf5, 0x49,
+    0x34, 0x0b, 0xa3, 0xdf, 0xb4, 0xaa, 0x46, 0x09,
+    0x89, 0x5e, 0x8d, 0xbd, 0xd7, 0x02, 0x00, 0x00,
 ];
 
 /// Create the hardcoded testnet genesis block
@@ -205,8 +211,7 @@ pub fn create_testnet_genesis_block() -> Result<Block, String> {
     }
     
     // Create the coinbase transaction with fixed parameters
-    let coinbase_script = b"Genesis block for Supernova supernova-testnet".to_vec();
-    let coinbase_input = TransactionInput::new_coinbase(coinbase_script);
+    let coinbase_input = TransactionInput::new_coinbase(TESTNET_GENESIS_COINBASE_MESSAGE.to_vec());
     let genesis_output = TransactionOutput::new(TESTNET_GENESIS_REWARD, vec![]);
     let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
     
@@ -289,8 +294,8 @@ mod tests {
     #[test]
     #[ignore = "developer tool: re-mines genesis. Run explicitly when constants need regen."]
     fn diagnose_genesis_values() {
-        let coinbase_script = b"Genesis block for Supernova supernova-testnet".to_vec();
-        let coinbase_input = TransactionInput::new_coinbase(coinbase_script);
+        let coinbase_input =
+            TransactionInput::new_coinbase(TESTNET_GENESIS_COINBASE_MESSAGE.to_vec());
         let genesis_output = TransactionOutput::new(TESTNET_GENESIS_REWARD, vec![]);
         let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
 

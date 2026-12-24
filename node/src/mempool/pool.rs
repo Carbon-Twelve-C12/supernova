@@ -107,7 +107,10 @@ impl TransactionPool {
             .collect()
     }
 
-    /// Add a transaction to the pool
+    /// Add a transaction to the pool.
+    ///
+    /// The caller must have checked it with `ChainState::verify_transaction_authorization`.
+    /// The pool cannot verify signatures: they cover the amounts and scripts being spent.
     pub fn add_transaction(
         &self,
         transaction: Transaction,
@@ -123,7 +126,8 @@ impl TransactionPool {
     /// and eviction policy to prevent denial-of-service attacks.
     ///
     /// # Arguments
-    /// * `transaction` - Transaction to add
+    /// * `transaction` - Transaction to add, already checked with
+    ///   `ChainState::verify_transaction_authorization`
     /// * `fee_rate` - Fee rate in novas per byte
     /// * `peer_id` - Optional peer identifier for rate limiting
     ///
@@ -147,8 +151,9 @@ impl TransactionPool {
 
         let tx_hash = transaction.hash();
 
-        // Check if transaction already exists
-        if self.transactions.contains_key(&tx_hash) {
+        // Check if transaction already exists. A clearly lighter copy of a pooled
+        // transaction replaces it (handled as a displacement of itself below).
+        if self.holds_equivalent(&transaction) {
             return Err(MempoolError::TransactionExists(hex::encode(tx_hash)));
         }
 
@@ -194,10 +199,10 @@ impl TransactionPool {
             }
         }
 
-        // SECURITY (R3-12): Verify the transaction's cryptographic (post-quantum)
-        // signature BEFORE accepting it into the pool or re-gossiping it.
+        // Signatures cover the spent outputs, which only the chain state knows, so the caller
+        // has verified them. What can be checked here is checked again.
         transaction
-            .verify_signature_only()
+            .check_authorization_format()
             .map_err(|e| MempoolError::InvalidTransaction(e.to_string()))?;
 
         // SECURITY (R3-53 & P0-4): Atomic double-spend rejection with emergency
@@ -214,6 +219,12 @@ impl TransactionPool {
         for (idx, input_ref) in input_refs.iter().enumerate() {
             if let Some(existing) = self.spent_outputs.get(input_ref) {
                 let existing_hash = *existing.value();
+                if existing_hash == tx_hash {
+                    if !displaced_hashes.contains(&existing_hash) {
+                        displaced_hashes.push(existing_hash);
+                    }
+                    continue;
+                }
                 let this_input_is_sweep = transaction
                     .inputs()
                     .get(idx)
@@ -251,51 +262,28 @@ impl TransactionPool {
 
         // Compute net bytes & count freed by any planned displacements before checking capacity
         let mut displaced_bytes: usize = 0;
-        let displaced_count = displaced_hashes.len();
         for h in &displaced_hashes {
             if let Some(entry) = self.transactions.get(h) {
                 displaced_bytes = displaced_bytes.saturating_add(entry.size);
             }
         }
 
-        // Check BOTH transaction-count cap AND 300 MiB global byte cap (W2-04) BEFORE
-        // removing any displaced transactions so admission failure is rollback-safe.
-        while self.transactions.len().saturating_sub(displaced_count) >= self.config.max_size
-            || self
-                .rate_limiter
-                .current_memory_usage()
-                .saturating_sub(displaced_bytes)
-                .saturating_add(tx_size)
-                > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
-        {
-            if !self.try_evict_for_better_fee(fee_rate, tx_size)? {
-                let current_bytes = self
-                    .rate_limiter
-                    .current_memory_usage()
-                    .saturating_sub(displaced_bytes);
-                if current_bytes.saturating_add(tx_size)
-                    > super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES
-                {
-                    return Err(MempoolError::MemoryLimitExceeded {
-                        current: current_bytes,
-                        max: super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES,
-                        tx_size,
-                    });
-                }
-                return Err(MempoolError::MempoolFull {
-                    current: self.transactions.len().saturating_sub(displaced_count),
-                    max: self.config.max_size,
-                });
-            }
-        }
+        // Check BOTH the transaction-count cap AND the 300 MiB global byte cap (W2-04).
+        // Victims are only selected here and removed once admission is certain, so a
+        // rejected transaction never costs the pool an entry.
+        let victims = self.select_evictions(
+            fee_rate,
+            tx_size,
+            &displaced_hashes,
+            displaced_bytes,
+        )?;
 
         // Admission is guaranteed to succeed — commit displacement removals atomically.
+        for victim in victims {
+            self.remove_entry(&victim);
+        }
         for displaced_hash in displaced_hashes {
-            if let Some((_, old_entry)) = self.transactions.remove(&displaced_hash) {
-                for old_ref in Self::input_refs(&old_entry.transaction) {
-                    self.spent_outputs.remove(&old_ref);
-                }
-                self.rate_limiter.record_removal(old_entry.size);
+            if self.remove_entry(&displaced_hash).is_some() && displaced_hash != tx_hash {
                 tracing::warn!(
                     "v3 RecoverySweep {} displaced conflicting mempool tx {}",
                     hex::encode(&tx_hash[..8]),
@@ -327,60 +315,70 @@ impl TransactionPool {
         Ok(())
     }
     
-    /// Try to evict a lower-fee transaction to make room
-    /// 
-    /// SECURITY: Implements fee-based eviction policy to prevent low-fee spam
-    /// from blocking high-fee legitimate transactions.
+    /// Choose the lowest-fee entries that must go for a new transaction to fit.
     ///
-    /// # Returns
-    /// * `Ok(true)` - Evicted a transaction, room available
-    /// * `Ok(false)` - No suitable transaction to evict
-    /// * `Err(MempoolError)` - Error during eviction
-    fn try_evict_for_better_fee(&self, new_fee_rate: u64, _new_size: usize) -> Result<bool, MempoolError> {
-        // Find lowest fee transaction
-        let mut lowest_fee_entry: Option<([u8; 32], u64, usize)> = None;
-        
-        for entry in self.transactions.iter() {
-            let (hash, mempool_entry) = entry.pair();
-            
-            match &lowest_fee_entry {
-                None => {
-                    lowest_fee_entry = Some((*hash, mempool_entry.fee_rate, mempool_entry.size));
-                }
-                Some((_, current_lowest_fee, _)) => {
-                    if mempool_entry.fee_rate < *current_lowest_fee {
-                        lowest_fee_entry = Some((*hash, mempool_entry.fee_rate, mempool_entry.size));
-                    }
-                }
-            }
+    /// SECURITY: a victim must pay at most half the newcomer's fee rate, so low-fee
+    /// spam cannot churn the pool. Nothing is removed here; if enough room cannot be
+    /// made, the error leaves the pool untouched. The caller must hold
+    /// `modification_lock`.
+    fn select_evictions(
+        &self,
+        new_fee_rate: u64,
+        new_size: usize,
+        displaced: &[[u8; 32]],
+        displaced_bytes: usize,
+    ) -> Result<Vec<[u8; 32]>, MempoolError> {
+        let max_bytes = super::rate_limiter::MempoolDoSConfig::MAX_MEMPOOL_BYTES;
+        let mut count = self.transactions.len().saturating_sub(displaced.len());
+        let mut bytes = self
+            .rate_limiter
+            .current_memory_usage()
+            .saturating_sub(displaced_bytes);
+        let fits = |count: usize, bytes: usize| {
+            count < self.config.max_size && bytes.saturating_add(new_size) <= max_bytes
+        };
+        let mut victims = Vec::new();
+        if fits(count, bytes) {
+            return Ok(victims);
         }
-        
-        // Evict if new transaction pays significantly more
-        if let Some((evict_hash, evict_fee, evict_size)) = lowest_fee_entry {
-            // Require new fee to be at least 2x the lowest fee
-            if new_fee_rate >= evict_fee * 2 {
-                // SECURITY (R3-53): Keep the double-spend index consistent by
-                // deregistering the evicted transaction's spent outputs. Runs under
-                // the caller's `modification_lock`, so no lock is acquired here.
-                if let Some((_, evicted)) = self.transactions.remove(&evict_hash) {
-                    for input_ref in Self::input_refs(&evicted.transaction) {
-                        self.spent_outputs.remove(&input_ref);
-                    }
-                }
-                self.rate_limiter.record_removal(evict_size);
-                
-                debug!(
-                    "Evicted low-fee tx {:02x}... (fee: {}) for higher-fee tx (fee: {})",
-                    evict_hash[0],
-                    evict_fee,
-                    new_fee_rate
-                );
-                
-                return Ok(true);
+
+        let mut candidates: Vec<(u64, [u8; 32], usize)> = self
+            .transactions
+            .iter()
+            .filter(|entry| {
+                new_fee_rate >= entry.fee_rate.saturating_mul(2) && !displaced.contains(entry.key())
+            })
+            .map(|entry| (entry.fee_rate, *entry.key(), entry.size))
+            .collect();
+        candidates.sort_unstable();
+
+        for (evict_fee, hash, size) in candidates {
+            if fits(count, bytes) {
+                break;
             }
+            debug!(
+                "Evicting low-fee tx {:02x}... (fee: {}) for higher-fee tx (fee: {})",
+                hash[0], evict_fee, new_fee_rate
+            );
+            victims.push(hash);
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(size);
         }
-        
-        Ok(false)
+
+        if fits(count, bytes) {
+            Ok(victims)
+        } else if bytes.saturating_add(new_size) > max_bytes {
+            Err(MempoolError::MemoryLimitExceeded {
+                current: bytes,
+                max: max_bytes,
+                tx_size: new_size,
+            })
+        } else {
+            Err(MempoolError::MempoolFull {
+                current: count,
+                max: self.config.max_size,
+            })
+        }
     }
 
     /// Remove a transaction from the pool
@@ -388,18 +386,71 @@ impl TransactionPool {
         // SECURITY (R3-53): Serialize with the admission critical section so the
         // spent-output index and the transaction map are never observed inconsistent.
         let _guard = self.modification_lock.lock();
-        match self.transactions.remove(tx_hash) {
-            Some((_, entry)) => {
-                // Deregister this transaction's spent outputs from the index.
-                for input_ref in Self::input_refs(&entry.transaction) {
-                    self.spent_outputs.remove(&input_ref);
-                }
-                // Update memory tracking
-                self.rate_limiter.record_removal(entry.size);
-                Some(entry.transaction)
-            }
-            None => None,
+        self.remove_entry(tx_hash)
+    }
+
+    /// Remove one entry together with its spent-output index records and memory
+    /// accounting. The caller must hold `modification_lock`.
+    fn remove_entry(&self, tx_hash: &[u8; 32]) -> Option<Transaction> {
+        let (_, entry) = self.transactions.remove(tx_hash)?;
+        for input_ref in Self::input_refs(&entry.transaction) {
+            self.spent_outputs.remove(&input_ref);
         }
+        self.rate_limiter.record_removal(entry.size);
+        Some(entry.transaction)
+    }
+
+    /// Remove the transactions `block` confirms and every pooled transaction that
+    /// spends an output the block already spent. The latter can never confirm, so
+    /// leaving them would let anyone fill the pool with high-fee transactions that
+    /// cost nothing. Returns the number of entries removed.
+    pub fn remove_for_block(&self, block: &supernova_core::types::block::Block) -> usize {
+        let _guard = self.modification_lock.lock();
+        let mut removed = 0;
+        for tx in block.transactions() {
+            if self.remove_entry(&tx.hash()).is_some() {
+                removed += 1;
+            }
+            for input_ref in Self::input_refs(tx) {
+                // Copy the hash out first: the map guard must not outlive this line.
+                let conflicting = self.spent_outputs.get(&input_ref).map(|e| *e.value());
+                if let Some(hash) = conflicting {
+                    if self.remove_entry(&hash).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Remove every pooled transaction for which `is_stale` returns `true`.
+    pub fn remove_where(&self, is_stale: impl Fn(&Transaction) -> bool) -> usize {
+        let _guard = self.modification_lock.lock();
+        let stale: Vec<[u8; 32]> = self
+            .transactions
+            .iter()
+            .filter(|entry| is_stale(&entry.transaction))
+            .map(|entry| *entry.key())
+            .collect();
+        stale.iter().filter(|hash| self.remove_entry(hash).is_some()).count()
+    }
+
+    /// Whether the pool already holds this transaction in a form that is no more than
+    /// about 10% heavier.
+    ///
+    /// Witness data is outside the txid, so a relayer can re-encode somebody else's
+    /// transaction into a heavier one with the same id. Refusing the original as a
+    /// duplicate would pin it at the lower fee rate; the margin keeps an attacker from
+    /// forcing repeated replacements.
+    pub fn holds_equivalent(&self, transaction: &Transaction) -> bool {
+        self.transactions
+            .get(&transaction.hash())
+            .map(|existing| {
+                let pooled = existing.transaction.vbytes() as u128;
+                (transaction.vbytes() as u128) * 10 > pooled * 9
+            })
+            .unwrap_or(false)
     }
 
     /// Get a transaction by its hash
@@ -508,7 +559,9 @@ impl TransactionPool {
         Ok(())
     }
 
-    /// Attempt to replace an existing transaction with a higher-fee version (RBF)
+    /// Attempt to replace an existing transaction with a higher-fee version (RBF).
+    ///
+    /// The caller must have checked it, see [`Self::add_transaction`].
     pub fn replace_transaction(
         &self,
         new_transaction: Transaction,
@@ -552,7 +605,7 @@ impl TransactionPool {
             });
         }
         new_transaction
-            .verify_signature_only()
+            .check_authorization_format()
             .map_err(|e| MempoolError::InvalidTransaction(e.to_string()))?;
 
         // Find transactions in the mempool that have inputs overlapping with the new transaction
@@ -1002,6 +1055,7 @@ impl TransactionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use supernova_core::consensus::capabilities::NetworkProfile;
     use supernova_core::crypto::quantum::{QuantumKeyPair, QuantumParameters, QuantumScheme};
     use supernova_core::types::transaction::{
         SignatureSchemeType, TransactionInput, TransactionOutput,
@@ -1018,10 +1072,8 @@ mod tests {
         )
     }
 
-    /// Build a transaction carrying a VALID post-quantum (Dilithium) signature so
-    /// it passes the mempool's relay-boundary signature check (R3-12). Each call
-    /// uses a fresh keypair; the tests here only depend on the signature being
-    /// cryptographically valid, not on which key signed it.
+    /// Build a signed transaction. The pool leaves checking the signature to its callers, so
+    /// any key and spent output will do.
     fn create_test_transaction(prev_hash: [u8; 32], value: u64) -> Transaction {
         let mut tx = create_unsigned_transaction(prev_hash, value);
         let params = QuantumParameters {
@@ -1030,6 +1082,8 @@ mod tests {
         };
         let keypair = QuantumKeyPair::generate(params).expect("keypair generation");
         tx.sign(
+            NetworkProfile::Regtest,
+            &[TransactionOutput::new(value, vec![])],
             &keypair.secret_key,
             &keypair.public_key,
             SignatureSchemeType::Dilithium,
@@ -1299,27 +1353,20 @@ mod tests {
         assert!(pool.get_transaction(&tx_hash).is_none());
     }
 
-    /// R3-12: a transaction whose signature bytes have been tampered with must be
-    /// rejected at the relay boundary (fail-closed crypto verification).
+    /// A signature of the wrong length can never verify, whatever it spends.
     #[test]
-    fn test_rejects_forged_signature() {
+    fn test_rejects_malformed_signature() {
         let pool = TransactionPool::new(MempoolConfig::default());
-
-        // Start from a validly signed tx, then corrupt the signature payload.
         let mut tx = create_test_transaction([9u8; 32], 50_000_000);
-        let mut sig = tx
-            .signature_data()
-            .expect("signed tx has signature data")
-            .clone();
-        // Flip a bit in the signature so cryptographic verification fails.
-        sig.data[0] ^= 0xFF;
+        let mut sig = tx.signature_data().expect("signed tx has signature data").clone();
+        sig.data.pop();
         tx.set_signature_data(sig);
         let tx_hash = tx.hash();
 
         let result = pool.add_transaction(tx, 2000);
         assert!(
             matches!(result, Err(MempoolError::InvalidTransaction(_))),
-            "forged-signature tx must be rejected, got: {:?}",
+            "malformed signature must be rejected, got: {:?}",
             result
         );
         assert!(pool.get_transaction(&tx_hash).is_none());
@@ -1352,6 +1399,7 @@ mod tests {
 
         let pool = TransactionPool::new(MempoolConfig::default());
         let vault_txid = [0x99u8; 32];
+        let vault = [TransactionOutput::new(5_000_000_000, vec![])];
         let hot_kp = QuantumKeyPair::generate(QuantumParameters {
             scheme: QuantumScheme::Dilithium,
             security_level: 5,
@@ -1363,10 +1411,10 @@ mod tests {
         let mut hot_tx = Transaction::new(
             2,
             vec![TransactionInput::new(vault_txid, 0, vec![], 0xffff_ffff)],
-            vec![TransactionOutput::new(4_900_000_000, vec![0xaa; 32])],
+            vec![TransactionOutput::new(4_900_000_000, vec![0xaa; 34])],
             0,
         );
-        let hot_digest = vault_hot_sighash(&hot_tx.signature_hash());
+        let hot_digest = vault_hot_sighash(&hot_tx.signature_hash(NetworkProfile::Regtest, &vault).unwrap());
         let hot_witness = VaultSpendWitness {
             path: VaultSpendPath::HotTimelockedSpend {
                 utxo_confirm_height: 100,
@@ -1386,10 +1434,12 @@ mod tests {
         let mut sweep_tx = Transaction::new(
             2,
             vec![TransactionInput::new(vault_txid, 0, vec![], 0xffff_ffff)],
-            vec![TransactionOutput::new(4_950_000_000, vec![0xbb; 32])],
+            vec![TransactionOutput::new(4_950_000_000, vec![0xbb; 34])],
             0,
         );
-        let rec_digest = vault_recovery_sighash(&sweep_tx.signature_hash());
+        let rec_digest = vault_recovery_sighash(
+            &sweep_tx.signature_hash(NetworkProfile::Regtest, &vault).unwrap(),
+        );
         let sweep_witness = VaultSpendWitness {
             path: VaultSpendPath::RecoverySweep,
             hot_pubkey: hot_kp.public_key.clone(),

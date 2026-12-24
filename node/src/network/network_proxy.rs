@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 
 use super::{NetworkCommand, P2PNetwork, P2PNetworkStats as NetworkStats};
 use crate::api::types::{BandwidthUsage, ConnectionCount, NetworkInfo, PeerAddResponse, PeerInfo};
+use crate::sync_tracker::SyncStatus;
 
 /// Thread-safe network proxy that can be shared across threads
 #[derive(Clone)]
@@ -25,6 +26,8 @@ pub struct NetworkProxy {
     local_peer_id: PeerId,
     /// Network ID
     network_id: String,
+    /// How far the node is behind
+    sync_status: Arc<SyncStatus>,
 }
 
 /// Internal request types for proxy operations
@@ -49,7 +52,6 @@ pub enum ProxyRequest {
     ),
     GetStats(oneshot::Sender<NetworkStats>),
     PeerCount(oneshot::Sender<usize>),
-    IsSyncing(oneshot::Sender<bool>),
     UpdateStats(NetworkStats),
 }
 
@@ -80,6 +82,7 @@ impl NetworkProxy {
             cached_stats: cached_stats.clone(),
             local_peer_id,
             network_id,
+            sync_status: Arc::default(),
         };
 
         (proxy, request_rx, cached_stats)
@@ -183,10 +186,6 @@ impl NetworkProxy {
                     ProxyRequest::PeerCount(tx) => {
                         let count = p2p_network.peer_count().await;
                         let _ = tx.send(count);
-                    }
-                    ProxyRequest::IsSyncing(tx) => {
-                        let syncing = p2p_network.is_syncing();
-                        let _ = tx.send(syncing);
                     }
                     ProxyRequest::UpdateStats(stats) => {
                         *cached_stats.write().await = stats;
@@ -430,29 +429,19 @@ impl NetworkProxy {
         self.local_peer_id
     }
 
-    /// Check if syncing
-    ///
-    /// Uses the same heuristic as `P2PNetwork::is_syncing`: the node is
-    /// considered to be syncing if it has at least one connected peer but
-    /// has not yet received a substantial number of blocks.
+    /// How far the node is behind. Reading it never waits for the chain.
+    pub fn sync_status(&self) -> &Arc<SyncStatus> {
+        &self.sync_status
+    }
+
+    /// Whether the node is downloading a longer chain.
     pub fn is_syncing(&self) -> bool {
-        let stats = self.get_stats_sync();
-        stats.peers_connected > 0 && stats.blocks_received < 100
+        self.sync_status.is_syncing()
     }
 
     /// Estimate sync progress in the range `0.0..=1.0`.
-    ///
-    /// Mirrors `P2PNetwork::get_sync_progress`: while syncing, progress is
-    /// estimated from the number of blocks received (capped below 1.0 so the
-    /// node is never reported fully synced until `is_syncing` clears);
-    /// otherwise the node is considered fully verified.
     pub fn get_sync_progress(&self) -> f64 {
-        if self.is_syncing() {
-            let stats = self.get_stats_sync();
-            (stats.blocks_received as f64 / 1000.0).min(0.99)
-        } else {
-            1.0
-        }
+        self.sync_status.progress()
     }
 
     /// Get stats synchronously (returns cached value)
@@ -535,32 +524,22 @@ mod is_syncing_tests {
         proxy
     }
 
+    /// The number of blocks received since the start says nothing about being behind: after a
+    /// restart it is zero, and a synced node gets one new block every few minutes.
     #[tokio::test]
-    async fn is_syncing_false_with_no_peers() {
-        let proxy = make_proxy();
-        // Default stats: no peers connected, so not syncing.
-        assert!(!proxy.is_syncing());
-    }
-
-    #[tokio::test]
-    async fn is_syncing_true_with_peers_and_few_blocks() {
+    async fn restarted_node_with_peers_is_not_syncing() {
         let proxy = make_proxy();
         {
             let mut stats = proxy.cached_stats.write().await;
             stats.peers_connected = 3;
-            stats.blocks_received = 10;
+            stats.blocks_received = 0;
         }
+        assert!(!proxy.is_syncing());
+        assert_eq!(proxy.get_sync_progress(), 1.0);
+
+        proxy.cached_stats.write().await.blocks_received = 5_000;
+        proxy.sync_status().set(5_000, 15_000);
         assert!(proxy.is_syncing());
-    }
-
-    #[tokio::test]
-    async fn is_syncing_false_once_caught_up() {
-        let proxy = make_proxy();
-        {
-            let mut stats = proxy.cached_stats.write().await;
-            stats.peers_connected = 3;
-            stats.blocks_received = 100;
-        }
-        assert!(!proxy.is_syncing());
+        assert_eq!(proxy.get_sync_progress(), 0.25);
     }
 }

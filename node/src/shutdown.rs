@@ -323,6 +323,8 @@ impl ShutdownCoordinator {
         // inbound P2P block/tx writes landing after the final DB flush while preserving
         // strict ShutdownPhaseMonotonic progression Draining -> Flushing -> Complete).
         info!("Phase 6: Closing network connections");
+        // A network that fails to stop must not cost us the final flush below.
+        let mut network_error = None;
         let start_time = Instant::now();
         let stop_future = self.node.stop();
         let timeout_future = tokio::time::sleep(self.config.component_timeout);
@@ -342,13 +344,13 @@ impl ShutdownCoordinator {
                     }
                     Err(e) => {
                         error!("Network stop failed: {}", e);
-                        return Err(format!("network: {}", e));
+                        network_error = Some(format!("network: {}", e));
                     }
                 }
             }
             _ = timeout_future => {
                 warn!("Network stop timeout after {:?}", start_time.elapsed());
-                return Err("network: timeout".to_string());
+                network_error = Some("network: timeout".to_string());
             }
         }
 
@@ -391,7 +393,10 @@ impl ShutdownCoordinator {
         })
         .await?;
 
-        Ok(())
+        match network_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Shutdown a component with timeout
@@ -661,6 +666,38 @@ mod tests {
                 .await
                 .expect("Failed to create test node"),
         )
+    }
+
+    /// The task reads the files of a database that is closed after `stop`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn key_backups_end_with_the_node() {
+        let node = create_test_node().await;
+        let backups = tempfile::tempdir().unwrap();
+        {
+            let config = node.config();
+            let mut config = config.write().unwrap();
+            config.backup.enable_automated_backups = true;
+            config.backup.backup_dir = backups.path().to_path_buf();
+            config.backup.backup_interval = Duration::from_millis(20);
+        }
+        let list = || {
+            let mut names: Vec<_> = std::fs::read_dir(backups.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        // Starting twice must not leave a task behind that nothing can stop.
+        node.start().await.unwrap();
+        node.start().await.unwrap();
+        while list().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = node.stop().await;
+        let left = list();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(list(), left, "backups went on after the node stopped");
     }
 
     #[tokio::test]

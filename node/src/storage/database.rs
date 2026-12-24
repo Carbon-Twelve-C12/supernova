@@ -78,11 +78,61 @@ impl PendingBlockMetadata {
     }
 }
 
+/// Most block data the block cache may hold. Blocks can be 16 MiB, so a limit on their
+/// number alone would allow about 16 GB.
+const BLOCK_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 /// LRU cache implementation for database objects
 #[derive(Debug)]
 struct DatabaseCache<T> {
     cache: RwLock<LruCache<Vec<u8>, T>>,
     capacity: usize,
+}
+
+/// Block cache limited by both entry count and total serialized size.
+#[derive(Debug)]
+struct BlockCache {
+    /// Entries with their sizes, and the sum of those sizes.
+    inner: RwLock<(LruCache<Vec<u8>, (Block, usize)>, usize)>,
+    max_bytes: usize,
+}
+
+impl BlockCache {
+    fn new(capacity: usize, max_bytes: usize) -> Self {
+        let capacity = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
+        Self { inner: RwLock::new((LruCache::new(capacity), 0)), max_bytes }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Block> {
+        let mut inner = self.inner.write().ok()?;
+        inner.0.get(&key.to_vec()).map(|(block, _)| block.clone())
+    }
+
+    fn insert(&self, key: &[u8], block: Block, size: usize) {
+        // Like `DatabaseCache`, a poisoned lock only disables caching.
+        let Ok(mut inner) = self.inner.write() else { return };
+        let (cache, bytes) = &mut *inner;
+        if size > self.max_bytes {
+            return;
+        }
+        // `push` returns the entry it displaced: an older value of this key, or the least
+        // recently used one when the cache is full.
+        if let Some((_, (_, old))) = cache.push(key.to_vec(), (block, size)) {
+            *bytes = bytes.saturating_sub(old);
+        }
+        *bytes = bytes.saturating_add(size);
+        while *bytes > self.max_bytes {
+            let Some((_, (_, old))) = cache.pop_lru() else { break };
+            *bytes = bytes.saturating_sub(old);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.0.clear();
+            inner.1 = 0;
+        }
+    }
 }
 
 impl<T: Clone> DatabaseCache<T> {
@@ -177,7 +227,9 @@ impl Default for BlockchainDBConfig {
             flush_interval_ms: Some(1000), // 1 second
             max_pending_blocks: 5000,
             pending_block_expiry: Duration::from_secs(3600), // 1 hour
-            use_bloom_filters: true,
+            // sled answers "not found" quickly by itself, and filling the filter means
+            // reading every stored block at each start.
+            use_bloom_filters: false,
             bloom_filter_fpr: 0.01,           // 1% false positive rate
             bloom_filter_capacity: 1_000_000, // Expect 1 million items
             use_lru_cache: true,
@@ -363,13 +415,16 @@ pub struct BlockchainDB {
     /// Database configuration
     config: BlockchainDBConfig,
     /// Block cache
-    block_cache: Option<Arc<DatabaseCache<Block>>>,
+    block_cache: Option<Arc<BlockCache>>,
     /// Transaction cache
     tx_cache: Option<Arc<DatabaseCache<Transaction>>>,
     /// Block header cache
     header_cache: Option<Arc<DatabaseCache<BlockHeader>>>,
     /// UTXO cache
     utxo_cache: Option<Arc<DatabaseCache<Vec<u8>>>>,
+    /// Number of further atomic writes that succeed before a simulated crash.
+    #[cfg(test)]
+    writes_until_failure: Arc<std::sync::Mutex<Option<usize>>>,
 }
 
 impl BlockchainDB {
@@ -415,7 +470,7 @@ impl BlockchainDB {
         // Create LRU caches if enabled
         let (block_cache, tx_cache, header_cache, utxo_cache) = if db_config.use_lru_cache {
             (
-                Some(Arc::new(DatabaseCache::new(db_config.block_cache_capacity))),
+                Some(Arc::new(BlockCache::new(db_config.block_cache_capacity, BLOCK_CACHE_MAX_BYTES))),
                 Some(Arc::new(DatabaseCache::new(db_config.tx_cache_capacity))),
                 Some(Arc::new(DatabaseCache::new(
                     db_config.header_cache_capacity,
@@ -449,6 +504,8 @@ impl BlockchainDB {
             tx_cache,
             header_cache,
             utxo_cache,
+            #[cfg(test)]
+            writes_until_failure: Arc::default(),
         };
 
         // Initialize bloom filters with existing data if enabled
@@ -527,7 +584,7 @@ impl BlockchainDB {
         if let Some(block_cache) = &self.block_cache {
             // Deserialize and cache the block
             if let Ok(block) = bincode::deserialize::<Block>(block_data) {
-                block_cache.insert(block_hash, block);
+                block_cache.insert(block_hash, block, block_data.len());
             }
         }
 
@@ -559,7 +616,7 @@ impl BlockchainDB {
 
             // Cache the block if caching is enabled
             if let Some(block_cache) = &self.block_cache {
-                block_cache.insert(block_hash, block.clone());
+                block_cache.insert(block_hash, block.clone(), data.len());
             }
 
             Ok(Some(block))
@@ -946,6 +1003,13 @@ impl BlockchainDB {
         use crate::storage::reorg::ReorgOp;
         use sled::transaction::{ConflictableTransactionError, TransactionError};
         use sled::Transactional;
+
+        #[cfg(test)]
+        if let Some(left) = self.writes_until_failure.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1).ok_or_else(|| {
+                StorageError::DatabaseError("simulated crash".to_string())
+            })?;
+        }
 
         let outcome = (&self.blocks, &self.utxos, &self.metadata, &self.block_height_index)
             .transaction(|(blocks, utxos, metadata, height_idx)| {
@@ -1363,6 +1427,43 @@ impl BlockchainDB {
         Ok(())
     }
 
+    /// Let `count` more atomic writes succeed and fail all later ones.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_after_for_test(&self, count: Option<usize>) {
+        *self.writes_until_failure.lock().unwrap() = count;
+    }
+
+    /// Every record of the trees that describe the active chain, as `tree:key` and value.
+    #[cfg(test)]
+    pub(crate) fn dump_active_state_for_test(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        [
+            ("utxos", &self.utxos),
+            ("metadata", &self.metadata),
+            ("height", &self.block_height_index),
+        ]
+        .into_iter()
+        .flat_map(|(name, tree)| {
+            tree.iter().map(move |record| {
+                let (key, value) = record.unwrap();
+                ([name.as_bytes(), b":", &key].concat(), value.to_vec())
+            })
+        })
+        .collect()
+    }
+
+    /// Raw persisted bytes of a block, bypassing the LRU cache and bloom filter,
+    /// so tests can assert on what a restarted node would actually read back.
+    #[cfg(test)]
+    pub(crate) fn persisted_block_for_test(
+        &self,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<Block>, StorageError> {
+        match self.blocks.get(block_hash)? {
+            Some(data) => Ok(Some(bincode::deserialize(&data)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Set metadata in the database
     pub fn set_metadata(&self, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         self.metadata.insert(key, value)?;
@@ -1389,14 +1490,20 @@ impl BlockchainDB {
         let mut key = Vec::with_capacity(10 + 32);
         key.extend_from_slice(b"cb_height:");
         key.extend_from_slice(tx_hash);
-        match self.metadata.get(key)? {
-            Some(bytes) if bytes.len() == 8 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&bytes);
-                Ok(Some(u64::from_be_bytes(arr)))
-            }
-            _ => Ok(None),
-        }
+        self.height_record(&key)
+    }
+
+    /// Read a height stored as 8 bytes. A record of another length is an error: "no record"
+    /// would mean "not a coinbase", and skip the maturity rule.
+    fn height_record(&self, key: &[u8]) -> Result<Option<u64>, StorageError> {
+        self.metadata
+            .get(key)?
+            .map(|bytes| {
+                <[u8; 8]>::try_from(bytes.as_ref())
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| StorageError::DatabaseError("damaged height record".to_string()))
+            })
+            .transpose()
     }
 
     /// Remove a coinbase creation-height record (when its block is disconnected in a reorg).
@@ -1414,15 +1521,7 @@ impl BlockchainDB {
         tx_hash: &[u8; 32],
         index: u32,
     ) -> Result<Option<u64>, StorageError> {
-        let key = crate::storage::reorg::utxo_height_meta_key(tx_hash, index);
-        match self.metadata.get(key)? {
-            Some(bytes) if bytes.len() == 8 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&bytes);
-                Ok(Some(u64::from_be_bytes(arr)))
-            }
-            _ => Ok(None),
-        }
+        self.height_record(&crate::storage::reorg::utxo_height_meta_key(tx_hash, index))
     }
 
     /// Look up the per-block undo record persisted when `block_hash` was connected.
@@ -1475,6 +1574,8 @@ impl BlockchainDB {
         if target_scripts.is_empty() {
             return Ok(Vec::new());
         }
+        let targets: std::collections::HashSet<&[u8]> =
+            target_scripts.iter().map(Vec::as_slice).collect();
         let mut matched = Vec::new();
         for item in self.utxos.iter() {
             let (key, val) = item?;
@@ -1486,10 +1587,7 @@ impl BlockchainDB {
                     Ok(o) => o,
                     Err(_) => continue,
                 };
-            if target_scripts
-                .iter()
-                .any(|s| s.as_slice() == output.script_pubkey())
-            {
+            if targets.contains(output.script_pubkey()) {
                 let mut txid = [0u8; 32];
                 txid.copy_from_slice(&key[..32]);
                 let mut vout_bytes = [0u8; 4];
@@ -1500,6 +1598,61 @@ impl BlockchainDB {
             }
         }
         Ok(matched)
+    }
+
+    /// Find a mined transaction that still has an unspent output, and its block's height.
+    ///
+    /// There is no index from txid to block, but the UTXO set records where each unspent
+    /// output was confirmed. Wallets need exactly these transactions, to check the amounts
+    /// of the coins they are about to spend.
+    pub fn find_transaction_with_unspent_output(
+        &self,
+        txid: &[u8; 32],
+    ) -> Result<Option<(supernova_core::types::transaction::Transaction, u64)>, StorageError> {
+        for item in self.utxos.scan_prefix(txid) {
+            let (key, _) = item?;
+            let Some(vout) = key.get(32..36).and_then(|b| b.try_into().ok()) else {
+                continue;
+            };
+            let Some(height) = self.get_utxo_height(txid, u32::from_be_bytes(vout))? else {
+                continue;
+            };
+            let Some(block) = self.get_block_by_height(height)? else {
+                return Ok(None);
+            };
+            return Ok(block
+                .transactions()
+                .iter()
+                .find(|tx| tx.hash() == *txid)
+                .map(|tx| (tx.clone(), height)));
+        }
+        Ok(None)
+    }
+
+    /// Check that `path` holds a readable copy of a node database with an intact chain tip at
+    /// or above `min_height`.
+    pub(crate) fn verify_copy(path: &Path, min_height: u64) -> Result<bool, StorageError> {
+        let db = sled::Config::new().path(path).open()?;
+        let metadata = db.open_tree(METADATA_TREE)?;
+        let height = match metadata.get(HEIGHT_KEY)? {
+            Some(bytes) => match <[u8; 8]>::try_from(&bytes[..]) {
+                Ok(bytes) => u64::from_be_bytes(bytes),
+                Err(_) => return Ok(false),
+            },
+            None => 0,
+        };
+        if height < min_height {
+            return Ok(false);
+        }
+        let Some(tip) = metadata.get(b"best_hash")? else {
+            return Ok(true); // nothing mined yet
+        };
+        let indexed = db.open_tree(BLOCK_HEIGHT_INDEX_TREE)?.get(height.to_be_bytes())?;
+        let Some(data) = db.open_tree(BLOCKS_TREE)?.get(&tip)? else {
+            return Ok(false);
+        };
+        let block: Block = bincode::deserialize(&data)?;
+        Ok(indexed.is_none_or(|hash| hash == tip) && block.hash()[..] == tip[..])
     }
 
     /// Execute a batch operation atomically
@@ -2559,7 +2712,7 @@ impl BlockchainDB {
         )));
 
         let block_cache = if db_config.use_lru_cache {
-            Some(Arc::new(DatabaseCache::new(db_config.block_cache_capacity)))
+            Some(Arc::new(BlockCache::new(db_config.block_cache_capacity, BLOCK_CACHE_MAX_BYTES)))
         } else {
             None
         };
@@ -2607,6 +2760,8 @@ impl BlockchainDB {
             tx_cache,
             header_cache,
             utxo_cache,
+            #[cfg(test)]
+            writes_until_failure: Arc::default(),
         })
     }
 
@@ -2628,32 +2783,13 @@ impl BlockchainDB {
 
     /// Get block height by hash
     pub fn get_block_height(&self, block_hash: &[u8; 32]) -> Result<Option<u64>, StorageError> {
-        // Search through the height index to find the height for this hash
-        for result in self.block_height_index.iter() {
-            let (height_bytes, hash_bytes) = result?;
-            if hash_bytes.as_ref() == block_hash {
-                let height = u64::from_be_bytes(
-                    height_bytes
-                        .as_ref()
-                        .try_into()
-                        .map_err(|_| {
-                            // ENHANCED ERROR CONTEXT: Invalid height bytes during block height lookup
-                            // This indicates corruption in the block_height_index database
-                            StorageError::DatabaseError(format!(
-                                "Invalid height bytes length in block_height_index for block {}. \
-                                 Expected 8 bytes for u64, got {} bytes. \
-                                 This indicates database corruption in the height index. \
-                                 Height data: {}. Database integrity check recommended.",
-                                hex::encode(&block_hash[..8]),
-                                height_bytes.len(),
-                                hex::encode(&height_bytes[..height_bytes.len().min(16)])
-                            ))
-                        })?,
-                );
-                return Ok(Some(height));
-            }
-        }
-        Ok(None)
+        // The stored block knows its height; the index says whether it is on the active chain.
+        let Some(block) = self.get_block(block_hash)? else {
+            return Ok(None);
+        };
+        let height = block.height();
+        let on_active_chain = self.get_block_hash_by_height(height)? == Some(*block_hash);
+        Ok(on_active_chain.then_some(height))
     }
 
     /// Get the block that contains a specific transaction
@@ -2779,7 +2915,7 @@ impl BlockchainDB {
     pub fn get_height(&self) -> Result<u64, StorageError> {
         if let Some(height_bytes) = self.get_metadata(HEIGHT_KEY)? {
             let height = u64::from_be_bytes(
-                height_bytes[..8]
+                height_bytes[..]
                     .try_into()
                     .map_err(|_| {
                         // ENHANCED ERROR CONTEXT: Invalid height metadata during blockchain height retrieval
@@ -2817,9 +2953,9 @@ impl BlockchainDB {
         // Try to read height metadata - this exercises the metadata tree
         let _ = self.get_height()?;
         
-        // Try to check if blocks tree is accessible
-        let _ = self.blocks.len();
-        
+        // Do not call `len()` here: sled counts by reading every stored block, and this
+        // check is served to anyone through `/health/ready`.
+        //
         // Try to verify the database is not in a corrupted state
         // by checking if we can iterate (quickly)
         if let Some(first) = self.blocks.first()? {
@@ -2931,6 +3067,8 @@ pub enum StorageError {
     SerializationError,
     #[error("Invalid block")]
     InvalidBlock,
+    #[error("Block is on a branch with too little work to be stored unasked")]
+    UnrequestedFork,
     #[error("Invalid chain reorganization")]
     InvalidChainReorganization,
     #[error("Database error: {0}")]
@@ -3033,6 +3171,50 @@ pub enum IntegrityIssueType {
 
 #[cfg(test)]
 mod tests {
+    /// `/health/ready` calls this without a login, so it must not read every stored block.
+    #[test]
+    fn health_check_does_not_scan_the_blocks() {
+        use std::time::{Duration, Instant};
+        let dir = tempdir().unwrap();
+        let db = BlockchainDB::new(dir.path()).unwrap();
+        for i in 0..20_000u32 {
+            db.blocks.insert(i.to_be_bytes(), vec![0u8; 500]).unwrap();
+        }
+        // The best of several runs, so that a busy machine does not matter.
+        let best = |runs: u32, work: &dyn Fn()| -> Duration {
+            let time = |_| {
+                let start = Instant::now();
+                work();
+                start.elapsed()
+            };
+            (0..runs).map(time).min().unwrap()
+        };
+        let one_scan = best(3, &|| assert_eq!(db.blocks.len(), 20_000));
+        let ten_checks = best(5, &|| (0..10).for_each(|_| db.health_check().unwrap()));
+        assert!(ten_checks < one_scan, "10 checks took {ten_checks:?}, one scan {one_scan:?}");
+    }
+
+    #[test]
+    fn block_cache_is_limited_by_size() {
+        let block = |n: u32| {
+            Block::new(
+                supernova_core::types::block::BlockHeader::new(1, [0; 32], [0; 32], 0, 0x207f_ffff, n),
+                vec![],
+            )
+        };
+        let cache = super::BlockCache::new(1_000, 100);
+        for n in 0..50u32 {
+            cache.insert(&n.to_be_bytes(), block(n), 30);
+        }
+        // Replacing an entry must not count it twice.
+        for _ in 0..10 {
+            cache.insert(&49u32.to_be_bytes(), block(49), 30);
+        }
+        cache.insert(b"huge", block(0), 101);
+        let inner = cache.inner.read().unwrap();
+        assert_eq!((inner.0.len(), inner.1), (3, 90));
+    }
+
     use super::*;
     use tempfile::tempdir;
 

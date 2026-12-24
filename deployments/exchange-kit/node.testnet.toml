@@ -38,7 +38,7 @@ trusted_peers = [
   "/ip4/134.209.84.32/tcp/8333/p2p/12D3KooWNaphgBFfWFZJzs5LPYnmdqSZfZYrHkzFPrQnBojCs5uo",
   "/ip4/207.154.213.122/tcp/8333/p2p/12D3KooWF4WGGui4fmkKWXsEPW2dc2u9iHecjF42gx2VynqP3vS6"
 ]
-min_outbound_connections = 3
+min_outbound_connections = 8
 
 [network.peer_diversity]
 enabled = true

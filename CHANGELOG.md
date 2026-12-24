@@ -17,6 +17,15 @@ for the STRIDE analysis that guides hardening.
 
 Targeting **`v1.0.0-RC5`** (mainnet-candidate code freeze) and **`v1.0.0`** (mainnet genesis: January 3, 2027 18:15 UTC). This section tracks work on `main` since `v1.0.0-RC4`.
 
+### Breaking: consensus and network
+All nodes have to update together, and the testnet starts again with a new genesis block. Rules and reasons: [ADR-0011](docs/adr/0011-pre-genesis-consensus-changes.md).
+- The valid chain with the most work is active at any fork depth. Long reorgs run in steps that survive a crash. Sync proves the work of a chain from its headers before it downloads blocks.
+- Signatures cover the network and the amounts and scripts of the outputs they spend.
+- Coinbase data without a witness commitment, unused signatures or witnesses, and any `signature_script` are refused.
+- Outputs are versioned witness programs only (`v0`-`v3`; `v4`-`v15` reserved). Bare 32-byte scripts are refused.
+- The id of a gossip message covers its topic, and for messages between neighbours each publication.
+- New formal model `specs/MostWorkReorg.tla`; `./scripts/verify-specs.sh` now runs 47 checks.
+
 ### Added
 - **Typed Domain-Separated SHA3-512 Framing** (`supernova-core/src/crypto/domain_hash.rs`): `DomainTag` registry + length-prefixed `DomainHasher` eliminating concatenation aliasing across consensus, P2P, vaults, MMR, and wallet journals.
 - **Variable-Difficulty Weighted Header MMR & FlyClient Light Client** (`supernova-core/src/consensus/{header_mmr,light_client}.rs`): `HeaderMmr`, `FlyClientProver`, `FlyClientVerifier`, `TrustedCheckpoint`, `FlyClientProof`, and `verify_tx_merkle_inclusion` (SPV Merkle branch) over real SHA3-512 headers.

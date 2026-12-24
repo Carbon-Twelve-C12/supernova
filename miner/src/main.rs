@@ -9,11 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bincode::Options;
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use supernova_core::types::block::{Block, BlockHeader};
+use supernova_core::consensus::difficulty_retarget::{decode_target, RetargetParams};
+use supernova_core::types::block::{Block, BlockHeader, MAX_BLOCK_SIZE, MAX_BLOCK_WEIGHT};
 use supernova_core::types::transaction::Transaction;
+use supernova_core::types::units::block_subsidy;
+use supernova_core::types::witness_program::OutputDescriptor;
 use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
@@ -28,7 +32,7 @@ struct Cli {
     rpc_url: String,
 
     /// Bearer API key for authenticated JSON-RPC
-    #[arg(long, env = "SUPERNOVA_API_KEY")]
+    #[arg(long, env = "SUPERNOVA_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     /// Optional Bech32 post-quantum payout address (nova1q...)
@@ -84,6 +88,35 @@ struct TemplateTxRpc {
     data: String,
 }
 
+/// A template holds up to 16 MiB of transactions as hex, plus their descriptions.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// No network started before its date here: the testnet genesis block, and for mainnet the
+/// month in which its genesis block was still to be made.
+const EARLIEST_TESTNET_START: u64 = 1_797_984_000;
+const EARLIEST_MAINNET_START: u64 = 1_796_083_200;
+
+/// The start of a text that a server chose, short enough to log every few seconds.
+fn excerpt(text: &str) -> String {
+    const MAX_CHARS: usize = 256;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        // The API key and solved blocks are meant for the configured server only.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 async fn rpc_call(
     client: &reqwest::Client,
     url: &str,
@@ -103,24 +136,48 @@ async fn rpc_call(
         }
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("RPC transport error ({method}): {e}"))?;
     let status = resp.status();
-    let body = resp
-        .text()
+    if status.is_redirection() {
+        let target = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
+        return Err(format!(
+            "{url} answered with a redirect to {:?} (HTTP {status}), which is not followed. \
+             If you trust that address, pass it as --rpc-url",
+            excerpt(&target)
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read RPC response ({method}): {e}"))?;
+        .map_err(|e| format!("Failed to read RPC response ({method}): {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!("RPC response too large ({method})"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&body);
 
     if !status.is_success() {
-        return Err(format!("RPC HTTP {status} ({method}): {body}"));
+        return Err(format!("RPC HTTP {status} ({method}): {}", excerpt(&body)));
     }
 
     let parsed: JsonRpcResponse = serde_json::from_str(&body)
         .map_err(|e| format!("Invalid JSON-RPC response ({method}): {e}"))?;
     if let Some(err) = parsed.error {
-        return Err(format!("RPC error {} ({method}): {}", err.code, err.message));
+        return Err(format!(
+            "RPC error {} ({method}): {}",
+            err.code,
+            excerpt(&err.message)
+        ));
     }
 
     Ok(parsed.result.unwrap_or(Value::Null))
@@ -134,25 +191,39 @@ fn decode_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+/// Decode a hex transaction of a template and take its size off `room`, the bytes that are
+/// left for the block.
+fn decode_transaction(data: &str, label: &str, room: &mut usize) -> Result<Transaction, String> {
+    *room = room
+        .checked_sub(data.len() / 2)
+        .ok_or_else(|| format!("{label} does not fit in a block"))?;
+    let bytes = hex::decode(data).map_err(|e| format!("Invalid {label} hex: {e}"))?;
+    // The encoding of `bincode::deserialize`, which has no limit.
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_BLOCK_SIZE as u64)
+        .deserialize(&bytes)
+        .map_err(|e| format!("Failed to deserialize {label}: {e}"))
+}
+
 fn build_candidate_block(tpl: &BlockTemplateRpc) -> Result<Block, String> {
     let prev_hash = decode_hash32(&tpl.previousblockhash, "previousblockhash")?;
     let merkle_root = decode_hash32(&tpl.merkleroot, "merkleroot")?;
     let bits = u32::from_str_radix(&tpl.bits, 16)
         .map_err(|e| format!("Invalid bits hex '{}': {e}", tpl.bits))?;
 
-    let cb_bytes = hex::decode(&tpl.coinbasetxn.data)
-        .map_err(|e| format!("Invalid coinbase hex: {e}"))?;
-    let coinbase: Transaction = bincode::deserialize(&cb_bytes)
-        .map_err(|e| format!("Failed to deserialize coinbase tx: {e}"))?;
+    let mut room = MAX_BLOCK_SIZE;
+    let coinbase = decode_transaction(&tpl.coinbasetxn.data, "coinbase", &mut room)?;
 
     let mut txs = Vec::with_capacity(1 + tpl.transactions.len());
     txs.push(coinbase);
     for (idx, item) in tpl.transactions.iter().enumerate() {
-        let tx_bytes = hex::decode(&item.data)
-            .map_err(|e| format!("Invalid tx[{idx}] hex: {e}"))?;
-        let tx: Transaction = bincode::deserialize(&tx_bytes)
-            .map_err(|e| format!("Failed to deserialize tx[{idx}]: {e}"))?;
-        txs.push(tx);
+        txs.push(decode_transaction(
+            &item.data,
+            &format!("tx[{idx}]"),
+            &mut room,
+        )?);
     }
 
     let header = BlockHeader::new_with_height(
@@ -165,6 +236,103 @@ fn build_candidate_block(tpl: &BlockTemplateRpc) -> Result<Block, String> {
         tpl.height,
     );
     Ok(Block::new(header, txs))
+}
+
+/// Check the consensus rules that need no knowledge of the chain. The network refuses a
+/// block that breaks one of them, and the work on it would be lost.
+fn check_block(block: &Block) -> Result<(), String> {
+    let serialized =
+        bincode::serialized_size(block).map_err(|e| format!("cannot measure the template: {e}"))?;
+    if block.size() > MAX_BLOCK_SIZE
+        || serialized > MAX_BLOCK_SIZE as u64
+        || block.block_weight() > MAX_BLOCK_WEIGHT
+    {
+        return Err("the template is larger than a block may be".to_string());
+    }
+    if !block.validate_transactions() {
+        return Err("the template has an invalid coinbase or transaction".to_string());
+    }
+    // The header must commit to these transactions and not to others.
+    if !block.verify_merkle_root() {
+        return Err("the merkle root of the template does not match its transactions".to_string());
+    }
+    if !block.verify_witness_commitment() {
+        return Err("the template does not commit to the signatures it contains".to_string());
+    }
+    if block.height() > 0 {
+        let cb_height = block
+            .transactions()
+            .first()
+            .and_then(supernova_core::types::coinbase::extract_height);
+        if cb_height != Some(block.height()) {
+            return Err(format!(
+                "coinbase height ({cb_height:?}) does not match template height {}",
+                block.height()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The greatest height a block with this header can have on the network that `hrp` names.
+///
+/// The height of a template is a claim: the block hash does not cover it, and a height that
+/// is too great makes a coinbase that burns most of the reward look complete. The hash does
+/// cover the time and the difficulty, and nodes refuse a block in which one is wrong.
+///
+/// A chain gets ahead of its schedule only while its difficulty is rising. A period that
+/// was x times too fast (at most 4 times counts) gains less than ln(x) periods, and
+/// multiplies the difficulty by x. The lead is therefore less than one period for every
+/// doubling since the start.
+fn greatest_height(header: &BlockHeader, hrp: &str) -> u64 {
+    let (rules, start) = match hrp {
+        "nova" => (RetargetParams::mainnet(), EARLIEST_MAINNET_START),
+        "tnova" => (RetargetParams::testnet(), EARLIEST_TESTNET_START),
+        // Regtest blocks can be made at any speed.
+        _ => return u64::MAX,
+    };
+    let easiest = decode_target(rules.pow_limit_bits).bits();
+    let doublings = easiest.saturating_sub(decode_target(header.bits()).bits()) as u64;
+    let scheduled = header.timestamp().saturating_sub(start) / rules.target_block_time;
+    // The three extra periods are for rounding, the current period, and inexact timestamps.
+    scheduled.saturating_add(rules.interval.saturating_mul(doublings + 3))
+}
+
+/// Check that the block pays its whole reward to `address`, so that a dishonest node, or
+/// anyone between the node and the miner, can neither redirect nor burn it.
+///
+/// Fees are not checked: the amounts that the transactions spend are not in the template.
+fn check_payout(block: &Block, address: &str) -> Result<(), String> {
+    let (hrp, payout) = OutputDescriptor::from_bech32m(address.trim())
+        .map_err(|e| format!("invalid payout address: {e}"))?;
+    let script = payout.to_script_pubkey();
+    check_block(block)?;
+    let coinbase = block.transactions().first().ok_or("the template has no coinbase")?;
+    let mut paid = 0u64;
+    // Outputs without value carry data, such as the witness commitment.
+    for output in coinbase.outputs().iter().filter(|o| o.amount() > 0) {
+        if output.script_pubkey() != script {
+            return Err("the template does not pay its reward to the payout address".to_string());
+        }
+        paid = paid.saturating_add(output.amount());
+    }
+    let height = block.height().min(greatest_height(block.header(), &hrp));
+    let subsidy = block_subsidy(height);
+    if paid < subsidy {
+        return Err(format!(
+            "the template pays {paid} base units, but a block at height {height} earns {subsidy}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether requests to `url` cross a network unencrypted.
+fn is_plain_remote(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        let host = url.host_str().unwrap_or_default();
+        let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        url.scheme() == "http" && host != "localhost" && !ip.is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 fn mine_header_parallel(
@@ -276,13 +444,22 @@ async fn main() {
             );
             std::process::exit(1);
         }
+        if let Err(e) = OutputDescriptor::from_bech32m(addr.trim()) {
+            error!("Invalid payout address '{}': {}", addr, e);
+            std::process::exit(1);
+        }
         info!("Payout address: {}", addr);
+    } else {
+        warn!("No --address given: rewards go to whatever address the node chooses");
+    }
+    if is_plain_remote(&cli.rpc_url) {
+        warn!(
+            "{} is not encrypted: others on the network can read the API key and change templates",
+            cli.rpc_url
+        );
     }
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-    {
+    let client = match http_client() {
         Ok(c) => c,
         Err(e) => {
             error!("Failed to initialize HTTP client: {}", e);
@@ -332,7 +509,10 @@ async fn main() {
         let tpl: BlockTemplateRpc = match serde_json::from_value(tpl_val) {
             Ok(t) => t,
             Err(e) => {
-                warn!("Failed to parse block template: {} (retrying in 3s)", e);
+                warn!(
+                    "Failed to parse block template: {} (retrying in 3s)",
+                    excerpt(&e.to_string())
+                );
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -341,18 +521,31 @@ async fn main() {
         let mut candidate = match build_candidate_block(&tpl) {
             Ok(b) => b,
             Err(e) => {
-                warn!("Failed to assemble candidate block: {} (retrying in 3s)", e);
+                warn!(
+                    "Failed to assemble candidate block: {} (retrying in 3s)",
+                    excerpt(&e)
+                );
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
         };
 
+        let checked = match cli.address.as_deref() {
+            Some(addr) => check_payout(&candidate, addr),
+            None => check_block(&candidate),
+        };
+        if let Err(e) = checked {
+            error!("Refusing to mine: {} (retrying in 3s)", e);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+
         info!(
             "Mining height #{} (bits={}, txs={}, payout={})",
             tpl.height,
-            tpl.bits,
+            excerpt(&tpl.bits),
             candidate.transactions().len(),
-            tpl.payoutaddress.as_deref().unwrap_or("node-wallet")
+            excerpt(tpl.payoutaddress.as_deref().unwrap_or("node-wallet"))
         );
 
         let started = Instant::now();
@@ -385,8 +578,8 @@ async fn main() {
                     if !tip_hash.eq_ignore_ascii_case(&expected_prev) {
                         info!(
                             "Chain tip advanced ({} -> {}); refreshing template immediately",
-                            &expected_prev[..expected_prev.len().min(12)],
-                            &tip_hash[..tip_hash.len().min(12)]
+                            short_hash(&expected_prev),
+                            short_hash(&tip_hash)
                         );
                         watcher_abort.store(true, Ordering::SeqCst);
                         break;
@@ -460,7 +653,11 @@ async fn main() {
                     );
                 }
                 Ok(other) => {
-                    warn!("Block #{} rejected by node: {}", tpl.height, other);
+                    warn!(
+                        "Block #{} rejected by node: {}",
+                        tpl.height,
+                        excerpt(&other.to_string())
+                    );
                 }
                 Err(e) => {
                     warn!("submitblock failed: {}", e);
@@ -472,6 +669,394 @@ async fn main() {
                 elapsed,
                 hps / 1000.0
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use supernova_core::consensus::difficulty_retarget::required_bits;
+    use supernova_core::types::transaction::{TransactionInput, TransactionOutput};
+
+    const SNV: u64 = 100_000_000;
+
+    fn address_on(hrp: &str, byte: u8) -> (String, Vec<u8>) {
+        let script = [&[0x01, 0x20][..], &[byte; 32]].concat();
+        let descriptor = OutputDescriptor::from_script_pubkey(&script).unwrap();
+        (descriptor.to_bech32m(hrp).unwrap(), script)
+    }
+
+    fn address(byte: u8) -> (String, Vec<u8>) {
+        address_on("tnova", byte)
+    }
+
+    fn template(outputs: Vec<TransactionOutput>) -> Block {
+        let coinbase = Transaction::new(1, vec![TransactionInput::new_coinbase(vec![1])], outputs, 0);
+        Block::new_with_params(1, [1; 32], vec![coinbase], 0x207f_ffff)
+    }
+
+    #[test]
+    fn miner_refuses_templates_that_pay_someone_else() {
+        let (mine, my_script) = address(1);
+        let (_, other_script) = address(2);
+        let pay = |value, script: &Vec<u8>| TransactionOutput::new(value, script.clone());
+        let commitment = TransactionOutput::new(0, vec![0x6a, 0x24]);
+
+        let honest = template(vec![pay(50 * SNV, &my_script), commitment.clone()]);
+        assert_eq!(check_payout(&honest, &mine), Ok(()));
+        for outputs in [
+            vec![pay(50 * SNV, &other_script), commitment.clone()],
+            vec![pay(50 * SNV, &my_script), pay(1, &other_script)],
+            vec![commitment],
+        ] {
+            assert!(check_payout(&template(outputs), &mine).is_err());
+        }
+
+        // The header commits to another coinbase than the one shown.
+        let theirs = template(vec![pay(50 * SNV, &other_script)]);
+        let swapped = Block::new(theirs.header().clone(), honest.transactions().to_vec());
+        assert!(check_payout(&swapped, &mine).is_err());
+    }
+
+    /// The block a node offers for `height`, built like `node/src/mining/template.rs` does.
+    fn node_template(height: u64, reward: u64, script: &[u8], txs: Vec<Transaction>) -> Block {
+        let mut script_sig = supernova_core::types::coinbase::encode_height(height);
+        script_sig.extend_from_slice(b"Supernova");
+        let input = TransactionInput::new_with_witness(
+            [0; 32],
+            u32::MAX,
+            script_sig,
+            u32::MAX,
+            vec![vec![0; 32]],
+        );
+        let payout = TransactionOutput::new(reward, script.to_vec());
+        let coinbase = Transaction::new(2, vec![input.clone()], vec![payout.clone()], 0);
+        let mut all = vec![coinbase];
+        all.extend(txs);
+        let draft = Block::new_with_params(2, [1; 32], all.clone(), 0x1e0f_ffff);
+        let commitment = TransactionOutput::new(0, draft.witness_commitment_script(&[0; 32]));
+        all[0] = Transaction::new(2, vec![input], vec![payout, commitment], 0);
+        let mut block = Block::new_with_params(2, [1; 32], all, 0x1e0f_ffff);
+        block.set_height(height);
+        block
+    }
+
+    /// The same block with another coinbase, and a header that commits to it.
+    fn with_coinbase(block: &Block, coinbase: Transaction) -> Block {
+        let mut txs = block.transactions().clone();
+        txs[0] = coinbase;
+        let mut changed = Block::new_with_params(2, [1; 32], txs, block.header().bits());
+        changed.set_height(block.height());
+        changed
+    }
+
+    fn signed_payment(witness_bytes: usize) -> Transaction {
+        let mut input = TransactionInput::new([7; 32], 0, vec![], u32::MAX);
+        input.set_witness(vec![vec![3; witness_bytes]]);
+        Transaction::new(
+            2,
+            vec![input],
+            vec![TransactionOutput::new(5, vec![1; 34])],
+            0,
+        )
+    }
+
+    #[test]
+    fn honest_templates_are_accepted_on_every_network() {
+        for hrp in ["nova", "tnova", "rnova"] {
+            let (mine, script) = address_on(hrp, 1);
+            for (reward, txs) in [
+                (50 * SNV, vec![]),
+                (50 * SNV + 1_234, vec![signed_payment(7_000)]),
+            ] {
+                let block = node_template(9, reward, &script, txs);
+                assert_eq!(check_payout(&block, &mine), Ok(()), "{hrp}");
+                assert_eq!(check_block(&block), Ok(()), "{hrp}");
+            }
+        }
+        // Regtest reaches later reward periods within minutes, also with an old clock.
+        let (mine, script) = address_on("rnova", 1);
+        let mut late = node_template(420_000, 25 * SNV, &script, vec![]);
+        late.header.set_timestamp(1);
+        assert_eq!(check_payout(&late, &mine), Ok(()));
+        // After the last halving a block earns nothing but fees.
+        late = node_template(64 * 420_000, 7, &script, vec![]);
+        assert_eq!(check_payout(&late, &mine), Ok(()));
+    }
+
+    #[test]
+    fn miner_refuses_templates_that_burn_its_reward() {
+        for hrp in ["nova", "tnova", "rnova"] {
+            let (mine, script) = address_on(hrp, 1);
+            for reward in [1, 50 * SNV - 1] {
+                let block = node_template(9, reward, &script, vec![]);
+                assert!(check_payout(&block, &mine).is_err(), "{hrp} {reward}");
+            }
+        }
+        // A height is only a claim. A great one makes the reward look complete.
+        for (hrp, least) in [("nova", 50), ("tnova", 12)] {
+            let (mine, script) = address_on(hrp, 1);
+            let mut block = node_template(9, least * SNV - 1, &script, vec![]);
+            block.set_height(64 * 420_000);
+            block
+                .header
+                .set_timestamp(EARLIEST_MAINNET_START + 90 * 86_400);
+            assert!(check_payout(&block, &mine).is_err(), "{hrp}");
+        }
+    }
+
+    /// Whatever the hash rate does, a real chain never exceeds the greatest height.
+    #[test]
+    fn real_chains_stay_below_the_greatest_height() {
+        let rules = RetargetParams::mainnet();
+        let work =
+            |bits: u32| 2f64.powi(256) / decode_target(bits).to_string().parse::<f64>().unwrap();
+        // Hash rates per second: constant, growing without pause, and in one late jump.
+        let rates: [fn(u64) -> f64; 5] = [
+            |_| 1e4,
+            |_| 1e15,
+            |_| 1e40,
+            |period| 1e4 * 5f64.powi(period.min(90) as i32),
+            |period| if period < 150 { 1e4 } else { 1e25 },
+        ];
+        for (case, rate) in rates.iter().enumerate() {
+            let (mut bits, mut time) = (rules.pow_limit_bits, EARLIEST_MAINNET_START as f64);
+            for period in 0..220 {
+                let first = time;
+                // Timestamps have to increase, though slowly.
+                let spacing = (work(bits) / rate(period)).max(0.2);
+                time += spacing * (rules.interval - 1) as f64;
+                let height = period * rules.interval + rules.interval - 1;
+                let header =
+                    BlockHeader::new_with_height(2, [0; 32], [0; 32], time as u64, bits, 0, height);
+                let greatest = greatest_height(&header, "nova");
+                assert!(height <= greatest, "case {case}: {height} > {greatest}");
+                time += spacing;
+                bits = required_bits(
+                    height + 1,
+                    bits,
+                    Some((first as u64, header.timestamp())),
+                    &rules,
+                );
+            }
+        }
+    }
+
+    /// The network refuses all of these, so mining them would be lost work.
+    #[test]
+    fn miner_refuses_templates_that_break_consensus() {
+        let (mine, script) = address(1);
+        let honest = node_template(9, 50 * SNV, &script, vec![signed_payment(7_000)]);
+        assert_eq!(check_payout(&honest, &mine), Ok(()));
+        let coinbase = &honest.transactions()[0];
+        let rebuilt = |inputs: Vec<TransactionInput>, outputs: Vec<TransactionOutput>| {
+            with_coinbase(&honest, Transaction::new(2, inputs, outputs, 0))
+        };
+        let (inputs, outputs) = (coinbase.inputs().to_vec(), coinbase.outputs().to_vec());
+
+        let mut other_commitment = outputs.clone();
+        let mut data = outputs[1].script_pubkey().to_vec();
+        data[37] ^= 1;
+        other_commitment[1] = TransactionOutput::new(0, data);
+        let mut two_coinbases = honest.transactions().clone();
+        two_coinbases.push(Transaction::new(
+            2,
+            vec![TransactionInput::new_coinbase(vec![2])],
+            vec![TransactionOutput::new(1, script.clone())],
+            0,
+        ));
+        let spend = TransactionInput::new_with_witness([9; 32], 0, vec![], 0, vec![vec![0; 32]]);
+        let sized = |count, witness| {
+            let payments = (0..count).map(|_| signed_payment(witness)).collect();
+            node_template(9, 50 * SNV, &script, payments)
+        };
+        for (what, block) in [
+            (
+                "no commitment",
+                rebuilt(inputs.clone(), outputs[..1].to_vec()),
+            ),
+            (
+                "wrong commitment",
+                rebuilt(inputs.clone(), other_commitment),
+            ),
+            ("not a coinbase", rebuilt(vec![spend], outputs.clone())),
+            (
+                "two coinbases",
+                Block::new_with_params(2, [1; 32], two_coinbases, 0x1e0f_ffff),
+            ),
+            (
+                "wrong coinbase height",
+                {
+                    let mut bad = node_template(10, 50 * SNV, &script, vec![]);
+                    bad.set_height(9);
+                    bad
+                },
+            ),
+            ("too large", sized(17, 1024 * 1024)),
+            ("too heavy", sized(16, 1_000_000)),
+        ] {
+            assert!(check_block(&block).is_err(), "{what}");
+            assert!(check_payout(&block, &mine).is_err(), "{what}");
+        }
+        assert_eq!(check_payout(&sized(15, 1_000_000), &mine), Ok(()));
+    }
+
+    fn rpc_template(coinbase: String, transactions: Vec<String>) -> BlockTemplateRpc {
+        serde_json::from_value(json!({
+            "version": 2,
+            "previousblockhash": "11".repeat(32),
+            "merkleroot": "22".repeat(32),
+            "curtime": 1,
+            "bits": "1e0fffff",
+            "height": 1,
+            "coinbasetxn": { "data": coinbase },
+            "transactions": transactions.iter().map(|t| json!({ "data": t })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn templates_larger_than_a_block_are_not_decoded() {
+        let encode = |tx: &Transaction| hex::encode(bincode::serialize(tx).unwrap());
+        let small = encode(&signed_payment(10));
+        let quarter = encode(&signed_payment(MAX_BLOCK_SIZE / 4));
+        let whole = encode(&signed_payment(MAX_BLOCK_SIZE));
+
+        let refused = |coinbase: &String, transactions: Vec<String>| {
+            build_candidate_block(&rpc_template(coinbase.clone(), transactions)).unwrap_err()
+        };
+        assert!(refused(&whole, vec![]).contains("does not fit"));
+        assert!(refused(&small, vec![whole]).contains("does not fit"));
+        // Also when it is the sum that is too large.
+        assert!(refused(&small, vec![quarter.clone(); 4]).contains("does not fit"));
+        build_candidate_block(&rpc_template(small.clone(), vec![quarter; 3])).unwrap();
+
+        // An input list that claims 2^63 entries.
+        let mut bad = hex::decode(&small).unwrap();
+        bad[4..12].copy_from_slice(&(1u64 << 63).to_le_bytes());
+        refused(&hex::encode(bad), vec![]);
+    }
+
+    /// The limit must not change which encodings are valid.
+    #[test]
+    fn transactions_decode_like_the_node_encodes_them() {
+        let raw = bincode::serialize(&signed_payment(300)).unwrap();
+        let varint = bincode::DefaultOptions::new()
+            .serialize(&signed_payment(300))
+            .unwrap();
+        for bytes in [
+            raw.clone(),
+            [&raw[..], b"more"].concat(),
+            raw[..50].to_vec(),
+            varint,
+            vec![],
+        ] {
+            let ours = decode_transaction(&hex::encode(&bytes), "tx", &mut MAX_BLOCK_SIZE.clone());
+            let bincodes = bincode::deserialize::<Transaction>(&bytes);
+            assert_eq!(
+                ours.map(|tx| tx.wtxid()).ok(),
+                bincodes.map(|tx| tx.wtxid()).ok()
+            );
+        }
+    }
+
+    /// Answer every request with `response`, and count the requests.
+    fn serve(response: String) -> (String, Arc<AtomicU64>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                // The request is small, but its body can arrive after the headers.
+                let mut request = Vec::new();
+                let mut part = [0u8; 4096];
+                while !request.ends_with(b"}") {
+                    match stream.read(&mut part) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, requests)
+    }
+
+    fn http(status: &str, header: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn call(url: &str) -> Result<Value, String> {
+        rpc_call(
+            &http_client().unwrap(),
+            url,
+            Some("key"),
+            "getbestblockhash",
+            json!([]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn redirects_are_reported_and_not_followed() {
+        let (target, requests) = serve(http("200 OK", "", r#"{"result":"ab","error":null}"#));
+        assert_eq!(call(&target).await, Ok(json!("ab")));
+        let (url, _) = serve(http(
+            "307 Temporary Redirect",
+            &format!("Location: {target}/\r\n"),
+            "",
+        ));
+        let error = call(&url).await.unwrap_err();
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the redirect was followed"
+        );
+        assert!(
+            error.contains("redirect") && error.contains(&target),
+            "{error}"
+        );
+    }
+
+    /// The miner repeats failed requests every three seconds and logs each failure.
+    #[tokio::test]
+    async fn long_error_answers_are_shortened() {
+        let long = "\u{e9}".repeat(100_000);
+        let rpc_error = json!({ "error": { "code": -1, "message": long } }).to_string();
+        for response in [
+            http("502 Bad Gateway", "", &long),
+            http("200 OK", "", &rpc_error),
+        ] {
+            let error = call(&serve(response).0).await.unwrap_err();
+            assert!(error.len() < 1_000, "{} bytes", error.len());
+            assert!(error.contains("\u{e9}\u{e9}"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_tip_hash_can_be_any_text() {
+        assert_eq!(short_hash("0123456789abcdef"), "0123456789ab");
+        assert_eq!(
+            short_hash("\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}"),
+            "\u{20ac}".repeat(5)
+        );
+        assert_eq!(short_hash(""), "");
+    }
+
+    #[test]
+    fn unencrypted_remote_nodes_are_recognised() {
+        for url in ["http://node.example:8332", "http://10.0.0.5:8332"] {
+            assert!(is_plain_remote(url), "{url}");
+        }
+        for url in ["http://127.0.0.1:8332", "http://[::1]:8332", "http://localhost", "https://node.example"] {
+            assert!(!is_plain_remote(url), "{url}");
         }
     }
 }

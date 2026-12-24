@@ -10,21 +10,29 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use supernova_core::types::transaction::{
-    SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
-};
-use supernova_core::types::witness_program::{
-    vault_hot_sighash, vault_recovery_sighash, OutputDescriptor, VaultSpendPath, VaultSpendWitness,
-};
+use supernova_core::types::transaction::Transaction;
+use supernova_core::types::witness_program::OutputDescriptor;
+use supernova_core::consensus::capabilities::NetworkProfile;
 use wallet::quantum_wallet::storage::RecoveryVaultRecord;
+use wallet::quantum_wallet::utxo_index::COINBASE_MATURITY;
+use wallet::quantum_wallet::vault_spend::{
+    build_vault_spends, verify_previous_output, VaultCoin, VaultSigner, VerifiedOutput,
+};
 use wallet::quantum_wallet::{
     Address, BuilderConfig, KeyScheme, Keystore, TransactionBuilder, Utxo, WalletStorage,
 };
 
 const ATTO_PER_SNV: u64 = 100_000_000;
+
+/// Highest fee rate honest nodes relay, in base units per vbyte.
+const MAX_FEE_RATE: u64 = 100_000;
+
+const ALL_SCHEMES: [KeyScheme; 3] =
+    [KeyScheme::MlDsa87, KeyScheme::MlDsa65, KeyScheme::SlhDsa256sColdVault];
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum NetworkArg {
@@ -47,6 +55,15 @@ impl NetworkArg {
             Self::Mainnet => "mainnet",
             Self::Testnet => "testnet",
             Self::Regtest => "regtest",
+        }
+    }
+
+    /// The network that signatures commit to.
+    fn profile(self) -> NetworkProfile {
+        match self {
+            Self::Mainnet => NetworkProfile::Mainnet,
+            Self::Testnet => NetworkProfile::Testnet,
+            Self::Regtest => NetworkProfile::Regtest,
         }
     }
 
@@ -95,7 +112,7 @@ struct Cli {
     network: NetworkArg,
 
     /// Encryption passphrase (or set SUPERNOVA_WALLET_PASSPHRASE env var)
-    #[arg(long, env = "SUPERNOVA_WALLET_PASSPHRASE")]
+    #[arg(long, env = "SUPERNOVA_WALLET_PASSPHRASE", hide_env_values = true)]
     passphrase: Option<String>,
 
     /// Supernova node JSON-RPC endpoint URL (or set SUPERNOVA_RPC_URL)
@@ -103,7 +120,7 @@ struct Cli {
     rpc_url: String,
 
     /// Supernova node Bearer API key (or set SUPERNOVA_API_KEY)
-    #[arg(long, env = "SUPERNOVA_API_KEY")]
+    #[arg(long, env = "SUPERNOVA_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     #[command(subcommand)]
@@ -121,22 +138,56 @@ enum Commands {
 
     /// Restore an encrypted PQ HD wallet deterministically from a BIP39 recovery phrase
     Restore {
-        /// 12- or 24-word English BIP39 mnemonic phrase
+        /// 12- or 24-word English BIP39 mnemonic phrase. Leave it out to enter it on standard
+        /// input: other users of this machine can read command-line arguments
         #[arg(long)]
-        mnemonic: String,
+        mnemonic: Option<String>,
 
         /// Optional BIP39 passphrase (encrypted and persisted cleanly inside the wallet)
-        #[arg(long, default_value = "")]
+        #[arg(
+            long,
+            env = "SUPERNOVA_BIP39_PASSPHRASE",
+            hide_env_values = true,
+            default_value = ""
+        )]
         bip39_passphrase: String,
 
-        /// Number of sequential addresses to derive immediately upon restore
-        #[arg(long, default_value_t = 3)]
+        /// Number of sequential HD indexes to derive immediately upon restore
+        #[arg(long, default_value_t = 20)]
         count: u32,
 
-        /// Signature scheme to derive
-        #[arg(long, value_enum, default_value = "mldsa87")]
-        scheme: SchemeArg,
+        /// Derive only this signature scheme (default: every scheme at every index)
+        #[arg(long, value_enum)]
+        scheme: Option<SchemeArg>,
+
+        /// Ask the node which addresses hold coins, and keep going until `--count`
+        /// indexes in a row hold none
+        #[arg(long)]
+        scan: bool,
     },
+
+    /// Restore a v3 Recovery Vault from the three numbers `create-vault` printed
+    RestoreVault {
+        /// HD index of the hot key
+        #[arg(long)]
+        hot_index: u32,
+
+        /// HD index of the recovery key
+        #[arg(long)]
+        recovery_index: u32,
+
+        /// Hot-key spend delay in blocks
+        #[arg(long)]
+        delay_blocks: u32,
+
+        /// Optional vault label
+        #[arg(long, default_value = "restored-vault")]
+        label: String,
+    },
+
+    /// Print the BIP39 recovery phrase of this wallet. Also works on the wallet directory
+    /// of a stopped node
+    ShowRecoveryPhrase,
 
     /// Derive and persist the next deterministic PQ HD receive address
     NewAddress {
@@ -264,9 +315,31 @@ fn require_passphrase(cli_pass: Option<String>) -> Result<String> {
     }
 }
 
+/// Whether `api_key` would cross a network unencrypted.
+fn exposes_api_key(rpc_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(rpc_url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let loopback = host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    url.scheme() == "http" && !loopback
+}
+
+fn read_line(prompt: &str) -> Result<String> {
+    eprintln!("{prompt}");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("Failed to read standard input")?;
+    Ok(line.trim().to_string())
+}
+
 fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
+        // The API key and the request are meant for this server only.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Failed to initialize HTTP RPC client")?;
 
@@ -286,6 +359,21 @@ fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -
         .send()
         .with_context(|| format!("Failed to reach Supernova RPC at {}", rpc_url))?;
     let status = resp.status();
+    if status.is_redirection() {
+        let target = resp.headers().get(reqwest::header::LOCATION).map(|v| {
+            String::from_utf8_lossy(v.as_bytes())
+                .chars()
+                .take(256)
+                .collect::<String>()
+        });
+        return Err(anyhow!(
+            "{} answered with a redirect to {:?} (HTTP {}), which is not followed. \
+             If you trust that address, pass it as --rpc-url",
+            rpc_url,
+            target.unwrap_or_default(),
+            status
+        ));
+    }
     let body: Value = resp
         .json()
         .with_context(|| format!("Non-JSON response from {} (HTTP {})", rpc_url, status))?;
@@ -297,18 +385,130 @@ fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -
         .ok_or_else(|| anyhow!("RPC '{}' returned no result (HTTP {})", method, status))
 }
 
+/// Ask the node for the coins of `addresses`.
+///
+/// Every coin is listed once. A second entry could carry another amount or age than the
+/// one that gets checked, and be spent in its place.
 fn fetch_live_utxos(rpc_url: &str, api_key: Option<&str>, addresses: &[String]) -> Result<Vec<RpcUtxo>> {
-    if addresses.is_empty() {
-        return Ok(Vec::new());
-    }
+    // One script can have an address on several networks. Asking for both would make an
+    // honest node list its coins twice.
+    let mut scripts = HashSet::new();
+    let addresses: Vec<&String> = addresses
+        .iter()
+        .filter(|a| match OutputDescriptor::from_bech32m(a) {
+            Ok((_, descriptor)) => scripts.insert(descriptor.to_script_pubkey()),
+            Err(_) => true,
+        })
+        .collect();
+    let mut seen = HashSet::new();
     let mut all = Vec::new();
     for chunk in addresses.chunks(128) {
         let val = rpc_call(rpc_url, api_key, "getaddressutxos", json!([chunk]))?;
         let batch: Vec<RpcUtxo> =
             serde_json::from_value(val).context("Failed to parse getaddressutxos response")?;
-        all.extend(batch);
+        for coin in batch {
+            if !seen.insert((parse_txid(&coin.txid)?, coin.vout)) {
+                return Err(anyhow!(
+                    "The node listed the coin {}:{} more than once. Do not trust this node",
+                    coin.txid,
+                    coin.vout
+                ));
+            }
+            all.push(coin);
+        }
     }
     Ok(all)
+}
+
+fn parse_txid(txid: &str) -> Result<[u8; 32]> {
+    hex::decode(txid)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| anyhow!("The node returned an invalid txid: {}", txid))
+}
+
+/// Check a coin the node reported against the transaction that created it.
+///
+/// Signatures do not cover input amounts. Trusting an amount that is too low would send
+/// the difference to miners as a fee, so any disagreement stops the spend.
+fn verify_coin(
+    rpc_url: &str,
+    api_key: Option<&str>,
+    coin: &RpcUtxo,
+) -> Result<([u8; 32], VerifiedOutput)> {
+    let txid = parse_txid(&coin.txid)?;
+    let raw = rpc_call(rpc_url, api_key, "getrawtransaction", json!([coin.txid])).with_context(
+        || {
+            format!(
+                "Cannot verify the amount of {}:{}, so it will not be spent. The node must \
+                 support getrawtransaction for mined transactions",
+                coin.txid, coin.vout
+            )
+        },
+    )?;
+    let raw = raw
+        .as_str()
+        .and_then(|r| hex::decode(r).ok())
+        .ok_or_else(|| anyhow!("Invalid getrawtransaction response"))?;
+    let verified = verify_previous_output(&raw, &txid, coin.vout)?;
+    if verified.output.value() != coin.value
+        || hex::encode(verified.output.script_pubkey()) != coin.script_pubkey.to_ascii_lowercase()
+    {
+        return Err(anyhow!(
+            "The node reported {} base units for {}:{}, but the transaction pays {}. \
+             Do not trust this node",
+            coin.value,
+            coin.txid,
+            coin.vout,
+            verified.output.value()
+        ));
+    }
+    Ok((txid, verified))
+}
+
+fn check_fee_rate(fee_rate: u64) -> Result<()> {
+    if fee_rate > MAX_FEE_RATE {
+        return Err(anyhow!(
+            "--fee-rate {} is above {}, the most that nodes relay",
+            fee_rate,
+            MAX_FEE_RATE
+        ));
+    }
+    Ok(())
+}
+
+fn payment_script(address: &str, network: NetworkArg) -> Result<Vec<u8>> {
+    if !address
+        .to_ascii_lowercase()
+        .starts_with(&format!("{}1", network.hrp()))
+    {
+        return Err(anyhow!(
+            "Destination '{}' does not match wallet network HRP '{}1...'",
+            address,
+            network.hrp()
+        ));
+    }
+    Address::from_str(address)
+        .and_then(|a| a.payment_script())
+        .map_err(|e| anyhow!("Invalid destination address '{}': {}", address, e))
+}
+
+fn broadcast(rpc_url: &str, api_key: Option<&str>, tx: &Transaction) -> Result<String> {
+    let raw = hex::encode(bincode::serialize(tx).context("Failed to serialize transaction")?);
+    rpc_call(rpc_url, api_key, "sendrawtransaction", json!([raw]))?;
+    // Not the id the node answers with, which may be that of another payment.
+    Ok(hex::encode(tx.hash()))
+}
+
+fn snv(base_units: u64) -> f64 {
+    base_units as f64 / ATTO_PER_SNV as f64
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn open_hd_wallet(
@@ -343,8 +543,9 @@ fn open_hd_wallet(
 
     // Load all persisted keypairs into the in-memory keystore index
     for addr in storage.list_addresses()? {
-        if let Ok(kp) = storage.load_keypair(&addr) {
-            let _ = keystore.load_keypair(addr, kp);
+        match storage.load_keypair(&addr) {
+            Ok(kp) => keystore.load_keypair(addr, kp)?,
+            Err(e) => eprintln!("Warning: cannot read the key of {addr}: {e}"),
         }
     }
 
@@ -401,18 +602,8 @@ fn build_and_broadcast_vault_spend(
             )
         })?;
 
-    let expected_prefix = format!("{}1", network.hrp());
-    if !to_addr.to_ascii_lowercase().starts_with(&expected_prefix) {
-        return Err(anyhow!(
-            "Destination '{}' does not match wallet network HRP '{}1...'",
-            to_addr,
-            network.hrp()
-        ));
-    }
-    let dest_script = OutputDescriptor::from_bech32m(to_addr)
-        .map(|(_, d)| d.to_script_pubkey())
-        .or_else(|_| Address::from_str(to_addr).map(|a| a.to_script_pubkey()))
-        .map_err(|e| anyhow!("Invalid destination address '{}': {}", to_addr, e))?;
+    check_fee_rate(fee_rate)?;
+    let dest_script = payment_script(to_addr, network)?;
 
     let hot_kp = storage
         .load_keypair(&vault.hot_address)
@@ -433,132 +624,166 @@ fn build_and_broadcast_vault_spend(
         ));
     }
 
-    let mut spendable_utxos = Vec::new();
-    for u in vault_utxos {
-        if !is_recovery_sweep {
-            let unlock_height = u.height.saturating_add(u64::from(vault.delay_blocks));
-            if tip_height < unlock_height {
-                return Err(anyhow!(
-                    "Vault UTXO {}:{} is timelocked until height {} (current tip is {}; {} blocks remaining). Use `recovery-sweep` for 0-delay emergency sweep.",
-                    u.txid,
-                    u.vout,
-                    unlock_height,
-                    tip_height,
-                    unlock_height.saturating_sub(tip_height)
-                ));
-            }
+    // Anyone can pay into a vault. A fresh deposit must not hold back the matured coins.
+    let (ready, locked): (Vec<RpcUtxo>, Vec<RpcUtxo>) = vault_utxos.into_iter().partition(|u| {
+        is_recovery_sweep || tip_height >= u.height.saturating_add(u64::from(vault.delay_blocks))
+    });
+    if let Some(next) = locked.iter().map(|u| u.height).min() {
+        let unlock = next.saturating_add(u64::from(vault.delay_blocks));
+        let note = format!(
+            "{} vault coin(s) are still timelocked; the next unlocks at height {} (tip {}). \
+             `recovery-sweep` can move them now",
+            locked.len(),
+            unlock,
+            tip_height
+        );
+        if ready.is_empty() {
+            return Err(anyhow!(note));
         }
-        spendable_utxos.push(u);
+        println!("{note}");
     }
 
-    let total_in: u64 = spendable_utxos
-        .iter()
-        .try_fold(0u64, |acc, u| acc.checked_add(u.value))
-        .ok_or_else(|| anyhow!("Vault input sum overflow"))?;
+    let vault_script = hex::decode(&vault.script_pubkey_hex).context("Corrupt vault record")?;
+    let mut coins = Vec::with_capacity(ready.len());
+    // Count and value of the block rewards that mature at each height.
+    let mut immature: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+    for u in &ready {
+        let (txid, verified) = verify_coin(rpc_url, api_key, u)?;
+        if verified.output.script_pubkey() != vault_script {
+            return Err(anyhow!("{}:{} does not belong to this vault", u.txid, u.vout));
+        }
+        // A miner can pay a block reward into any vault. Neither key can move it before it
+        // matures, and nodes refuse the whole transaction that tries.
+        if verified.is_coinbase && u.confirmations < COINBASE_MATURITY {
+            let matures = u.height.saturating_add(COINBASE_MATURITY - 1);
+            let (count, value) = immature.entry(matures).or_default();
+            *count += 1;
+            *value = value.saturating_add(verified.output.value());
+            continue;
+        }
+        coins.push(VaultCoin {
+            txid,
+            vout: u.vout,
+            value: verified.output.value(),
+            confirm_height: u.height,
+        });
+    }
+    if let Some((first, _)) = immature.first_key_value() {
+        println!(
+            "Skipping block rewards, which nobody can spend before {} confirmations (tip {}):",
+            COINBASE_MATURITY, tip_height
+        );
+        for (matures, (count, value)) in &immature {
+            println!(
+                "  {} coin(s), {:.8} SNV: can be moved from height {}",
+                count,
+                snv(*value),
+                matures
+            );
+        }
+        if coins.is_empty() {
+            return Err(anyhow!(
+                "No coin of this vault can be moved now; its next block reward matures at height {}",
+                first
+            ));
+        }
+    }
+    let movable = coins.len();
 
-    let signing_scheme = if is_recovery_sweep {
-        rec_kp.scheme
-    } else {
-        hot_kp.scheme
+    let signer = VaultSigner {
+        network: network.profile(),
+        script: &vault_script,
+        hot: &hot_kp,
+        recovery: &rec_kp,
+        recovery_sweep: is_recovery_sweep,
     };
-    let est_vbytes =
-        TransactionBuilder::estimate_transaction_vbytes_for_scheme(spendable_utxos.len(), 1, signing_scheme);
-    let fee = (est_vbytes as u64).saturating_mul(fee_rate).max(10_000);
-    if total_in <= fee + 546 {
-        return Err(anyhow!(
-            "Vault balance ({:.8} SNV) is too small to cover fee ({:.8} SNV) + dust",
-            total_in as f64 / ATTO_PER_SNV as f64,
-            fee as f64 / ATTO_PER_SNV as f64
-        ));
+    let spends = build_vault_spends(coins, &signer, &dest_script, fee_rate)?;
+    let spent: usize = spends.iter().map(|s| s.transaction.inputs().len()).sum();
+    if spent < movable {
+        println!(
+            "Leaving {} coin(s) behind: moving them costs more than they are worth",
+            movable - spent
+        );
     }
-    let send_value = total_in - fee;
-
-    let mut tx_inputs = Vec::with_capacity(spendable_utxos.len());
-    for u in &spendable_utxos {
-        let txid_bytes = hex::decode(&u.txid).context("Invalid UTXO txid hex")?;
-        if txid_bytes.len() != 32 {
-            return Err(anyhow!("Invalid UTXO txid length"));
-        }
-        let mut txid = [0u8; 32];
-        txid.copy_from_slice(&txid_bytes);
-        tx_inputs.push(TransactionInput::new(txid, u.vout, vec![], 0xffff_ffff));
-    }
-    let tx_outputs = vec![TransactionOutput::new(send_value, dest_script)];
-    let mut tx = Transaction::new(2, tx_inputs, tx_outputs, 0);
-    let tx_sighash = tx.signature_hash();
-
-    let (signer_kp, signer_scheme, signer_level, msg_hash) = if is_recovery_sweep {
-        (
-            &rec_kp,
-            SignatureSchemeType::SlhDsaVault,
-            5u8,
-            vault_recovery_sighash(&tx_sighash),
-        )
-    } else {
-        (
-            &hot_kp,
-            SignatureSchemeType::Dilithium,
-            5u8,
-            vault_hot_sighash(&tx_sighash),
-        )
-    };
-
-    let signature = signer_kp
-        .sign(&msg_hash)
-        .map_err(|e| anyhow!("Failed to sign v3 vault spend: {}", e))?;
-
-    for (idx, u) in spendable_utxos.iter().enumerate() {
-        let path = if is_recovery_sweep {
-            VaultSpendPath::RecoverySweep
-        } else {
-            VaultSpendPath::HotTimelockedSpend {
-                utxo_confirm_height: u.height,
-            }
-        };
-        let witness = VaultSpendWitness {
-            path,
-            hot_pubkey: hot_kp.public_key.clone(),
-            recovery_pubkey: rec_kp.public_key.clone(),
-            signer_scheme,
-            signer_security_level: signer_level,
-            signature: signature.clone(),
-        };
-        let encoded = witness
-            .encode()
-            .map_err(|e| anyhow!("Failed to encode VaultSpendWitness: {}", e))?;
-        if let Some(inp) = tx.inputs_mut().get_mut(idx) {
-            inp.set_witness(vec![encoded]);
-        }
-    }
-
-    let raw_hex = hex::encode(bincode::serialize(&tx).context("Failed to serialize vault tx")?);
-    let broadcast_res = rpc_call(rpc_url, api_key, "sendrawtransaction", json!([raw_hex]))?;
-    let txid = broadcast_res
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| hex::encode(tx.hash()));
 
     println!(
-        "{} broadcast successfully!",
+        "{} from {} to {}",
         if is_recovery_sweep {
             "v3 RecoverySweep (0-delay SLH-DSA-256s)"
         } else {
             "v3 HotTimelockedSpend (ML-DSA-87)"
-        }
+        },
+        vault.vault_address,
+        to_addr
     );
-    println!("  TxID        : {}", txid);
-    println!("  Vault       : {}", vault.vault_address);
-    println!("  Destination : {}", to_addr);
-    println!("  Amount      : {:.8} SNV", send_value as f64 / ATTO_PER_SNV as f64);
-    println!("  Fee         : {:.8} SNV", fee as f64 / ATTO_PER_SNV as f64);
-    println!("  Inputs      : {}", spendable_utxos.len());
+    // One rejected transaction must not stop the rest of an emergency sweep.
+    let mut failed = 0usize;
+    for spend in &spends {
+        let amount: u64 = spend.transaction.outputs().iter().map(|o| o.value()).sum();
+        match broadcast(rpc_url, api_key, &spend.transaction) {
+            Ok(txid) => println!("  TxID        : {}", txid),
+            Err(e) => {
+                failed += 1;
+                println!("  NOT SENT    : {:#}", e);
+            }
+        }
+        println!("  Amount      : {:.8} SNV", snv(amount));
+        println!("  Fee         : {:.8} SNV", snv(spend.fee));
+        println!("  Inputs      : {}", spend.transaction.inputs().len());
+    }
+    if failed > 0 {
+        return Err(anyhow!("{} of {} transactions were not sent", failed, spends.len()));
+    }
     Ok(())
+}
+
+/// Persist a vault, both of its keys and the HD index they used.
+fn store_vault(
+    storage: &WalletStorage,
+    keystore: &Keystore,
+    network: NetworkArg,
+    hot: &Address,
+    recovery: &Address,
+    delay_blocks: u32,
+    label: String,
+) -> Result<RecoveryVaultRecord> {
+    let hot_kp = keystore.get_keypair(&hot.to_string())?;
+    let rec_kp = keystore.get_keypair(&recovery.to_string())?;
+    let descriptor =
+        OutputDescriptor::p2pq_recovery_vault(delay_blocks, &hot_kp.public_key, &rec_kp.public_key)
+            .map_err(|e| anyhow!("Failed to construct v3 Recovery Vault descriptor: {}", e))?;
+    let record = RecoveryVaultRecord {
+        vault_address: descriptor
+            .to_bech32m(network.hrp())
+            .map_err(|e| anyhow!("Failed to encode v3 Recovery Vault address: {}", e))?,
+        script_pubkey_hex: hex::encode(descriptor.to_script_pubkey()),
+        delay_blocks,
+        hot_address: hot.to_string(),
+        recovery_address: recovery.to_string(),
+        label,
+        created_at: unix_now(),
+    };
+    let (mnemonic, _) = storage
+        .load_hd_mnemonic()?
+        .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
+    storage.store_keypair(&record.hot_address, &hot_kp)?;
+    storage.store_keypair(&record.recovery_address, &rec_kp)?;
+    storage.store_recovery_vault(&record)?;
+    storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
+    Ok(record)
 }
 
 fn main() -> Result<()> {
     env_logger::init();
     let cli = Cli::parse();
     let dir = expand_dir(&cli.wallet_dir);
+    if cli.api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) && exposes_api_key(&cli.rpc_url)
+    {
+        eprintln!(
+            "Warning: sending the API key to {} without encryption. Use https:// or a tunnel",
+            cli.rpc_url
+        );
+    }
 
     match cli.command {
         Commands::Init { label } => {
@@ -613,8 +838,13 @@ fn main() -> Result<()> {
             bip39_passphrase,
             count,
             scheme,
+            scan,
         } => {
             let passphrase = require_passphrase(cli.passphrase)?;
+            let mnemonic = match mnemonic {
+                Some(m) => m,
+                None => read_line("Enter the recovery phrase, then press Enter:")?,
+            };
             let mut storage =
                 WalletStorage::open(&dir).context("Failed to open wallet storage for restore")?;
             storage.unlock(&passphrase)?;
@@ -630,40 +860,128 @@ fn main() -> Result<()> {
                 .initialize_from_mnemonic(&passphrase, &mnemonic, &bip39_passphrase)
                 .context("Invalid BIP39 mnemonic phrase")?;
 
-            let key_scheme: KeyScheme = scheme.into();
+            // One counter numbers the addresses of all schemes, and the phrase does not
+            // record which scheme an index used, so every scheme is derived at each index.
+            let schemes = match scheme {
+                Some(s) => vec![s.into()],
+                None => ALL_SCHEMES.to_vec(),
+            };
             let mut derived = Vec::new();
-            for i in 0..count {
-                let addr = keystore.derive_next_address_for_hrp(
-                    key_scheme,
-                    Some(format!("restored-{}", i)),
-                    cli.network.hrp(),
-                )?;
-                let kp = keystore.get_keypair(&addr.to_string())?;
-                storage.store_keypair(&addr.to_string(), &kp)?;
-                derived.push(addr.to_string());
+            let (mut next, mut end) = (0u32, count);
+            while next < end {
+                let mut batch = Vec::new();
+                for index in next..end {
+                    for key_scheme in &schemes {
+                        let addr = keystore
+                            .derive_hd_address_for_hrp(
+                                index,
+                                *key_scheme,
+                                Some(format!("restored-{}", index)),
+                                cli.network.hrp(),
+                            )?
+                            .to_string();
+                        storage.store_keypair(&addr, &keystore.get_keypair(&addr)?)?;
+                        batch.push((index, *key_scheme, addr));
+                    }
+                }
+                next = end;
+                if scan {
+                    let addrs: Vec<String> = batch.iter().map(|(_, _, a)| a.clone()).collect();
+                    let coins = fetch_live_utxos(&cli.rpc_url, cli.api_key.as_deref(), &addrs)?;
+                    let last_used = batch
+                        .iter()
+                        .filter(|(_, _, a)| coins.iter().any(|c| c.address == *a))
+                        .map(|(index, _, _)| *index)
+                        .max();
+                    if let Some(index) = last_used {
+                        end = index.saturating_add(1).saturating_add(count);
+                    }
+                }
+                derived.extend(batch);
             }
+            keystore.set_next_hd_index(next);
 
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let now = unix_now();
             storage.store_metadata(&wallet::quantum_wallet::storage::WalletMetadata {
                 version: 2,
                 created_at: now,
                 last_modified: now,
                 network: cli.network.name().to_string(),
             })?;
-            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
+            // The mnemonic marks the wallet as complete, so it goes last. A crash before it
+            // leaves a wallet that can be restored again; a crash after it, but without the
+            // BIP39 passphrase, would leave one that derives the wrong addresses.
             storage.store_hd_bip39_passphrase(&bip39_passphrase)?;
+            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
 
             println!(
-                "Restored {} deterministic {:?} address(es) into {}",
+                "Restored {} deterministic address(es) at {} HD index(es) into {}",
                 derived.len(),
-                key_scheme,
+                next,
                 dir.display()
             );
-            for (idx, addr) in derived.iter().enumerate() {
-                println!("  [{}] {}", idx, addr);
+            for (idx, key_scheme, addr) in &derived {
+                println!("  [{}] {} ({:?})", idx, addr, key_scheme);
+            }
+            println!("v3 Recovery Vaults need `restore-vault` as well.");
+        }
+        Commands::RestoreVault {
+            hot_index,
+            recovery_index,
+            delay_blocks,
+            label,
+        } => {
+            let passphrase = require_passphrase(cli.passphrase)?;
+            let (storage, keystore, network) = open_hd_wallet(&dir, &passphrase)?;
+            let hot = keystore.derive_hd_address_for_hrp(
+                hot_index,
+                KeyScheme::MlDsa87,
+                Some(format!("{}-hot", label)),
+                network.hrp(),
+            )?;
+            let recovery = keystore.derive_hd_address_for_hrp(
+                recovery_index,
+                KeyScheme::SlhDsa256sColdVault,
+                Some(format!("{}-recovery", label)),
+                network.hrp(),
+            )?;
+            let next = keystore
+                .next_hd_index()
+                .max(hot_index.saturating_add(1))
+                .max(recovery_index.saturating_add(1));
+            keystore.set_next_hd_index(next);
+            let vault = store_vault(&storage, &keystore, network, &hot, &recovery, delay_blocks, label)?;
+            println!("Restored v3 Timelocked Recovery Vault");
+            println!("  Vault Address  : {}", vault.vault_address);
+            println!("Check that this is the address you know before relying on it.");
+        }
+        Commands::ShowRecoveryPhrase => {
+            let passphrase = require_passphrase(cli.passphrase)?;
+            let mut storage = WalletStorage::open(&dir)?;
+            storage.unlock(&passphrase)?;
+            let (mnemonic, next_index) = storage
+                .load_hd_mnemonic()?
+                .ok_or_else(|| anyhow!("This wallet has no recovery phrase; back up its files"))?;
+            eprintln!("Anyone who reads this phrase can take the coins of this wallet.");
+            println!("{}", mnemonic);
+            if !storage.load_hd_bip39_passphrase()?.is_empty() {
+                eprintln!("A BIP39 passphrase is also required to restore this wallet.");
+            }
+            eprintln!("HD indexes in use: {}", next_index);
+            for v in storage.list_recovery_vaults()? {
+                let index = |addr: &str| {
+                    storage.load_keypair(addr).ok().and_then(|kp| kp.hd_index).map_or_else(
+                        || "none (back up the wallet files)".to_string(),
+                        |i| i.to_string(),
+                    )
+                };
+                eprintln!(
+                    "Vault {}: hot index {}, recovery index {}, delay {}",
+                    v.vault_address,
+                    index(&v.hot_address),
+                    index(&v.recovery_address),
+                    v.delay_blocks
+                );
             }
         }
         Commands::NewAddress { scheme, label } => {
@@ -700,55 +1018,31 @@ fn main() -> Result<()> {
                 Some(format!("{}-hot", label)),
                 network.hrp(),
             )?;
-            let hot_kp = keystore.get_keypair(&hot_addr.to_string())?;
-
             let rec_addr = keystore.derive_next_address_for_hrp(
                 KeyScheme::SlhDsa256sColdVault,
                 Some(format!("{}-recovery", label)),
                 network.hrp(),
             )?;
-            let rec_kp = keystore.get_keypair(&rec_addr.to_string())?;
-
-            let vault_desc = OutputDescriptor::p2pq_recovery_vault(
-                delay_blocks,
-                &hot_kp.public_key,
-                &rec_kp.public_key,
-            )
-            .map_err(|e| anyhow!("Failed to construct v3 Recovery Vault descriptor: {}", e))?;
-            let vault_bech32 = vault_desc
-                .to_bech32m(network.hrp())
-                .map_err(|e| anyhow!("Failed to encode v3 Recovery Vault address: {}", e))?;
-            let script_hex = hex::encode(vault_desc.to_script_pubkey());
-
-            let (mnemonic, _) = storage
-                .load_hd_mnemonic()?
-                .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            storage.store_keypair(&hot_addr.to_string(), &hot_kp)?;
-            storage.store_keypair(&rec_addr.to_string(), &rec_kp)?;
-            storage.store_recovery_vault(&RecoveryVaultRecord {
-                vault_address: vault_bech32.clone(),
-                script_pubkey_hex: script_hex.clone(),
-                delay_blocks,
-                hot_address: hot_addr.to_string(),
-                recovery_address: rec_addr.to_string(),
-                label: label.clone(),
-                created_at: now,
-            })?;
-            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
+            let vault =
+                store_vault(&storage, &keystore, network, &hot_addr, &rec_addr, delay_blocks, label)?;
+            let hot_index = keystore.get_keypair(&vault.hot_address)?.hd_index.unwrap_or(0);
+            let recovery_index =
+                keystore.get_keypair(&vault.recovery_address)?.hd_index.unwrap_or(0);
 
             println!("Created v3 Timelocked Recovery Vault");
-            println!("  Vault Address  : {}", vault_bech32);
-            println!("  ScriptPubKey   : {}", script_hex);
+            println!("  Vault Address  : {}", vault.vault_address);
+            println!("  ScriptPubKey   : {}", vault.script_pubkey_hex);
             println!("  Delay Blocks   : {}", delay_blocks);
-            println!("  Hot Key (v1)   : {} (index #{})", hot_addr, hot_kp.hd_index.unwrap_or(0));
+            println!("  Hot Key (v1)   : {} (index #{})", hot_addr, hot_index);
             println!(
                 "  Recovery (v2)  : {} (index #{}, 0-delay emergency sweep)",
-                rec_addr,
-                rec_kp.hd_index.unwrap_or(0)
+                rec_addr, recovery_index
+            );
+            println!();
+            println!("WRITE THIS DOWN WITH YOUR RECOVERY PHRASE. The phrase alone cannot find the vault:");
+            println!(
+                "  restore-vault --hot-index {} --recovery-index {} --delay-blocks {}",
+                hot_index, recovery_index, delay_blocks
             );
         }
         Commands::List => {
@@ -899,14 +1193,8 @@ fn main() -> Result<()> {
             let passphrase = require_passphrase(cli.passphrase)?;
             let (storage, keystore, network) = open_hd_wallet(&dir, &passphrase)?;
 
-            let expected_prefix = format!("{}1", network.hrp());
-            if !to.to_ascii_lowercase().starts_with(&expected_prefix) {
-                return Err(anyhow!(
-                    "Recipient '{}' does not match wallet network HRP '{}1...'",
-                    to,
-                    network.hrp()
-                ));
-            }
+            check_fee_rate(fee_rate)?;
+            payment_script(&to, network)?;
             let recipient_addr = Address::from_str(&to)
                 .map_err(|e| anyhow!("Invalid recipient address '{}': {}", to, e))?;
 
@@ -920,19 +1208,19 @@ fn main() -> Result<()> {
                 if u.confirmations < min_conf {
                     continue;
                 }
-                let txid_bytes = hex::decode(&u.txid).context("Invalid UTXO txid hex")?;
-                if txid_bytes.len() != 32 {
+                let owned = keystore
+                    .get_keypair(&u.address)
+                    .is_ok_and(|kp| hex::encode(kp.address.to_script_pubkey()) == u.script_pubkey
+                        || hex::encode(kp.address.pubkey_hash()) == u.script_pubkey);
+                if !owned {
                     continue;
                 }
-                let mut txid = [0u8; 32];
-                txid.copy_from_slice(&txid_bytes);
-                let spk = hex::decode(&u.script_pubkey).unwrap_or_default();
                 spendable.push(Utxo {
-                    txid,
+                    txid: parse_txid(&u.txid)?,
                     vout: u.vout,
+                    script_pubkey: hex::decode(&u.script_pubkey).unwrap_or_default(),
                     address: u.address,
                     value: u.value,
-                    script_pubkey: spk,
                     block_height: u.height,
                     confirmations: u.confirmations,
                     spendable: true,
@@ -950,35 +1238,74 @@ fn main() -> Result<()> {
                 ));
             }
 
-            let change_addr_str = wallet_addrs
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("No change address available"))?;
-            let change_addr = Address::from_str(&change_addr_str)
-                .map_err(|e| anyhow!("Invalid change address: {}", e))?;
+            // Change goes to a new key, never to a vault key or an address already in use.
+            // The key is stored before anything can pay it.
+            let change_addr = keystore.derive_next_address_for_hrp(
+                KeyScheme::MlDsa87,
+                Some("change".to_string()),
+                network.hrp(),
+            )?;
+            storage.store_keypair(
+                &change_addr.to_string(),
+                &keystore.get_keypair(&change_addr.to_string())?,
+            )?;
+            let (mnemonic, _) = storage
+                .load_hd_mnemonic()?
+                .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
+            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
 
             let cfg = BuilderConfig {
                 fee_rate,
                 ..BuilderConfig::default()
             };
-            let mut builder = TransactionBuilder::new(Arc::new(keystore), cfg);
+            let mut builder = TransactionBuilder::new(Arc::new(keystore), network.profile(), cfg);
             builder.add_output(recipient_addr, amount_base)?;
             builder.set_change_address(change_addr);
-            builder.select_coins(&spendable)?;
-            let signed_tx = builder.build_and_sign()?;
 
-            let raw_hex =
-                hex::encode(bincode::serialize(&signed_tx).context("Failed to serialize tx")?);
-            let res = rpc_call(&cli.rpc_url, cli.api_key.as_deref(), "sendrawtransaction", json!([raw_hex]))?;
-            let txid = res
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| hex::encode(signed_tx.hash()));
+            // Verify the chosen coins, and choose again if one turns out to be an immature
+            // block reward, which only its own transaction reveals.
+            let mut verified = std::collections::HashSet::new();
+            loop {
+                builder.select_coins(&spendable)?;
+                let mut immature = false;
+                for outpoint in builder.selected_outpoints() {
+                    if !verified.insert(outpoint) {
+                        continue;
+                    }
+                    let Some(coin) = spendable
+                        .iter_mut()
+                        .find(|c| (c.txid, c.vout) == outpoint)
+                    else {
+                        continue;
+                    };
+                    let claim = RpcUtxo {
+                        address: coin.address.clone(),
+                        txid: hex::encode(coin.txid),
+                        vout: coin.vout,
+                        value: coin.value,
+                        height: coin.block_height,
+                        confirmations: coin.confirmations,
+                        script_pubkey: hex::encode(&coin.script_pubkey),
+                    };
+                    let (_, previous) =
+                        verify_coin(&cli.rpc_url, cli.api_key.as_deref(), &claim)?;
+                    coin.is_coinbase = previous.is_coinbase;
+                    immature |= !coin.is_mature();
+                }
+                if !immature {
+                    break;
+                }
+            }
+            let signed_tx = builder.build_and_sign()?;
+            let sent: u64 = signed_tx.outputs().iter().map(|o| o.value()).sum();
+            let fee = builder.selected_value().saturating_sub(sent);
+            let txid = broadcast(&cli.rpc_url, cli.api_key.as_deref(), &signed_tx)?;
 
             println!("Transaction broadcast successfully!");
             println!("  TxID      : {}", txid);
             println!("  Recipient : {}", to);
-            println!("  Amount    : {:.8} SNV", amount_base as f64 / ATTO_PER_SNV as f64);
+            println!("  Amount    : {:.8} SNV", snv(amount_base));
+            println!("  Fee       : {:.8} SNV", snv(fee));
             println!("  Inputs    : {}", signed_tx.inputs().len());
             println!("  Outputs   : {}", signed_tx.outputs().len());
         }

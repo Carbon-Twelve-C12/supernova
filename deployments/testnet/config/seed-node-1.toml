@@ -14,7 +14,7 @@ metrics_enabled = true
 metrics_port = 9100
 log_level = "info"
 network_name = "Seed Node 1"
-enable_lightning = true
+enable_lightning = false
 enable_quantum_security = true
 enable_mining = false
 
@@ -62,7 +62,7 @@ duplicate_cache_size = 1000
 duplicate_cache_ttl = 120
 heartbeat_interval = 10
 validation_mode = "Strict"
-max_transmit_size = 5242880
+max_transmit_size = 16777216
 explicit_relays = 3
 
 [storage]
@@ -106,7 +106,7 @@ enable_auth = true
 api_keys = []
 enable_docs = true
 detailed_logging = true
-max_json_payload_size = 5
+max_json_payload_size = 36
 request_timeout = 30
 
 [testnet]

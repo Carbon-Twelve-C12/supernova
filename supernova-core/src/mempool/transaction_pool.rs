@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+use crate::consensus::capabilities::NetworkProfile;
 use crate::types::transaction::{Transaction, TransactionOutput};
 use crate::types::transaction_dependency::TransactionDependencyGraph;
 
@@ -85,6 +86,8 @@ pub struct TransactionPoolConfig {
     pub enable_replace_by_fee: bool,
     /// Minimum fee rate increment for replace-by-fee (percentage)
     pub rbf_min_fee_increment: u8,
+    /// Network whose signatures are accepted
+    pub network: NetworkProfile,
 }
 
 impl Default for TransactionPoolConfig {
@@ -95,6 +98,7 @@ impl Default for TransactionPoolConfig {
             max_orphan_transactions: 100,
             enable_replace_by_fee: true,
             rbf_min_fee_increment: 10, // 10% higher fee required for RBF
+            network: NetworkProfile::Mainnet,
         }
     }
 }
@@ -141,7 +145,7 @@ impl TransactionPool {
         }
 
         // Validate the transaction (basic structural validation)
-        if !tx.validate(self.get_utxo_or_mempool()) {
+        if !tx.validate(self.config.network, self.get_utxo_or_mempool()) {
             return Err(MempoolError::InvalidTransaction(
                 "Failed basic validation".to_string(),
             ));

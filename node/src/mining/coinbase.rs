@@ -57,7 +57,7 @@ pub fn build_coinbase_transaction(
     let miner_amount = total_reward.saturating_sub(treasury_amount);
     
     // Create coinbase input with BIP-34 block height and BIP-141 32-byte witness nonce
-    let coinbase_script = create_coinbase_script(block_height);
+    let coinbase_script = create_coinbase_script(block_height, reward_address.hrp());
     let coinbase_input = TransactionInput::new_with_witness(
         [0u8; 32],
         0xFFFFFFFF,
@@ -107,29 +107,22 @@ fn calculate_block_reward(block_height: u64) -> u64 {
     INITIAL_BLOCK_REWARD >> halvings
 }
 
-/// Create coinbase script with block height
-fn create_coinbase_script(block_height: u64) -> Vec<u8> {
-    let mut script = Vec::new();
-    
-    // BIP34: Block height must be in coinbase
-    // Encode height as compact size
-    if block_height <= 0xFC {
-        script.push(block_height as u8);
-    } else if block_height <= 0xFFFF {
-        script.push(0xFD);
-        script.extend_from_slice(&(block_height as u16).to_le_bytes());
-    } else if block_height <= 0xFFFFFFFF {
-        script.push(0xFE);
-        script.extend_from_slice(&(block_height as u32).to_le_bytes());
-    } else {
-        script.push(0xFF);
-        script.extend_from_slice(&block_height.to_le_bytes());
-    }
-    
-    // Add identifying text
-    let text = format!("Supernova v1.0 - Quantum-Resistant, Carbon-Negative");
-    script.extend_from_slice(text.as_bytes());
-    
+/// Create coinbase script with canonical BIP-34 block height and network tag.
+///
+/// The payout script is the same on every network, so the tag is what keeps a testnet and a
+/// mainnet coinbase from having the same txid (which would let spends be replayed).
+fn create_coinbase_script(block_height: u64, network: &str) -> Vec<u8> {
+    use supernova_core::types::coinbase::{encode_height, MAX_COINBASE_SCRIPT_LEN};
+
+    // BIP-34: Canonical minimal little-endian push encoding of block height
+    let mut script = encode_height(block_height);
+
+    // Add identifying text, keeping total script length within MAX_COINBASE_SCRIPT_LEN (100 bytes)
+    let text = format!("Supernova v1.0 - Quantum-Resistant, Carbon-Negative [{network}]");
+    let remaining = MAX_COINBASE_SCRIPT_LEN.saturating_sub(script.len());
+    let text_bytes = text.as_bytes();
+    script.extend_from_slice(&text_bytes[..text_bytes.len().min(remaining)]);
+
     script
 }
 
@@ -147,6 +140,13 @@ pub fn validate_coinbase(
     // First input must be canonical coinbase (zero prev_tx_hash and 0xFFFFFFFF index)
     let input = &transaction.inputs()[0];
     if input.prev_tx_hash() != [0u8; 32] || input.prev_output_index() != 0xFFFFFFFF {
+        return Err(CoinbaseError::InvalidBlockHeight(block_height));
+    }
+
+    // BIP-34: Non-genesis coinbases MUST commit to their exact block height.
+    if block_height > 0
+        && supernova_core::types::coinbase::extract_height(transaction) != Some(block_height)
+    {
         return Err(CoinbaseError::InvalidBlockHeight(block_height));
     }
     
@@ -173,6 +173,20 @@ pub fn validate_coinbase(
 mod tests {
     use super::*;
     
+    /// The same keys give the same payout script on every network, so without a network tag
+    /// a testnet coinbase and a mainnet coinbase can share a txid, and a testnet spend of
+    /// one is then a valid mainnet spend of the other.
+    #[test]
+    fn coinbase_txid_differs_between_networks() {
+        let coinbase = |hrp| {
+            let to = Address::from_public_key_with_version_and_hrp(&[7u8; 2592], 1, hrp).unwrap();
+            build_coinbase_transaction(5, &to, 0, &to).unwrap()
+        };
+        let (main, test) = (coinbase("nova"), coinbase("tnova"));
+        assert_eq!(main.outputs()[0].script_pubkey(), test.outputs()[0].script_pubkey());
+        assert_ne!(main.hash(), test.hash());
+    }
+
     #[test]
     fn test_initial_block_reward() {
         let reward = calculate_block_reward(0);
@@ -199,7 +213,7 @@ mod tests {
     
     #[test]
     fn test_coinbase_script_generation() {
-        let script = create_coinbase_script(12345);
+        let script = create_coinbase_script(12345, "nova");
         
         // Should contain height
         assert!(script.len() > 2);
@@ -244,8 +258,9 @@ mod tests {
             &treasury_keypair.address,
         ).unwrap();
         
-        // Should validate correctly
+        // Should validate correctly at matching height and fail at mismatched height
         assert!(validate_coinbase(&coinbase, 100, 0).is_ok());
+        assert!(validate_coinbase(&coinbase, 101, 0).is_err());
     }
 }
 

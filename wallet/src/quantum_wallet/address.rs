@@ -184,7 +184,8 @@ impl Address {
                 ));
             }
             pubkey_hash.copy_from_slice(&decoded[5..37]);
-        } else if decoded.len() == 33 {
+        } else if decoded.len() == 33 && witness_version != 3 {
+            // A 33-byte v3 payload has no delay, so no witness could ever spend it.
             pubkey_hash.copy_from_slice(&decoded[1..33]);
         } else {
             return Err(AddressError::InvalidFormat(format!(
@@ -209,6 +210,11 @@ impl Address {
     /// Get public key hash
     pub fn pubkey_hash(&self) -> &[u8; 32] {
         &self.pubkey_hash
+    }
+
+    /// Network prefix of the address (`nova`, `tnova` or `rnova`)
+    pub fn hrp(&self) -> &str {
+        self.address.split('1').next().unwrap_or_default()
     }
 
     /// Get the witness program version (`0` = ML-DSA-65, `1` = ML-DSA-87 default, `2` = SLH-DSA-256s)
@@ -240,6 +246,20 @@ impl Address {
         script
     }
     
+    /// The script to pay this address with, refusing versions nobody can own yet.
+    ///
+    /// v4-v15 are reserved for soft forks: they decode, but no wallet holds keys for them,
+    /// so coins sent there are lost.
+    pub fn payment_script(&self) -> Result<Vec<u8>, AddressError> {
+        if self.witness_version > 3 {
+            return Err(AddressError::UnsupportedType(format!(
+                "witness version {} is reserved for a future upgrade",
+                self.witness_version
+            )));
+        }
+        Ok(self.to_script_pubkey())
+    }
+
     /// Get address type
     pub fn address_type(&self) -> AddressType {
         self.address_type

@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 mod overflow_attack_tests {
+    use crate::consensus::capabilities::NetworkProfile;
     use crate::types::safe_arithmetic::ArithmeticError;
     use crate::types::transaction::{Transaction, TransactionInput, TransactionOutput};
     use crate::types::transaction_safe::TransactionSafe;
@@ -70,7 +71,7 @@ mod overflow_attack_tests {
         // Safe validation catches this
         let get_output = |_: &[u8; 32], _: u32| Some(TransactionOutput::new(1000, vec![]));
 
-        assert!(!tx.validate_safe(&get_output));
+        assert!(!tx.validate_safe(NetworkProfile::Regtest, &get_output));
     }
 
     #[test]

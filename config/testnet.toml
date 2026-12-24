@@ -34,7 +34,7 @@ connection_timeout = 20
 reconnect_interval = 30
 status_broadcast_interval = 60
 trusted_peers = []
-min_outbound_connections = 3
+min_outbound_connections = 8
 
 [network.peer_diversity]
 enabled = true
@@ -94,6 +94,9 @@ bind_address = "127.0.0.1"
 port = 8332
 cors_allowed_origins = []
 rate_limit = 300
+# Without authentication every local process and every reverse proxy on this machine can use the
+# admin endpoints (shutdown, config, wallet). Never forward /api/ as a whole: allow single
+# read-only paths, as deployment/nginx/nginx_testnet_config.conf does.
 enable_auth = false
 api_keys = []
 enable_docs = true

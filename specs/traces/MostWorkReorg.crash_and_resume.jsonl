@@ -1,0 +1,11 @@
+{"state":{"stored":0,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
+{"action":"ReceiveBlock","state":{"stored":1,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
+{"action":"ReceiveBlock","state":{"stored":2,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
+{"action":"ReceiveBlock","state":{"stored":3,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
+{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":1,"tipB":0,"unfinished":true,"up":true}}
+{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":true}}
+{"action":"Crash","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":false}}
+{"action":"Restart","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":true}}
+{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":1,"unfinished":true,"up":true}}
+{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":2,"unfinished":true,"up":true}}
+{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":3,"unfinished":false,"up":true}}

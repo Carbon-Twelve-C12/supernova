@@ -22,6 +22,7 @@
 #![cfg_attr(test, allow(clippy::panic))]
 
 pub mod api;
+pub mod block_acceptance;
 pub mod blockchain;
 pub mod config;
 pub mod environmental;
@@ -35,6 +36,7 @@ pub mod recovery;
 pub mod shutdown;
 // pub mod rpc; // TODO: Implement
 pub mod storage;
+mod sync_tracker;
 // pub mod wallet; // TODO: Implement
 pub mod metrics;
 // pub mod utils; // TODO: Implement

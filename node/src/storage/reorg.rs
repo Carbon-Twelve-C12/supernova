@@ -98,6 +98,21 @@ pub enum ReorgOp {
     AbortForTest,
 }
 
+impl ReorgOp {
+    /// Approximate memory this operation takes.
+    fn size(&self) -> usize {
+        let data = match self {
+            Self::PutBlock(_, bytes) => bytes.len(),
+            Self::PutUtxo(key, value) | Self::PutMeta(key, value) => {
+                key.len().saturating_add(value.len())
+            }
+            Self::DelUtxo(key) | Self::DelMeta(key) => key.len(),
+            _ => 0,
+        };
+        data.saturating_add(std::mem::size_of::<Self>())
+    }
+}
+
 /// An ordered set of tree mutations applied atomically by
 /// `BlockchainDB::apply_reorg_atomically`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -147,6 +162,11 @@ impl ReorgChangeSet {
     /// Stage a height->hash index removal (encodes the height big-endian).
     pub fn del_height_index(&mut self, height: u64) {
         self.ops.push(ReorgOp::DelHeightIndex(height.to_be_bytes()));
+    }
+
+    /// Approximate memory the staged ops from index `start` on take.
+    pub fn size_from(&self, start: usize) -> usize {
+        self.ops.iter().skip(start).map(ReorgOp::size).sum()
     }
 
     /// Number of staged ops.

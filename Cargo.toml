@@ -67,3 +67,7 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Without this, a test that opens a few wallets takes up to a minute on a busy machine.
+[profile.dev.package.argon2]
+opt-level = 3

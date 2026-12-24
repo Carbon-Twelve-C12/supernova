@@ -14,6 +14,11 @@ use crate::api::types::environmental::{
 };
 use supernova_core::environmental::score_validation::EnvironmentalScoreValidator;
 
+/// Longest history an operator can ask for (ten years).
+const MAX_RETENTION_DAYS: u64 = 3650;
+/// Most energy readings kept in memory.
+const MAX_ENERGY_HISTORY: usize = 10_000;
+
 /// Internal settings for environmental monitoring with extended fields
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EnvironmentalSettingsInternal {
@@ -253,6 +258,10 @@ impl EnvironmentalMonitor {
                 power: current_power_watts,
             };
 
+            // One entry is added per call, so cap the number as well as the age.
+            if energy_history.len() >= MAX_ENERGY_HISTORY {
+                energy_history.remove(0);
+            }
             energy_history.push(history_entry);
 
             // Trim history based on retention settings
@@ -263,12 +272,14 @@ impl EnvironmentalMonitor {
                     EnvironmentalError::InvalidSetting("Settings lock poisoned".to_string())
                 })?
                 .data_retention_days
-                * 86400;
+                .saturating_mul(86400);
             let current_timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            energy_history.retain(|entry| current_timestamp - entry.timestamp < retention_seconds);
+            energy_history.retain(|entry| {
+                current_timestamp.saturating_sub(entry.timestamp) < retention_seconds
+            });
         }
 
         // Return the API type
@@ -486,6 +497,11 @@ impl EnvironmentalMonitor {
         &self,
         new_settings: EnvironmentalSettings,
     ) -> Result<EnvironmentalSettings, EnvironmentalError> {
+        if !(1..=MAX_RETENTION_DAYS).contains(&new_settings.data_retention_days) {
+            return Err(EnvironmentalError::InvalidSetting(format!(
+                "data_retention_days must be between 1 and {MAX_RETENTION_DAYS}"
+            )));
+        }
         let mut internal_settings = self.settings.write().map_err(|_| {
             EnvironmentalError::InvalidSetting("Settings lock poisoned".to_string())
         })?;
