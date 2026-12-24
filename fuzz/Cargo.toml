@@ -32,7 +32,8 @@ path = "targets/header_mmr_and_capabilities.rs"
 
 [dependencies]
 supernova-core = { path = "../supernova-core", features = ["lightning"] }
-afl = "0.15"
+# Same version as `cargo-afl` in .github/workflows/fuzz.yml: upstream releases the two together.
+afl = "0.19.2"
 bincode = "1"
 arbitrary = { version = "1", features = ["derive"] }
 

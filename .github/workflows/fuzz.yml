@@ -1,6 +1,6 @@
 name: Fuzz (AFL++)
 
-# Phase 3 C2: nightly fuzzing of the five consensus-adjacent entry points.
+# Phase 3 C2: nightly fuzzing of the six consensus-adjacent entry points.
 #
 # Every fuzz target runs for FUZZ_DURATION (default 30 min). Crashes are
 # archived as workflow artifacts for triage; any non-empty `crashes/` dir
@@ -26,6 +26,9 @@ env:
   CARGO_TERM_COLOR: always
   FUZZ_DURATION: ${{ github.event.inputs.duration_seconds || '1800' }}
 
+permissions:
+  contents: read
+
 jobs:
   fuzz:
     name: fuzz ${{ matrix.target }}
@@ -40,14 +43,17 @@ jobs:
           - fuzz_consensus
           - fuzz_quantum_crypto
           - fuzz_p2p_messages
+          - fuzz_header_mmr_and_capabilities
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -60,8 +66,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y afl++ llvm
 
+      # Same version as the `afl` crate in fuzz/Cargo.toml: upstream releases the two together.
       - name: Install cargo-afl
-        run: cargo install --locked cargo-afl
+        run: cargo install --locked cargo-afl@0.19.2
 
       - name: Configure kernel for AFL
         run: |
@@ -81,9 +88,11 @@ jobs:
             fuzz_consensus)           echo "dir=corpus/consensus"           >> "$GITHUB_OUTPUT" ;;
             fuzz_quantum_crypto)      echo "dir=corpus/quantum_crypto"      >> "$GITHUB_OUTPUT" ;;
             fuzz_p2p_messages)        echo "dir=corpus/p2p_messages"        >> "$GITHUB_OUTPUT" ;;
+            fuzz_header_mmr_and_capabilities) echo "dir=corpus/header_mmr_and_capabilities" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Run fuzzer (${{ env.FUZZ_DURATION }}s)
+        id: run
         working-directory: fuzz
         env:
           AFL_SKIP_CPUFREQ: '1'
@@ -96,22 +105,36 @@ jobs:
               -i ${{ steps.corpus.outputs.dir }} \
               -o findings/${{ matrix.target }} \
               -- target/release/${{ matrix.target }} \
-            || true
+            || true # `timeout` ends every full run with an error; the next step checks the result
 
-      - name: Check for crashes
+      - name: Check the result
         id: check
         working-directory: fuzz
         run: |
+          # The fuzzer stops at the first crash, possibly after a few executions. Count crashes
+          # first, so that such a run is reported as a crash and not as a run that never started.
           crash_count=$(find findings/${{ matrix.target }} -path '*/crashes/id:*' 2>/dev/null | wc -l | tr -d ' ')
           echo "crashes=${crash_count}" >> "$GITHUB_OUTPUT"
-          echo "Found ${crash_count} crash(es)."
+          execs=$(awk -F: '/^execs_done/ { print $2 + 0 }' \
+            findings/${{ matrix.target }}/default/fuzzer_stats 2>/dev/null || true)
+          echo "Executions: ${execs:-0}, crashes: ${crash_count}"
+          if [ "$crash_count" -eq 0 ] && [ "${execs:-0}" -lt 1000 ]; then
+            echo "::error ::the fuzzer did not run"
+            exit 1
+          fi
+
+      # AFL++ puts colons into file names, and upload-artifact refuses those.
+      - name: Pack findings
+        if: always() && steps.run.outcome != 'skipped'
+        working-directory: fuzz
+        run: tar -czf findings-${{ matrix.target }}.tar.gz findings/${{ matrix.target }}
 
       - name: Upload findings
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-findings-${{ matrix.target }}
-          path: fuzz/findings/${{ matrix.target }}
+          path: fuzz/findings-${{ matrix.target }}.tar.gz
           retention-days: 30
 
       - name: Fail on crash

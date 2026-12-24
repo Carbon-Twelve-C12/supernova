@@ -19,21 +19,26 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-    - name: Rust cache
-      uses: Swatinem/rust-cache@v2
-    - name: Install cargo-nextest
-      uses: taiki-e/install-action@v2
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
       with:
-        tool: nextest
+        toolchain: stable
+    - name: Rust cache
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      with:
+        tool: nextest@0.9.154
     - name: Run tests
       run: cargo nextest run --workspace --no-fail-fast --status-level slow
 
@@ -44,13 +49,14 @@ jobs:
     # until a single dedicated `cargo fmt --all` pass is landed.
     continue-on-error: true
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
       with:
+        toolchain: stable
         components: rustfmt
     - name: Rust cache
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
     - name: Check formatting
       run: cargo fmt --all -- --check
 
@@ -58,9 +64,9 @@ jobs:
     name: Formal Verification (everystate)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install everystate
-      run: npm install -g everystate
+      run: npm install -g everystate@0.4.1
     - name: Verify TLA+ specs, broken mutations, and conformance traces
       run: ./scripts/verify-specs.sh --json
 
@@ -73,17 +79,18 @@ jobs:
         # Only build for native architecture for now
         target: [x86_64-unknown-linux-gnu]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
       with:
+        toolchain: stable
         target: ${{ matrix.target }}
     - name: Rust cache
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
     - name: Build
       run: cargo build --workspace --release --target ${{ matrix.target }}
     - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: rust-binaries-${{ matrix.target }}
         path: target/${{ matrix.target }}/release/ 

@@ -1,0 +1,51 @@
+name: Verify release tag
+
+# Shared gate for every workflow that publishes something under a version tag
+# (release.yml and docker-image.yml). It succeeds only if the workflow runs on a version tag
+# with a GPG or SSH signature that GitHub shows as "Verified". Any other outcome, including
+# an API error, is a failure. docs/RELEASE_PROCESS.md explains what "Verified" requires.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Require a signed version tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the tag signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          pattern='^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'
+          [[ "$GITHUB_REF" =~ $pattern ]] \
+            || fail "Releases are built from a version tag only, not from ${GITHUB_REF}"
+
+          api="repos/${GITHUB_REPOSITORY}/git"
+          ref="$(gh api "${api}/ref/tags/${GITHUB_REF_NAME}" --jq '.object.type + " " + .object.sha')" \
+            || fail "Could not read the tag ${GITHUB_REF_NAME} from GitHub"
+          read -r type tag_object <<< "$ref"
+          [ "$type" = tag ] \
+            || fail "${GITHUB_REF_NAME} is not a signed tag. Create it with 'git tag -s'."
+
+          tag="$(gh api "${api}/tags/${tag_object}" \
+            --jq '[.verification.verified, .verification.reason, .object.sha, .tag] | map(tostring) | join(" ")')" \
+            || fail "Could not read the signature of ${GITHUB_REF_NAME} from GitHub"
+          read -r verified reason commit name <<< "$tag"
+          [ "$verified" = true ] \
+            || fail "GitHub cannot verify the signature of ${GITHUB_REF_NAME} (reason: ${reason}). See docs/RELEASE_PROCESS.md, 'Set up tag signing'."
+
+          # A valid signature must be for this version and this commit, not one that was
+          # copied from another tag.
+          [ "$name" = "$GITHUB_REF_NAME" ] \
+            || fail "${GITHUB_REF_NAME} points to the signed tag ${name}"
+          [ "$GITHUB_SHA" = "$commit" ] || [ "$GITHUB_SHA" = "$tag_object" ] \
+            || fail "${GITHUB_REF_NAME} was signed for ${commit}, but this run builds ${GITHUB_SHA}"
+
+          echo "${GITHUB_REF_NAME} is signed, and GitHub verified the signature."

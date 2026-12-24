@@ -48,17 +48,20 @@ on:
       - 'node/src/metrics/**'
       - 'mcp/tests/**'
 
+permissions:
+  contents: read
+
 jobs:
   everystate:
     name: Model-Check Specs & Trace Conformance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install everystate
-        run: npm install -g everystate
+        run: npm install -g everystate@0.4.1
       - name: Run all TLA+ specs, mutation proofs, and trace conformance checks
         run: ./scripts/verify-specs.sh
 

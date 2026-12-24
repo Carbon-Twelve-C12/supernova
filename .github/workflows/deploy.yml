@@ -23,6 +23,9 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: carbon-twelve-c12/supernova
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     name: Build and Push Docker Image
@@ -33,15 +36,15 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -49,7 +52,7 @@ jobs:
 
       - name: Extract metadata for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -60,7 +63,7 @@ jobs:
             type=sha,format=short
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -79,24 +82,30 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup kubectl
-        uses: azure/setup-kubectl@v3
+        uses: azure/setup-kubectl@901a10e89ea615cf61f57ac05cecdf23e7de06d8 # v3
         with:
           version: 'v1.25.0'
 
       - name: Set Kubernetes context
-        uses: azure/k8s-set-context@v3
+        uses: azure/k8s-set-context@38d6bc72e5877b8eb640e995218d42b8fedf1a47 # v3
         with:
           method: kubeconfig
           kubeconfig: ${{ secrets.KUBE_CONFIG }}
           context: ${{ secrets.KUBE_CONTEXT }}
 
       - name: Update image tag in deployment
+        env:
+          DEPLOY_ENV: ${{ github.event.inputs.environment || 'staging' }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
-          DEPLOY_ENV="${{ github.event.inputs.environment || 'staging' }}"
-          TAG="${{ github.ref_type == 'tag' && github.ref_name || github.sha }}"
+          # The tag ends up in a sed expression and a manifest applied with cluster credentials.
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Unexpected characters in tag"
+            exit 1
+          fi
           
           # Update the image tag in the deployment files
           sed -i "s|image: supernova:latest|image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$TAG|g" kubernetes/supernova-deployment.yaml
@@ -130,7 +139,7 @@ jobs:
       
       - name: Notify Slack success (if configured)
         if: ${{ needs.build-and-push.result == 'success' && (github.event.inputs.skip_kubernetes == 'true' || needs.deploy-to-kubernetes.result == 'success') && env.SLACK_WEBHOOK_URL != '' }}
-        uses: slackapi/slack-github-action@v1.23.0
+        uses: slackapi/slack-github-action@fcfb566f8b0aab22203f066d80ca1d7e4b5d05b3 # v1.27.1
         with:
           payload: |
             {
@@ -141,7 +150,7 @@ jobs:
       
       - name: Notify Slack failure (if configured)
         if: ${{ (needs.build-and-push.result != 'success' || (github.event.inputs.skip_kubernetes != 'true' && needs.deploy-to-kubernetes.result != 'success')) && env.SLACK_WEBHOOK_URL != '' }}
-        uses: slackapi/slack-github-action@v1.23.0
+        uses: slackapi/slack-github-action@fcfb566f8b0aab22203f066d80ca1d7e4b5d05b3 # v1.27.1
         with:
           payload: |
             {

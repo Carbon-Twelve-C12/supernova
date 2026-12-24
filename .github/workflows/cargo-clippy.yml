@@ -18,6 +18,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   clippy:
     name: Clippy Analysis
@@ -28,18 +31,19 @@ jobs:
       actions: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: clippy
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install clippy-sarif
-        run: cargo install clippy-sarif sarif-fmt
+        run: cargo install --locked clippy-sarif@0.8.0 sarif-fmt@0.8.0
 
       - name: Enforce ADR-0009 panic-free production lints
         shell: bash
@@ -61,7 +65,7 @@ jobs:
         
       - name: Upload analysis results to GitHub
         if: always() && hashFiles('clippy-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
         with:
           sarif_file: clippy-results.sarif
           wait-for-processing: true 

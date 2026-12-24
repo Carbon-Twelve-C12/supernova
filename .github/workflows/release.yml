@@ -3,23 +3,23 @@ name: Release
 # Triggered when a version tag is pushed. Produces signed binary archives,
 # a CycloneDX SBOM, a cosign-signed SHA256SUMS, and a draft GitHub Release.
 #
+# The jobs that compile code (and so run third-party build scripts) can neither sign nor
+# publish. Only `sign` can request a signing identity, and only `release` can write to the
+# repository; neither runs code from the source tree.
+#
 # Signing is keyless via Sigstore (OIDC federation from GitHub Actions).
-# Verification procedure and the GPG-signed tag policy are documented in
+# Verification procedure and the signed tag policy are documented in
 # docs/RELEASE_PROCESS.md.
 
 on:
   push:
     tags:
       - 'v*'
+  # A manual run must be started on the release tag itself ("Use workflow from: Tags").
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag (e.g. v1.0.0-RC5). Must already exist in the repo.'
-        required: true
 
 permissions:
-  contents: write   # create the GitHub Release
-  id-token: write   # cosign keyless OIDC
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,21 +34,26 @@ env:
     -C strip=symbols
 
 jobs:
+  tag:
+    name: Check release tag
+    uses: ./.github/workflows/verify-release-tag.yml
+
   sbom:
     name: Generate CycloneDX SBOM
+    needs: tag
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
       - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx@0.5.10
 
       - name: Generate workspace SBOM
         run: |
@@ -70,7 +75,7 @@ jobs:
           echo "Generated supernova-sbom.json ($(wc -c < supernova-sbom.json) bytes)"
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: supernova-sbom.json
@@ -98,19 +103,19 @@ jobs:
             cross: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
 
       - name: Install cross (Linux aarch64 only)
         if: matrix.cross == true
-        run: cargo install --locked cross
+        run: cargo install --locked cross@0.2.5
 
       - name: Build release binaries
         run: |
@@ -124,12 +129,10 @@ jobs:
           fi
 
       - name: Package archive
-        id: package
         shell: bash
         run: |
           set -euo pipefail
-          TAG_INPUT="${{ inputs.tag }}"
-          VERSION="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          VERSION="${GITHUB_REF_NAME}"
           TARGET="${{ matrix.target }}"
           STAGE="supernova-${VERSION}-${TARGET}"
           mkdir -p "$STAGE"
@@ -171,40 +174,26 @@ jobs:
             COPYFILE_DISABLE=1 tar --uid 0 --gid 0 -cf - "$STAGE" | gzip -n -9 > "${STAGE}.tar.gz"
           fi
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
-          echo "archive=${STAGE}.tar.gz" >> "$GITHUB_OUTPUT"
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      - name: Sign archive (cosign keyless)
-        env:
-          COSIGN_YES: 'true'
-        run: |
-          cosign sign-blob \
-            --output-signature "${{ steps.package.outputs.archive }}.sig" \
-            --output-certificate "${{ steps.package.outputs.archive }}.pem" \
-            "${{ steps.package.outputs.archive }}"
 
       - name: Upload target artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: supernova-${{ matrix.target }}
           path: |
             supernova-*-${{ matrix.target }}.tar.gz
             supernova-*-${{ matrix.target }}.tar.gz.sha256
-            supernova-*-${{ matrix.target }}.tar.gz.sig
-            supernova-*-${{ matrix.target }}.tar.gz.pem
+          if-no-files-found: error
           retention-days: 90
 
-  release:
-    name: Publish draft GitHub Release
+  sign:
+    name: Sign artifacts
     needs: [build, sbom]
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write # cosign keyless OIDC
     steps:
-      - uses: actions/checkout@v4
-
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -216,86 +205,104 @@ jobs:
           find artifacts -type f \
             \( -name '*.tar.gz' \
             -o -name '*.sha256' \
-            -o -name '*.sig' \
-            -o -name '*.pem' \
             -o -name 'supernova-sbom.json' \) \
             -exec cp -v {} release/ \;
           (cd release && sha256sum *.tar.gz supernova-sbom.json | LC_ALL=C sort > SHA256SUMS)
           cat release/SHA256SUMS
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
-      - name: Sign SHA256SUMS (cosign keyless)
+      - name: Sign archives and SHA256SUMS (cosign keyless)
         env:
           COSIGN_YES: 'true'
         run: |
-          cosign sign-blob \
-            --output-signature release/SHA256SUMS.sig \
-            --output-certificate release/SHA256SUMS.pem \
-            release/SHA256SUMS
+          set -euo pipefail
+          for file in release/*.tar.gz release/SHA256SUMS; do
+            cosign sign-blob \
+              --output-signature "${file}.sig" \
+              --output-certificate "${file}.pem" \
+              "$file"
+          done
 
       - name: Verify signatures (self-check)
-        env:
-          REPO: ${{ github.repository }}
         run: |
-          cosign verify-blob \
-            --certificate release/SHA256SUMS.pem \
-            --signature release/SHA256SUMS.sig \
-            --certificate-identity-regexp "https://github.com/${REPO}/\.github/workflows/release\.yml@.*" \
-            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-            release/SHA256SUMS
+          set -euo pipefail
+          for file in release/*.tar.gz release/SHA256SUMS; do
+            cosign verify-blob \
+              --certificate "${file}.pem" \
+              --signature "${file}.sig" \
+              --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+              "$file"
+          done
 
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          TAG_INPUT="${{ inputs.tag }}"
-          echo "version=${TAG_INPUT:-${GITHUB_REF_NAME}}" >> "$GITHUB_OUTPUT"
+      - name: Upload signed release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    name: Publish draft GitHub Release
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release
+    steps:
+      - name: Download the signed release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
 
       - name: Create draft GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ steps.tag.outputs.version }}
-          tag_name: ${{ steps.tag.outputs.version }}
-          draft: true
-          generate_release_notes: true
-          files: release/*
-          body: |
-            ## Supernova ${{ steps.tag.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # `tag` has checked that the name holds only letters, digits, dots and one hyphen.
+          sed -e "s|@TAG@|${GITHUB_REF_NAME}|g" -e "s|@REPO@|${GITHUB_REPOSITORY}|g" > notes.md <<'EOF'
+          ## Supernova @TAG@
 
-            **This release is a draft.** A maintainer must publish it after
-            visually verifying the artifact list and the signed checksum file.
+          **This release is a draft.** A maintainer must publish it after
+          visually verifying the artifact list and the signed checksum file.
 
-            ### Verifying an archive
+          ### Verifying an archive
 
-            ```bash
-            # 1. Verify the cosign signature on the aggregate checksum file
-            cosign verify-blob \
-              --certificate SHA256SUMS.pem \
-              --signature  SHA256SUMS.sig \
-              --certificate-identity-regexp "https://github.com/${{ github.repository }}/\.github/workflows/release\.yml@.*" \
-              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-              SHA256SUMS
+          ```bash
+          # 1. Verify the cosign signature on the aggregate checksum file
+          cosign verify-blob \
+            --certificate SHA256SUMS.pem \
+            --signature  SHA256SUMS.sig \
+            --certificate-identity "https://github.com/@REPO@/.github/workflows/release.yml@refs/tags/@TAG@" \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            SHA256SUMS
 
-            # 2. Verify your downloaded archives against SHA256SUMS
-            sha256sum -c --ignore-missing SHA256SUMS
+          # 2. Verify your downloaded archives against SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
 
-            # 3. (Optional) Verify an individual archive directly
-            cosign verify-blob \
-              --certificate supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz.pem \
-              --signature  supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz.sig \
-              --certificate-identity-regexp "https://github.com/${{ github.repository }}/\.github/workflows/release\.yml@.*" \
-              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-              supernova-${{ steps.tag.outputs.version }}-<target>.tar.gz
-            ```
+          # 3. (Optional) Verify an individual archive directly
+          cosign verify-blob \
+            --certificate supernova-@TAG@-<target>.tar.gz.pem \
+            --signature  supernova-@TAG@-<target>.tar.gz.sig \
+            --certificate-identity "https://github.com/@REPO@/.github/workflows/release.yml@refs/tags/@TAG@" \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            supernova-@TAG@-<target>.tar.gz
+          ```
 
-            ### Artifacts
+          ### Artifacts
 
-            - `supernova-<version>-<target>.tar.gz` — release archive per platform
-            - `*.sha256` / `SHA256SUMS` — checksums
-            - `*.sig` / `*.pem` — cosign keyless signatures
-            - `supernova-sbom.json` — CycloneDX SBOM of the workspace
+          - `supernova-<version>-<target>.tar.gz` — release archive per platform
+          - `*.sha256` / `SHA256SUMS` — checksums
+          - `*.sig` / `*.pem` — cosign keyless signatures
+          - `supernova-sbom.json` — CycloneDX SBOM of the workspace
 
-            Full verification procedure, including GPG tag signature checking,
-            is in [`docs/RELEASE_PROCESS.md`](https://github.com/${{ github.repository }}/blob/main/docs/RELEASE_PROCESS.md).
+          Full verification procedure, including tag signature checking,
+          is in [`docs/RELEASE_PROCESS.md`](https://github.com/@REPO@/blob/main/docs/RELEASE_PROCESS.md).
+          EOF
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes
