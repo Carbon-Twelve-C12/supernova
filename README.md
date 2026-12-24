@@ -5,7 +5,7 @@
 <div align="center">
   <a href="https://supernovanetwork.xyz/"><img src="https://img.shields.io/badge/website-supernovanetwork.xyz-0ea5e9" alt="Website" /></a>
   <a href="https://supernovanetwork.xyz/explorer"><img src="https://img.shields.io/badge/explorer-live%20testnet-10b981" alt="Explorer" /></a>
-  <a href="https://github.com/Carbon-Twelve-C12/supernova/releases"><img src="https://img.shields.io/badge/release-v1.0.0--RC7-22c55e" alt="Release Candidate" /></a>
+  <a href="https://github.com/Carbon-Twelve-C12/supernova/releases"><img src="https://img.shields.io/github/v/release/Carbon-Twelve-C12/supernova?include_prereleases&color=22c55e&label=release" alt="Latest Release" /></a>
   <a href="https://discord.gg/4pyVBSGuk"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2" alt="Discord" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
   <br/>
@@ -24,7 +24,7 @@ Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain
 | **Hard Supply Cap** | `42,000,000 SNV` (`1 SNV = 100,000,000` atomic units) |
 | **Initial Block Subsidy** | `50 SNV` per block |
 | **Halving Interval** | Every `420,000` blocks (~2 years at `150s` target block time) |
-| **Difficulty Retarget** | Deterministic 512-bit integer arithmetic every `2,016` blocks (4× clamp, BIP-113 MTP, BIP-94 time-warp guard) |
+| **Difficulty Retarget** | Deterministic 512-bit integer arithmetic every `2,016` blocks (4× clamp, BIP-113 MTP, BIP-54 & BIP-94 time-warp guards) |
 | **Coinbase Maturity** | `100` blocks |
 | **Premine / VC / Foundation / Tax** | **0% premine, 0% investor allocation, 0% foundation reserve, 0% mandatory protocol coinbase tax** — 100% of block rewards go directly to miners |
 | **Stewardship** | Open-source, no foundation or corporate entity; consensus rules are enforced strictly by independent full nodes |
@@ -85,7 +85,7 @@ cargo build --release --locked \
   -p supernova-node --bin supernova-node \
   -p supernova-cli --bin supernova-cli \
   -p miner --bin supernova-miner \
-  -p wallet --bin wallet \
+  -p wallet --bin supernova-wallet \
   -p quantum_validation --bin quantum_validation
 
 # Run live NIST FIPS 203/204/205 cryptographic self-check
@@ -94,7 +94,7 @@ cargo build --release --locked \
 
 ### 2. Run a Full Node & Query with `supernova-cli`
 ```bash
-# Start a node (see docs/RUNNING_A_NODE.md for systemd + TLS + API key setup)
+# Start a node (see docs/NODE_OPERATOR_GUIDE.md for systemd + TLS + API key setup)
 ./target/release/supernova-node --config config/node.toml
 
 # Query an authenticated node via Bearer API key
@@ -109,20 +109,20 @@ export SUPERNOVA_API_KEY="<your-api-key>"
 export SUPERNOVA_WALLET_PASSPHRASE="<strong-passphrase>"
 
 # Initialize a new 24-word BIP39 PQ HD wallet (Argon2id 64 MiB + AES-256-GCM)
-./target/release/wallet --network mainnet init
+./target/release/supernova-wallet --network mainnet init
 
 # Derive a zero-lattice v2 SLH-DSA-256s Cold Vault or a v3 Timelocked Recovery Vault
-./target/release/wallet --network mainnet new-address --scheme slhdsa256s --label cold-storage
-./target/release/wallet --network mainnet create-vault --delay-blocks 576 --label main-vault
+./target/release/supernova-wallet --network mainnet new-address --scheme slhdsa256s --label cold-storage
+./target/release/supernova-wallet --network mainnet create-vault --delay-blocks 576 --label main-vault
 
 # Decode any Bech32m address or raw script_pubkey offline
-./target/release/wallet decode <nova1-or-tnova1-address>
+./target/release/supernova-wallet decode <nova1-or-tnova1-address>
 ```
 
 ### 4. Reproducible Release Builds
 ```bash
 # Build deterministic, stripped release archive + SHA256SUMS + release-manifest.json
-./scripts/build-reproducible-release.sh --version v1.0.0-RC7 --out dist/release
+./scripts/build-reproducible-release.sh --version v1.0.0-RC12 --out dist/release
 ```
 
 ---
@@ -148,7 +148,7 @@ supernova/
 
 ## Documentation & Community
 
-- **Node Operator Guide:** [docs/RUNNING_A_NODE.md](docs/RUNNING_A_NODE.md)
+- **Node Operator Guide:** [docs/NODE_OPERATOR_GUIDE.md](docs/NODE_OPERATOR_GUIDE.md)
 - **Verifiable Green Mining & REC/GO Guide:** [docs/ENVIRONMENTAL_FEATURES.md](docs/ENVIRONMENTAL_FEATURES.md)
 - **Exchange & Custody Docker Kit:** [deployments/exchange-kit/README.md](deployments/exchange-kit/README.md)
 - **Security Policy & Responsible Disclosure:** [SECURITY.md](SECURITY.md)
