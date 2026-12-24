@@ -844,7 +844,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
           .boolean()
           .optional()
           .default(true)
-          .describe('Enable Hybrid X25519 + ML-KEM-1024 (NIST Level 5) P2P encryption'),
+          .describe('Enable the hybrid X25519 + ML-KEM-1024 (NIST Level 5) handshake between peers. P2P traffic is encrypted with Noise XX (X25519) in v1.0'),
         maxPeers: z.number().int().min(4).max(512).optional().default(64),
       },
       outputSchema: GeneratedConfigOutputSchema.shape,

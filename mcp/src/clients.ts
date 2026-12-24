@@ -14,6 +14,7 @@ const BLOCKED_HOSTS = new Set([
   '0.0.0.0',
   '::',
   'fd00:ec2::254',
+  'fd20:ce::254',
   'metadata.google.internal',
   'metadata.goog',
   'metadata',
@@ -48,6 +49,18 @@ export const ALLOWED_READONLY_RPC_METHODS = new Set([
   'getnetworkstats',
 ]);
 
+/**
+ * The IPv4 address inside an IPv4-mapped (`::ffff:a.b.c.d`), IPv4-translated (`::ffff:0:a.b.c.d`),
+ * IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::a.b.c.d`) address. `URL` has already
+ * rewritten the host to its shortest hexadecimal form.
+ */
+function embeddedIpv4(host: string): string | undefined {
+  const groups = /^(?:::ffff:0:|::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!groups) return undefined;
+  const [high, low] = [parseInt(groups[1], 16), parseInt(groups[2], 16)];
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
+}
+
 export function assertSafeHttpUrl(rawUrl: string, label: string): URL {
   let parsed: URL;
   try {
@@ -64,26 +77,20 @@ export function assertSafeHttpUrl(rawUrl: string, label: string): URL {
     throw new Error(`${label} URL must not embed credentials/userinfo`);
   }
 
-  const rawHost = parsed.hostname.toLowerCase();
+  // `metadata.google.internal.` and `metadata.google.internal` are the same host.
+  const rawHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   const host =
     rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
 
   // Block IPv4/IPv6 cloud metadata, unspecified, link-local (fe80::/10, 169.254.0.0/16),
-  // AWS IPv6 metadata (fd00:ec2::254), and IPv4-mapped IPv6 equivalents (::ffff:a9fe:*, ::ffff:169.254.*).
+  // AWS and Google IPv6 metadata (fd00:ec2::254, fd20:ce::254), and IPv6 addresses that carry a
+  // blocked IPv4 address.
   const isIpv6LinkLocal = /^fe[89ab][0-9a-f]:/.test(host);
-  const isIpv4MappedBlocked =
-    host.startsWith('::ffff:169.254.') ||
-    host.startsWith('::ffff:a9fe:') ||
-    host === '::ffff:0.0.0.0' ||
-    host === '::ffff:0:0' ||
-    host.startsWith('::ffff:100.100.100.200') ||
-    host === '::ffff:6464:64c8';
+  const addresses = [host, embeddedIpv4(host)];
 
   if (
-    BLOCKED_HOSTS.has(host) ||
-    host.startsWith('169.254.') ||
     isIpv6LinkLocal ||
-    isIpv4MappedBlocked
+    addresses.some((a) => a !== undefined && (BLOCKED_HOSTS.has(a) || a.startsWith('169.254.')))
   ) {
     throw new Error(`${label} URL targets a blocked link-local/metadata address`);
   }

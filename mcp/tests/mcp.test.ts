@@ -18,6 +18,7 @@ import {
   generateMinerConfig,
   generateNodeConfig,
   inspectLocalHardware,
+  isPrivateHost,
   readFormalVerificationStatus,
 } from '../src/ops.js';
 import { createSupernovaMcpServer } from '../src/server.js';
@@ -97,6 +98,7 @@ describe('Security guards & config generators', () => {
     assert.throws(() => assertSafeHttpUrl('http://169.254.169.254/latest/meta-data', 'test'), /blocked/);
     assert.throws(() => assertSafeHttpUrl('http://[::ffff:169.254.169.254]/latest/meta-data', 'test'), /blocked/);
     assert.throws(() => assertSafeHttpUrl('http://[fd00:ec2::254]/latest/meta-data', 'test'), /blocked/);
+    assert.throws(() => assertSafeHttpUrl('http://[fd20:ce::254]/computeMetadata/v1/', 'test'), /blocked/);
     assert.throws(() => assertSafeHttpUrl('http://[fe80::1]/', 'test'), /blocked/);
     assert.throws(() => assertSafeHttpUrl('http://user:pass@127.0.0.1:8332', 'test'), /credentials\/userinfo/);
 
@@ -105,6 +107,90 @@ describe('Security guards & config generators', () => {
       () => client.call('sendtoaddress', ['nova1...', 1]),
       /blocked by supernova-mcp read-only security policy/
     );
+  });
+
+  it('blocks metadata hosts in every spelling that reaches the same machine', () => {
+    const blocked = [
+      // Trailing dots name the DNS root and resolve to the same host.
+      'metadata.google.internal.',
+      'metadata.google.internal...',
+      'METADATA.google.internal.',
+      'metadata.goog.',
+      'metadata.',
+      'instance-data.',
+      '169.254.169.254.',
+      '169.254.169.254..',
+      // Hexadecimal, octal, decimal and short IPv4 forms.
+      '0xa9.0xfe.0xa9.0xfe',
+      '0xa9fea9fe',
+      '0251.0376.0251.0376',
+      '2852039166',
+      '169.254.43518',
+      '100.100.25800',
+      '0',
+      // IPv6 forms that carry an IPv4 address.
+      '[::ffff:169.254.169.254]',
+      '[::ffff:a9fe:a9fe]',
+      '[::ffff:0:169.254.169.254]',
+      '[::169.254.169.254]',
+      '[::a9fe:a9fe]',
+      '[0:0:0:0:0:0:a9fe:a9fe]',
+      '[64:ff9b::169.254.169.254]',
+      '[::100.100.100.200]',
+      '[::ffff:100.100.100.200]',
+      '[::ffff:0.0.0.0]',
+      '[::]',
+    ];
+    for (const host of blocked) {
+      assert.throws(() => assertSafeHttpUrl(`http://${host}/latest/meta-data`, 'test'), /blocked/, host);
+      assert.throws(() => new SupernovaRpcClient(`http://${host}/`), /blocked/, host);
+    }
+
+    const allowed = [
+      '127.0.0.1:8332',
+      'localhost:8332',
+      '[::1]:8332',
+      '[2001:db8::a9fe:a9fe]:8332',
+      '[::ffff:10.0.0.5]:8332',
+      '100.100.100.201:8332',
+      'node.example.org.',
+      'metadata.example.org',
+    ];
+    for (const host of allowed) {
+      assert.doesNotThrow(() => assertSafeHttpUrl(`http://${host}/`, 'test'), host);
+    }
+  });
+
+  it('accepts only real host names as private hosts', () => {
+    for (const host of ['node', 'node-1', 'node.lan', 'node.internal', '10.0.0.5', '192.168.1.9', '[fd12::1]']) {
+      assert.equal(isPrivateHost(host), true, host);
+    }
+    for (const host of ['supernova_node', '_', 'a_b', '_dmarc', 'evil_host.example.org', 'rpc.example.org', '203.0.113.7']) {
+      assert.equal(isPrivateHost(host), false, host);
+    }
+    const payoutAddress = 'nova1' + 'q'.repeat(55);
+    assert.throws(() =>
+      generateMinerConfig({ network: 'mainnet', payoutAddress, nodeRpcUrl: 'http://supernova_node:8332' })
+    );
+    assert.throws(
+      () =>
+        generateMinerConfig({
+          network: 'mainnet',
+          payoutAddress,
+          nodeRpcUrl: 'http://metadata.google.internal.',
+        }),
+      /blocked/
+    );
+  });
+
+  it('keeps the API key out of the miner command line', () => {
+    const miner = generateMinerConfig({ network: 'mainnet', payoutAddress: 'nova1' + 'q'.repeat(55), threads: 4 });
+    assert.doesNotMatch(miner.launchCommand, /api-key|SUPERNOVA_API_KEY/);
+    assert.match(miner.securityNotes.join(' '), /export SUPERNOVA_API_KEY/);
+
+    // The miner must read the key from the environment for this to work.
+    const source = fs.readFileSync(path.resolve(process.cwd(), '../miner/src/main.rs'), 'utf8');
+    assert.match(source, /env = "SUPERNOVA_API_KEY"[^\]]*\)\]\s*api_key:/);
   });
 
   it('validates mainnet/testnet addresses and generates clean TOML configs', () => {
@@ -148,6 +234,32 @@ describe('Security guards & config generators', () => {
     const hw = inspectLocalHardware();
     assert.ok(hw.logicalCores >= 1);
     assert.ok(hw.recommendedMiningThreads >= 1);
+  });
+
+  it('generates a node config that cannot start with a publicly known API key', () => {
+    // The node refuses any key that contains one of these markers (node/src/api/server.rs).
+    const source = fs.readFileSync(path.resolve(process.cwd(), '../node/src/api/server.rs'), 'utf8');
+    const list = /PLACEHOLDER_KEY_MARKERS: &\[&str\] = &\[([^\]]*)\]/.exec(source);
+    assert.ok(list);
+    const markers = [...list[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    for (const network of ['mainnet', 'testnet'] as const) {
+      const key = /api_keys = \["([^"]*)"\]/.exec(generateNodeConfig({ network }).toml)?.[1].toLowerCase();
+      assert.ok(key && markers.some((marker) => key.includes(marker)), `node would accept "${key}"`);
+    }
+  });
+
+  it('never sends the API key in the clear to a public host', () => {
+    const payoutAddress = 'nova1' + 'q'.repeat(55);
+    const generate = (nodeRpcUrl: string) =>
+      generateMinerConfig({ network: 'mainnet', payoutAddress, nodeRpcUrl });
+    for (const url of ['http://rpc.attacker.example:8332', 'http://203.0.113.7:8332', 'http://[2001:db8::1]:8332']) {
+      assert.throws(() => generate(url), /https/, url);
+    }
+    for (const url of ['http://127.0.0.1:8332', 'http://localhost:8332', 'http://10.0.0.5:8332', 'http://192.168.1.9:8332', 'https://rpc.example.org']) {
+      assert.ok(generate(url).launchCommand.includes(url), url);
+    }
+    assert.match(generate('https://rpc.example.org').securityNotes.join(' '), /API key/);
+    assert.doesNotMatch(generate('http://127.0.0.1:8332').securityNotes.join(' '), /API key is sent/);
   });
 
   it('reads Supernova formal verification registry cleanly', () => {

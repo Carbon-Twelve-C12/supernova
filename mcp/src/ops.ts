@@ -171,7 +171,8 @@ export function generateNodeConfig(input: NodeConfigInput): GeneratedConfigBundl
     `bind_address = "${rpcBind}"`,
     `port = ${rpcPort}`,
     `enable_auth = true`,
-    `api_keys = ["SET_32_BYTE_HEX_API_KEY_BEFORE_START"]`,
+    `# The node refuses to start until this is replaced with the output of: openssl rand -hex 32`,
+    `api_keys = ["REPLACE_WITH_OUTPUT_OF_OPENSSL_RAND_HEX_32"]`,
     `enable_docs = ${!isMainnet}`,
     `max_json_payload_size = 36`,
     ``,
@@ -191,7 +192,7 @@ export function generateNodeConfig(input: NodeConfigInput): GeneratedConfigBundl
     rpcBind === '127.0.0.1' || rpcBind === '::1'
       ? 'RPC is bound strictly to localhost (recommended).'
       : `WARNING: RPC is bound to ${rpcBind}. Place behind a firewall/VPN and require a strong Bearer API key.`,
-    'Replace SET_32_BYTE_HEX_API_KEY_BEFORE_START in [api].api_keys with `openssl rand -hex 32` before starting.',
+    'Replace the placeholder in [api].api_keys with the output of `openssl rand -hex 32`. The node refuses to start with the placeholder.',
     'Verify the release binary SHA-256 against docs/REPRODUCIBLE_BUILDS.md before starting mainnet.',
     'Do not store cold SLH-DSA recovery keys on an internet-connected node.',
   ];
@@ -211,6 +212,18 @@ export interface MinerConfigInput {
   threads?: number;
   voluntaryGreenRecEnabled?: boolean;
   regionCode?: string;
+}
+
+/** Hosts on the operator's own network: private address ranges and names without public DNS. */
+export function isPrivateHost(host: string): boolean {
+  return (
+    /^10\.\d+\.\d+\.\d+$/.test(host) ||
+    /^192\.168\.\d+\.\d+$/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host) ||
+    /^\[f[cd][0-9a-f]{2}:/.test(host) ||
+    /^[a-z0-9-]*[a-z-][a-z0-9-]*$/.test(host) ||
+    /\.(local|internal|lan|home\.arpa)$/.test(host)
+  );
 }
 
 export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBundle {
@@ -239,6 +252,10 @@ export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBun
   const nodeRpcUrl = parsedRpcUrl.origin;
   if (!/^https?:\/\/[A-Za-z0-9.\-:\[\]]+$/.test(nodeRpcUrl)) {
     throw new Error('nodeRpcUrl contains disallowed characters');
+  }
+  const isLoopback = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(parsedRpcUrl.hostname);
+  if (parsedRpcUrl.protocol === 'http:' && !isLoopback && !isPrivateHost(parsedRpcUrl.hostname)) {
+    throw new Error('nodeRpcUrl must use https:// for a public host: the miner sends its API key to it');
   }
 
   const hw = inspectLocalHardware();
@@ -270,15 +287,20 @@ export function generateMinerConfig(input: MinerConfigInput): GeneratedConfigBun
   const launchCommand = [
     `./target/release/supernova-miner \\`,
     `  --rpc-url '${nodeRpcUrl}' \\`,
-    `  --api-key "$SUPERNOVA_API_KEY" \\`,
     `  --address '${payoutAddress}' \\`,
     `  --threads ${threads}`,
   ].join('\n');
 
   const securityNotes = [
+    'Put the node API key in the environment first: `export SUPERNOVA_API_KEY=...`. The miner reads it from there. Do not pass it with --api-key: other users of the machine can read command lines.',
     'Miner only needs your public Bech32m payout address — never place wallet seeds or private keys on a mining rig.',
     '100% of block subsidy (50 SNV initial, halving every 420,000 blocks) + tx fees go directly to your coinbase address (0% protocol tax).',
     'Coinbase outputs mature after 100 confirmations (verified by MonetarySupplyConservation.tla).',
+    ...(isLoopback
+      ? []
+      : [
+          `WARNING: your node API key is sent to ${nodeRpcUrl}. That host can then use every RPC of the node the key belongs to. Continue only if you operate it.`,
+        ]),
   ];
 
   return {
