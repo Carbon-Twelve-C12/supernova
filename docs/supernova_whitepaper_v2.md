@@ -14,7 +14,7 @@ Modern digital stores of value face a converging, dual-horizon cryptographic cri
 
 **Supernova (`SNV`)** is a pure-Rust, Bitcoin-style **UTXO Proof-of-Work Layer-1 blockchain** engineered from genesis for multi-decade cryptographic conservatism, mathematical verifiability, and verifiable carbon-negative operation without distorting monetary issuance. Supernova integrates:
 
-1. **Finalized Pure-Rust NIST Post-Quantum Cryptography (FIPS 202 / 203 / 204 / 205):** `SHA3-512` Proof-of-Work, `ML-DSA-65` (`v0`) and `ML-DSA-87` (`v1`, NIST Level 5, module rank $k=8$) transaction signatures, **zero-lattice `SLH-DSA-SHAKE-256s` hash-only Cold Vaults (`v2`)**, deterministic 24-word BIP39 post-quantum HD wallets, and **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** P2P transport encryption over `libp2p 0.57`.
+1. **Finalized Pure-Rust NIST Post-Quantum Cryptography (FIPS 202 / 203 / 204 / 205):** `SHA3-512` Proof-of-Work, `ML-DSA-65` (`v0`) and `ML-DSA-87` (`v1`, NIST Level 5, module rank $k=8$) transaction signatures, **zero-lattice `SLH-DSA-SHAKE-256s` hash-only Cold Vaults (`v2`)**, deterministic 24-word BIP39 post-quantum HD wallets, and a **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** handshake between P2P peers over `libp2p 0.57`. In `v1.0` the P2P traffic itself is encrypted with Noise XX (X25519); encryption with the hybrid session keys is planned for `v1.1` (see §4.3).
 2. **SegWit Witness Separation & Crypto-Agile Output Descriptors (`v0`–`v15`):** Distinct `txid`/`wtxid`, a 4:1 witness weight discount (`MAX_BLOCK_WEIGHT = 16,000,000 WU`), BIP-141-style coinbase witness commitments, and >97% per-transaction archival witness pruning (`prune_witnesses()`), achieving **13.7–18.4 sustained L1 TPS** (2.0×–2.6× Bitcoin L1) while keeping full validation runnable on consumer hardware.
 3. **Native `v3` Timelocked Recovery Vaults (`OP_VAULT`-Style Anti-Coercion & AI-Agent-Safe Custody):** Opt-in UTXO vaults pairing consensus-enforced timelocked `ML-DSA` hot spends with **0-block-delay offline `SLH-DSA-SHAKE-256s` emergency recovery sweeps** — protecting against hot-key theft, physical coercion, and compromised autonomous AI agents without weakening base UTXO finality.
 4. **Trustless 1-Click BTC → SNV Atomic Swaps & Post-Quantum Lightning:** A non-custodial SHA-256 HTLC Liquidity Router enabling Bitcoin holders to migrate directly into post-quantum `v2`/`v3` vaults with zero bridge custodians, alongside sub-second (`< 500 ms`) post-quantum Lightning payment channels (`10,000–100,000+ TPS`).
@@ -37,7 +37,7 @@ On November 30, 2026, Anthropic published four Lean 4 machine-verified lattice m
 
 Nevertheless, for a multi-decade store of value, **CIRG Statement #1 establishes three critical engineering principles** that Supernova implements directly:
 1. **Migrate decisively off classical ECC/RSA**, which remain exponentially easier to break via Shor's algorithm.
-2. **Maximize module rank $k$ and use hybrid encryption:** Supernova uses **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** for P2P transport and recommends **`v1` `ML-DSA-87` (NIST Level 5, $k=8$)** for standard store-of-value receives.
+2. **Maximize module rank $k$ and use hybrid encryption:** Supernova uses **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** for the P2P peer handshake (and, from `v1.1`, for encrypting the traffic; see §4.3) and recommends **`v1` `ML-DSA-87` (NIST Level 5, $k=8$)** for standard store-of-value receives.
 3. **Eliminate single-assumption cryptographic risk via zero-lattice vaults & crypto-agility:** Supernova is the only post-quantum PoW L1 that natively ships **NIST FIPS 205 `SLH-DSA-SHAKE-256s` hash-only Cold Vaults (`v2`)** and **`v3` Timelocked Recovery Vaults** backed by offline `SLH-DSA` recovery keys — relying *strictly* on SHAKE-256/Keccak with **zero lattice assumptions** — alongside `v4`–`v15` witness slots for future soft-fork algorithm upgrades.
 
 ### 1.3 Immutability vs. Forkless Runtime Governance
@@ -89,7 +89,7 @@ Rather than adopting cryptanalytically young algebraic hashes (e.g., Poseidon2 o
 ### 3.2 Deterministic Integer Retargeting & Fork Choice
 - **Difficulty Retargeting:** Every `2,016` blocks (~3.5 days), target difficulty adjusts via **pure integer `U512` arithmetic** (zero floating-point drift across CPU architectures) clamped within `[0.25x, 4.0x]` per epoch.
 - **Timestamp Validation:** Every block timestamp must strictly exceed the **Median-Time-Past (MTP)** of the preceding 11 blocks and remain within the maximum future drift bound, neutralizing time-warp attacks.
-- **Fork Choice & Atomic Reorgs:** Competing valid branches resolve deterministically by **heaviest cumulative `U256` chainwork** with bounded atomic reorg depth, formally proved in [`specs/ConsensusForkChoice.tla`](../specs/ConsensusForkChoice.tla) (`HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP`).
+- **Fork Choice & Atomic Reorgs:** Competing valid branches resolve deterministically by **heaviest cumulative `U256` chainwork** however far back they split; with equal work, the branch that was active first stays. Reorganizations are crash-safe. [`specs/MostWorkReorg.tla`](../specs/MostWorkReorg.tla) checks this in a bounded model (`MostWorkWins`, `NeverSettlesOnLessWork`, `NoInvalidBlockActive`), and [`specs/ConsensusForkChoice.tla`](../specs/ConsensusForkChoice.tla) checks the difficulty and timestamp bounds (`DifficultyWithinBounds`, `TimestampsMonotonicMTP`).
 
 ### 3.3 SegWit Witness Separation, 4:1 Weight Accounting & Archival Pruning
 Raw post-quantum signatures are 50×–465× larger than classical Schnorr signatures. Supernova separates transaction authorization data into a dedicated witness structure (`supernova-core/src/types/{transaction,block,weight}.rs`):
@@ -123,11 +123,15 @@ Every `TransactionOutput::pub_key_script` uses an explicit, consensus-enforced 1
 ### 4.2 Deterministic 24-Word BIP39 Post-Quantum HD Wallets
 Pure-Rust `fips204` (`KeyGen_internal`) and `fips205` (`slh_keygen_internal`) enable **fully deterministic hierarchical key derivation** from a single standard 24-word BIP39 mnemonic (`wallet/src/quantum_wallet/keystore.rs`), cleanly deriving isolated key trees for `ML-DSA-65`, `ML-DSA-87`, and `SLH-DSA-SHAKE-256s` with Bech32m checksummed addresses (`nova1...` on mainnet, `tnova1...` on testnet). All secret key buffers implement `ZeroizeOnDrop` with redacted `Debug` output.
 
-### 4.3 Hybrid `X25519 + ML-KEM-1024` P2P Transport (`libp2p 0.57`)
-To defeat "Harvest Now, Decrypt Later" surveillance while following CIRG Statement #1's hybrid + maximum-rank guidance, Supernova layers `HybridPqSession` (protocol v2, [`supernova-core/src/network/quantum_p2p.rs`](../supernova-core/src/network/quantum_p2p.rs)) atop `libp2p 0.57`:
+### 4.3 Hybrid `X25519 + ML-KEM-1024` P2P Handshake (`libp2p 0.57`)
+> **Status:** in `v1.0` peers perform the handshake below to authenticate each other, but traffic is encrypted by libp2p's Noise XX transport (classical X25519) only. Encrypting the stream with the hybrid session keys is planned for `v1.1`; until then, recorded traffic is not protected against a future quantum computer.
+
+To prepare for encryption that defeats "Harvest Now, Decrypt Later" surveillance, and following CIRG Statement #1's hybrid + maximum-rank guidance, Supernova `v1.0` already runs the `HybridPqSession` handshake (protocol v2, [`supernova-core/src/network/quantum_p2p.rs`](../supernova-core/src/network/quantum_p2p.rs)) atop `libp2p 0.57`:
 1. Both peers authenticate ephemeral `X25519` public keys and a **NIST FIPS 203 `ML-KEM-1024` (NIST Level 5, $k=4$; 1,568 B ek / 1,568 B ct)** key exchange using their long-term `ML-DSA-87` node identities.
-2. Both classical (`X25519`) and post-quantum (`ML-KEM-1024`) shared secrets are bound with the full signed handshake transcript via domain-separated `SHA3-512` (`"supernova-p2p-hybrid-x25519-mlkem1024-v2"`), preserving confidentiality so long as *either* primitive holds.
-3. Directional `ChaCha20-Poly1305` AEAD session keys with strictly monotonic 64-bit sequence counters reject replay, reflection, and tampering, reinforced by ASN/IP-subnet peer diversity caps and commit-reveal mempool MEV protection.
+2. Both classical (`X25519`) and post-quantum (`ML-KEM-1024`) shared secrets are bound with the full signed handshake transcript via domain-separated `SHA3-512` (`"supernova-p2p-hybrid-x25519-mlkem1024-v2"`), so that the session keys stay secret as long as *either* primitive holds.
+3. The session has directional `ChaCha20-Poly1305` AEAD keys with strictly monotonic 64-bit sequence counters that reject replay, reflection, and tampering. From `v1.1` the P2P traffic will be encrypted with them.
+
+ASN/IP-subnet peer diversity caps and commit-reveal mempool MEV protection are separate mechanisms and do not depend on this session.
 
 ---
 
@@ -189,6 +193,7 @@ Supernova catalogs **85 state machines** across core consensus, cryptography, Li
 
 | Formal Specification | Key Safety / Liveness Invariants Proved | Mutation Catch & Trace |
 |---|---|---|
+| `MostWorkReorg.tla` | `MostWorkWins`, `NeverSettlesOnLessWork`, `NoInvalidBlockActive`, `OneBranchActive` | `Broken.cfg`, `NoReturn.cfg` (exit 12) + `.jsonl` trace |
 | `ConsensusForkChoice.tla` | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` | `Broken.cfg` (exit 12) + `.jsonl` trace |
 | `MonetarySupplyConservation.tla` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` | `Broken.cfg` (exit 12) + `.jsonl` trace |
 | `RecoveryVault.tla` | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` | `Broken.cfg` (exit 12) + `.jsonl` trace |
@@ -230,7 +235,7 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 | **L1 Standard Finality** | **15 min** (6 conf) · **60 min** (24 conf) | ~60 min (6 conf) | ~12.8 min | ~12.8 s | Minutes (longer if reversible) | Probabilistic PoW |
 | **Post-Quantum Signatures** | **FIPS 204 ML-DSA + FIPS 205 SLH-DSA** | None (ECDSA/Schnorr) | None (ECDSA/BLS) | None (Ed25519) | FIPS 204 ML-DSA (lattice only) | Cheetah EC (Shor vulnerable) |
 | **Zero-Lattice Cold Vault** | **Yes (`v2`/`v3` SLH-DSA-256s)** | No | No | No | No | No (v1) |
-| **P2P Transport** | **Hybrid X25519 + ML-KEM-1024 (L5)** | Classical BIP324 | Classical | Classical | ML-KEM P2P | Classical libp2p |
+| **P2P Transport** | **Noise XX (X25519) + PQ peer handshake** (ML-KEM-1024 traffic encryption planned for `v1.1`) | Classical BIP324 | Classical | Classical | ML-KEM P2P | Classical libp2p |
 | **Upgrade Governance** | **Bitcoin-style forks (zero sudo)** | Bitcoin-style | Social PoS | Cluster upgrades | Substrate forkless Wasm | Bitcoin-style forks |
 | **Home Full-Node Viable?** | **Yes (commodity 8-core PC, 8 GB RAM)** | Yes | Mid-range PC | No (256–512 GB RAM) | Mid-range / GPU | High-RAM / GPU |
 | **Formal Verification** | **40/40 `everystate` TLA+ checks** | Partial | Partial | Audits | Audits | STARK math |

@@ -1,5 +1,9 @@
 # Runbook: Database Corruption Recovery
 
+> **Not implemented:** the `supernova-cli backup`, `repair` and `db` commands shown on this page do
+> not exist. To back up, restore or rebuild a node, follow
+> [Backup and Restore](../BACKUP_RESTORE.md).
+
 ## Alert
 `UTXOSetCorruption` or `DatabaseCapacityCritical`
 

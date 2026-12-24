@@ -4,7 +4,7 @@ This document describes the Admin API endpoints provided by the supernova blockc
 
 ## Endpoints
 
-All admin API endpoints are prefixed with `/api/v1/admin`.
+All admin API endpoints are prefixed with `/api/v1/admin`, except the node configuration, which is at `/api/v1/node/config`.
 
 ## Authentication
 
@@ -85,7 +85,7 @@ Get detailed node status information.
 }
 ```
 
-### GET /api/v1/admin/config
+### GET /api/v1/node/config
 
 Get the node configuration.
 
@@ -182,9 +182,10 @@ Get the node configuration.
 }
 ```
 
-### PUT /api/v1/admin/config
+### PUT /api/v1/node/config
 
-Update the node configuration.
+Update the node configuration. Requests that change `node`, `storage`, `api`, `testnet` or
+`backup.backup_dir` are refused: edit the configuration file and restart the node instead.
 
 **Request Body:**
 ```json
@@ -808,7 +809,7 @@ curl -X GET "https://node.supernova.io/api/v1/admin/status" \
 
 #### Update Configuration
 ```bash
-curl -X PUT "https://node.supernova.io/api/v1/admin/config" \
+curl -X PUT "https://node.supernova.io/api/v1/node/config" \
   -H "Authorization: Bearer ADMIN_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{

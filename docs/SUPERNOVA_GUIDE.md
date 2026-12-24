@@ -157,7 +157,7 @@ sudo usermod -aG docker $USER
 2. **Get Supernova Docker Image**
 
 ```bash
-docker pull supernovachain/node:latest
+docker pull ghcr.io/carbon-twelve-c12/supernova:latest
 ```
 
 3. **Create Configuration Directory**
@@ -181,7 +181,7 @@ docker run -d --name supernova-node \
   -v ~/supernova/config:/app/config \
   -v ~/supernova/data:/app/data \
   -v ~/supernova/backups:/app/backups \
-  supernovachain/node:latest
+  ghcr.io/carbon-twelve-c12/supernova:latest
 ```
 
 ## Node Configuration
@@ -383,10 +383,12 @@ cargo build --release -p miner --bin supernova-miner
 
 3. **Start Solo Mining Against Your Node RPC**
 
+The miner reads the node API key from the environment. Do not pass it with `--api-key`: other users of the machine can read the arguments of a running program.
+
 ```bash
+export SUPERNOVA_API_KEY=<your-node-api-key>
 ./target/release/supernova-miner \
   --rpc-url http://127.0.0.1:8332 \
-  --api-key "$SUPERNOVA_API_KEY" \
   --address nova1... \
   --threads 8
 ```
@@ -426,56 +428,54 @@ Verified green miners may receive fee discounts on the network.
 
 ### Creating a Wallet
 
-1. **Generate a New Wallet**
-
 ```bash
-./target/release/wallet create --output ~/.supernova/wallet.dat
+./target/release/supernova-wallet --network mainnet init
 ```
 
-2. **Set a Strong Password**
+`init` prints a 24-word recovery phrase and stores the wallet, encrypted with your passphrase, in
+`~/.supernova/pq-wallet`. Set the passphrase with `SUPERNOVA_WALLET_PASSPHRASE` rather than on the
+command line, where other users of the machine can read it.
 
-When prompted, enter a strong password to encrypt your wallet.
-
-3. **Backup Your Wallet**
-
-```bash
-cp ~/.supernova/wallet.dat ~/.supernova/backups/wallet-$(date +%Y%m%d).dat
-```
+Write the 24 words down on paper and keep them offline. Anyone who has them can spend your funds.
+`supernova-wallet show-recovery-phrase` prints them again.
 
 ### Securing Your Wallet
 
-Implement these security practices:
-
-1. **Encrypt Your Wallet**
+1. **Back up the encrypted wallet directory**
 
 ```bash
-./target/release/wallet encrypt ~/.supernova/wallet.dat
+./target/release/supernova-wallet backup --output ~/wallet-backup-$(date +%Y%m%d)
 ```
 
-2. **Create a Paper Backup**
+2. **Restore from the recovery phrase**
 
 ```bash
-./target/release/wallet paper-backup ~/.supernova/wallet.dat
+# Asks for the words, then finds every address that holds coins on your node
+./target/release/supernova-wallet --wallet-dir ~/restored-wallet restore --scan
 ```
 
-3. **Use Hardware Security (Optional)**
+3. **Restore a v3 Recovery Vault**
+
+The 24 words are not enough for a vault. You also need the three numbers that `create-vault`
+prints, so write them down with the words:
 
 ```bash
-./target/release/wallet hardware-setup --ledger
+./target/release/supernova-wallet restore-vault \
+  --hot-index <n> --recovery-index <n> --delay-blocks <n>
 ```
+
+Try a restore with a small amount before you rely on it. There is no hardware wallet support.
 
 ### Quantum-Resistant Addresses
-
-Generate and use quantum-resistant addresses:
 
 1. **Generate Address**
 
 ```bash
-# Generate with Dilithium (default)
-./target/release/wallet new-address --type quantum
+# ML-DSA-87 (default)
+./target/release/supernova-wallet new-address
 
-# Generate with specific algorithm
-./target/release/wallet new-address --type quantum --algorithm sphincs
+# SLH-DSA-256s, for cold storage
+./target/release/supernova-wallet new-address --scheme slhdsa256s
 ```
 
 2. **List Addresses**
@@ -514,7 +514,8 @@ Send `SNV` on the Supernova network using post-quantum NIST ML-DSA / SLH-DSA sig
 # Spend via hot ML-DSA-87 key after timelock matures
 ./target/release/supernova-wallet spend-vault --vault nova1... --to nova1...
 
-# Emergency 0-delay sweep via offline SLH-DSA-256s key
+# Emergency 0-delay sweep via the SLH-DSA-256s recovery key. This wallet keeps the recovery key
+# in the same directory as the hot key, so it does not protect against theft of the wallet itself
 ./target/release/supernova-wallet recovery-sweep --vault nova1... --to nova1...
 ```
 
@@ -668,18 +669,18 @@ git log HEAD..origin/main --oneline
 2. **Backup Data**
 
 ```bash
-# Backup blockchain data
+# Stop the node first: a copy of a running database can be unusable
 rsync -av ~/.supernova/data/ ~/backups/supernova-data-$(date +%Y%m%d)/
 
 # Backup wallet
-cp ~/.supernova/wallet.dat ~/backups/wallet-$(date +%Y%m%d).dat
+./target/release/supernova-wallet backup --output ~/backups/wallet-$(date +%Y%m%d)
 ```
 
-3. **Verify Database Integrity**
+3. **Check the Database**
 
-```bash
-./target/release/node --verify-db
-```
+The node has no verification command. It refuses to start when the stored chain tip is damaged;
+other damage shows up as read errors in the log. If you see either, restore from a backup or sync again
+from an empty data directory.
 
 ### Common Issues and Solutions
 
@@ -692,9 +693,9 @@ sudo journalctl -u supernova -n 100
 
 2. **Sync Issues**
 
-Try resetting peers:
+Check that the node has peers, and add one if it has none:
 ```bash
-./target/release/node --reset-peers
+curl -s -H "Authorization: Bearer $SUPERNOVA_API_KEY" http://127.0.0.1:8332/api/v1/network/peers
 ```
 
 3. **Performance Problems**
@@ -709,7 +710,7 @@ cache_size = 2147483648  # Increase to 2 GB
 
 Verify reward address:
 ```bash
-./target/release/wallet validate-address <YOUR_REWARD_ADDRESS>
+./target/release/supernova-wallet decode <YOUR_REWARD_ADDRESS>
 ```
 
 ## Appendix: API Reference
@@ -724,13 +725,15 @@ Verify reward address:
 ### Wallet API
 
 - **Balance**: `GET /api/v1/wallet/balance`
-- **New Address**: `POST /api/v1/wallet/address`
-- **Send Transaction**: `POST /api/v1/wallet/send`
+- **New Address**: JSON-RPC `getnewaddress`
+- **Send Transaction**: JSON-RPC `sendtoaddress`
 
 ### Mining API
 
 - **Mining Status**: `GET /api/v1/mining/status`
-- **Submit Work**: `POST /api/v1/mining/submit`
+- **Submit Work**: `POST /api/v1/mining/submit`. `"accepted": true` means the block is now part of
+  the active chain. A block the node already has, or one on a weaker branch, gets
+  `"accepted": false` with the reason `duplicate-or-inconclusive`
 - **Environmental Report**: `POST /api/v1/mining/environmental`
 
 ### Lightning API

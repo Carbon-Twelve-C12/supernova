@@ -129,14 +129,27 @@ Default policy (`AuthRateLimiterConfig` in
 | `block_duration_secs` | `3600` | …the offending IP is blocked for one hour. |
 | `max_attempts_per_minute` | `10` | Even below the failure threshold, an IP cannot exceed ten auth attempts per minute. |
 
-When an IP is blocked, every request — including previously-valid
-requests from that IP — returns `403 Forbidden` until the block window
-elapses. Successful authentications reset the failure counter for the
-source IP.
+Only a wrong key counts as a failed attempt; a request without a key gets
+`401` and is not counted. While an address is blocked, requests with a
+wrong key get `429 Too Many Requests`. Requests with a **correct** key are
+still answered, so that strangers behind the same proxy or NAT cannot lock
+out key holders. A correct key does not lift the block.
 
-This layer sits **before** the global request rate limiter, so it
-protects the keyed path even when the global limit has not been
-reached.
+### Behind a reverse proxy
+
+Limits and blocks are per client address. Behind a proxy, every connection
+comes from the proxy, so the node reads the client's address from the
+`X-Real-IP` header — but only if the proxy is on loopback or listed in
+`api.trusted_proxies`:
+
+```toml
+[api]
+trusted_proxies = ["172.18.0.0/16"]   # e.g. the Docker network of the proxy
+```
+
+The proxy must set the header itself (`proxy_set_header X-Real-IP
+$remote_addr;` in nginx). `X-Forwarded-For` is ignored. Without this
+setting, all clients of a proxy in another container share one limit.
 
 ---
 
@@ -151,7 +164,7 @@ paths.
 | Method + path | Effect |
 |---|---|
 | `GET /api/v1/node/config` | Dump runtime config (may include partial secrets redacted) |
-| `PUT /api/v1/node/config` | Mutate runtime config |
+| `PUT /api/v1/node/config` | Mutate runtime config. Changes to `node`, `storage`, `api`, `testnet` and `backup.backup_dir` are refused; edit the file and restart |
 | `POST /api/v1/node/restart` | Restart the node process |
 | `POST /api/v1/node/shutdown` | Terminate the node process |
 | `GET /api/v1/node/logs` | Retrieve recent structured logs |
@@ -188,6 +201,7 @@ server {
     # Public read-only subset — no auth required.
     location ~ ^/api/v1/blockchain/(info|height)$ {
         proxy_pass http://127.0.0.1:8080;
+        proxy_set_header X-Real-IP $remote_addr;
     }
 
     # Admin subset — restrict to operator CIDR.
@@ -195,11 +209,13 @@ server {
         allow 10.0.0.0/8;
         deny all;
         proxy_pass http://127.0.0.1:8080;
+        proxy_set_header X-Real-IP $remote_addr;
     }
 
     # Everything else — authenticated clients only.
     location /api/v1/ {
         proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_pass http://127.0.0.1:8080;
     }
 }

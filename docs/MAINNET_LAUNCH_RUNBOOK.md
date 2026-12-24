@@ -12,7 +12,7 @@ This runbook captures the end-to-end operational sequence for launching **Supern
 
 Confirm every gate passes before locking the mainnet genesis block:
 
-- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`43/43` checks across 14 TLA+ models, 15 broken mutations, 14 conformance traces).
+- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`47/47` checks across 15 TLA+ models, 17 broken mutations, 15 conformance traces).
 - [ ] **End-to-End Verification Gate:** Fresh-node height-0 IBD sync, multi-address PQ consolidation, `v2`/`v3` vault flows, and `./deployments/exchange-kit/verify-exchange-integration.sh` all pass end-to-end.
 - [ ] **CI Green:** `Test Suite`, `Cargo Clippy Analysis`, `Docker Image CI`, `Supply Chain Security`, and `Trivy Dockerfile Misconfig Scan` are green on `main`.
 - [ ] **Fair-Launch Consensus Constants:**
@@ -20,6 +20,8 @@ Confirm every gate passes before locking the mainnet genesis block:
   - `TREASURY_PERCENTAGE == 0.0` in `node/src/mining/coinbase.rs`
   - Finalized pure-Rust NIST FIPS 203 (`fips203`), FIPS 204 (`fips204`), and FIPS 205 (`fips205`) validated via `quantum_validation` (zero legacy `pqcrypto-dilithium`/`kyber`/`sphincsplus` crates)
   - `COINBASE_MATURITY == 100` enforced on mainnet
+- [ ] **Release Signing:** the maintainer who will tag `v1.0.0` has completed [Set up tag signing](RELEASE_PROCESS.md#set-up-tag-signing) (`git tag -s` works, and the public GPG or SSH signing key is on their GitHub account). `release.yml` and `docker-image.yml` refuse a version tag that GitHub does not show as "Verified", so an unsigned `v1.0.0` tag produces no binaries and no image.
+- [ ] **Release Dry Run:** a signed release-candidate tag (`v1.0.0-RC<n>`) has gone through [the dry run](RELEASE_PROCESS.md#dry-run) with the same key and computer: "Verified" badge on GitHub, both workflows green, draft release complete, image accepted by `cosign verify`.
 - [ ] **Multi-Node Staging Soak:** `./scripts/mainnet-soak-test.sh` passes cleanly across all 3 nodes (liveness, chain info, restart WAL/DB recovery).
 
 ---
@@ -43,7 +45,13 @@ Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until
    - `MAINNET_GENESIS_NONCE`
    - `MAINNET_GENESIS_MERKLE_ROOT`
    - `MAINNET_GENESIS_HASH`
-4. Verify full workspace test pass (including `test_mainnet_chain_ids_use_hardcoded_mainnet_genesis` and `test_for_network_isolates_mainnet_and_testnet`), commit, and tag `v1.0.0`.
+4. Verify full workspace test pass (including `test_mainnet_chain_ids_use_hardcoded_mainnet_genesis` and `test_for_network_isolates_mainnet_and_testnet`), and commit. Then create the **signed** tag, with the key that passed the dry run:
+   ```bash
+   git tag -s v1.0.0 -m "Supernova v1.0.0"
+   git tag -v v1.0.0          # must report a good signature
+   git push origin v1.0.0
+   ```
+   Check that GitHub shows the tag as "Verified" and that `release.yml` and `docker-image.yml` pass. If the signature check fails, follow [the table of reasons](RELEASE_PROCESS.md#dry-run).
 5. Publish the signed `v1.0.0` release checksums and `MAINNET_GENESIS_HASH` publicly **before** mining block 1.
 
 ---
@@ -108,5 +116,5 @@ Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until
 ## Phase 6: Post-Launch Monitoring & Recovery
 
 - Monitor Prometheus (`127.0.0.1:9000`) for block cadence drift, peer count `< 8`, mempool saturation, and reorg depth.
-- Verify automated sled backups under `/home/supernova/backups` complete hourly and verify checksums on startup.
-- For emergency node restart: `docker compose -f docker-compose.mainnet.yml restart supernova-node` — WAL replay and UTXO snapshot recovery run automatically on boot.
+- Verify that a new `supernova_keys_*` directory (wallet and node identity) appears under `/home/supernova/backups` every hour, and copy it off the host. The blockchain is not part of these backups; see [Backup and Restore](operations/BACKUP_RESTORE.md).
+- For emergency node restart: `docker compose -f docker-compose.mainnet.yml restart supernova-node` — the database recovers its own log on boot. If it reports damaged metadata, follow [Backup and Restore](operations/BACKUP_RESTORE.md).

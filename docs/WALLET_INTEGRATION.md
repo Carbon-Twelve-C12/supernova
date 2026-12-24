@@ -70,7 +70,7 @@ The reference implementation is `Address::from_str` in the same file.
 ## 2. The keystore
 
 `wallet::quantum_wallet::Keystore` is the in-process container for keypairs.
-Each entry is a `KeyPair` holding an ML-DSA (Dilithium5) public key, secret
+Each entry is a `KeyPair` holding an ML-DSA-87 public key, secret
 key, derived address, optional label, and creation timestamp.
 
 ### Passphrase and locking
@@ -102,7 +102,7 @@ let sig = keypair.sign(message)?;
 let ok  = KeyPair::verify(&keypair.public_key, message, &sig);
 ```
 
-`sign` produces a detached Dilithium5 signature (4595 bytes). `verify` is a
+`sign` produces a detached signature, 4,627 bytes for ML-DSA-87. `verify` is a
 static method — it works against any `(public_key, message, signature)`
 triple, regardless of whether a keystore is present.
 
@@ -118,36 +118,21 @@ derivation rides on the algebraic structure of secp256k1; post-quantum
 signatures have no such structure, so the scheme here is a custom,
 Supernova-specific construction.
 
-### Two derivation paths
+### Derivation is deterministic
 
-| API | What it is | Stability |
-|---|---|---|
-| `QuantumHDDerivation::derive_child_key(index)` | Derive a 64-byte seed from master seed + index, mixing in fresh system entropy each call. | **Non-deterministic.** See below. |
-| `QuantumHDDerivation::derive_for_purpose(purpose, index)` | Derive a purpose-namespaced seed. Calls `derive_child_key` internally. | Inherits non-determinism. |
+`QuantumHDDerivation::derive_child_key(index)` and `derive_for_purpose(purpose, index)` depend only
+on the master seed and their arguments, so the 24-word recovery phrase (plus the optional BIP39
+passphrase) recreates every address. The implementation is in
+`wallet/src/quantum_wallet/hd_derivation.rs`.
 
-The implementation lives in `wallet/src/quantum_wallet/hd_derivation.rs`.
-
-### The non-determinism caveat
-
-The docstring on `derive_child_key` claims "same seed + index = same key (for
-backup/recovery)". The implementation violates that claim: step 2 of the
-derivation mixes 32 bytes of fresh `OsRng` output into the hash state on
-**every call**, so repeated derivations for the same `(seed, index)` produce
-different output.
-
-This is intentional in the current code — the comment there describes it as a
-forward-secrecy property — but it is incompatible with typical HD-wallet
-recovery workflows that expect derivation to be reproducible from a mnemonic.
-
-**What this means for integrators:**
-
-- Do not design a "recover my wallet from the seed phrase" flow on top of the
-  current `derive_child_key`. It will not reproduce the same addresses.
-- Persist every derived key to the keystore at creation time. Treat the
-  master seed as protection against root-secret exposure, **not** as the
-  single source of truth for recreating the address set.
-- A deterministic variant is tracked for a future release. Until it lands,
-  the keystore snapshot is the authoritative source for key material.
+- Every address uses one index, whatever its signature scheme. `supernova-wallet restore`
+  therefore derives all schemes at each index. `--count` sets how many indexes (default 20), and
+  `--scan` asks the node and continues until that many indexes in a row hold no coins.
+- Enter the phrase on standard input. `--mnemonic` is visible to other users of the machine.
+- A v3 vault cannot be found from the phrase alone. Write down the hot index, recovery index and
+  delay that `create-vault` prints, and use `supernova-wallet restore-vault`.
+- `supernova-wallet show-recovery-phrase` prints the phrase of an existing wallet, including the
+  wallet directory of a stopped node.
 
 ### Input validation the derivation performs
 
@@ -164,16 +149,27 @@ These are enforced in `QuantumHDDerivation::from_seed` and `derive_child_key`.
 
 ### The sighash
 
-A transaction sighash is computed as:
+Every signature in a transaction signs the same 32-byte message:
 
-```
-sighash = SHA-256(bincode::serialize(&transaction))
+```rust
+let sighash = tx.signature_hash(NetworkProfile::Testnet, &spent_outputs)?;
 ```
 
-Note: **SHA-256, not SHA3.** The rest of the protocol uses SHA3-512 for
-addresses and HD derivation, but the transaction digest is plain SHA-256. The
-serialisation is the Rust `bincode` encoding of the `Transaction` struct as
-defined in `supernova-core/src/types/transaction.rs`.
+`spent_outputs` are the outputs that the inputs spend, in input order. An offline signer needs
+their amounts and scripts, not only the transaction. If it is given a wrong amount, no node
+accepts the signature, so it can trust the fee it shows.
+
+The message is the first 32 bytes of a SHA3-512 hash made with `DomainHasher` and the tag
+`TxSighash`, over these parts. Integers are little endian.
+
+1. network id string, version (`u32`), locktime (`u32`), number of inputs (`u64`)
+2. for every input: txid, output index (`u32`), sequence (`u32`), spent amount (`u64`), spent
+   script
+3. number of outputs (`u64`), and for every output: amount (`u64`), script
+
+Signatures and witnesses are not part of it. The network id makes a signature worthless on any
+other Supernova network. Before 2026-12-23 the message was a plain SHA-256 hash of the
+transaction; nodes no longer accept such signatures.
 
 ### The signature envelope
 
@@ -183,36 +179,33 @@ After signing, the resulting detached signature is wrapped in a
 ```rust
 TransactionSignatureData {
     scheme:         SignatureSchemeType::Dilithium,
-    security_level: 5,
-    data:           signature,        // 4595 bytes for Dilithium5
+    security_level: 5,                // ML-DSA-87; 3 for ML-DSA-65
+    data:           signature,        // 4627 bytes; 3309 for ML-DSA-65
     public_key:     keypair.public_key.clone(),
 }
 ```
 
-Other supported `scheme` values are `Ed25519`, `Falcon`, `SphincsPlus`, and
-`Hybrid`. The wallet crate currently only produces `Dilithium` envelopes; the
-others are accepted by the verifier where implemented.
+The version of the output that is spent fixes the scheme and level:
+
+| Output | `scheme` | `security_level` | Signature |
+|---|---|---|---|
+| `v0` | `Dilithium` (ML-DSA-65) | 3 | 3,309 bytes |
+| `v1` | `Dilithium` (ML-DSA-87) | 5 | 4,627 bytes |
+| `v2` | `SlhDsaVault` (SLH-DSA-SHAKE-256s) | 5 | 29,792 bytes |
+| `v3` | either of the vault's two keys, in a vault witness | 5 | as for `v1` or `v2` |
+
+Nodes refuse any other scheme or key size. The other values of `SignatureSchemeType` (`Ed25519`,
+`Falcon`, `SphincsPlus`, `Hybrid`) cannot spend any output.
 
 ### Known limitations
 
-1. **Per-input signing is not wired up.** The current builder at
-   `wallet/src/quantum_wallet/transaction_builder.rs` signs the sighash with
-   the keypair of the **first** selected input and attaches a single
-   signature envelope to the whole transaction. Multi-input transactions
-   where the inputs belong to different keypairs will fail validation on a
-   real node. This is a known scope item, tracked in the transaction-builder
-   source comments.
+1. **One signature or one per input, never both.** If all inputs belong to the same key, the
+   wallet attaches a single envelope to the transaction. Otherwise each input gets its own
+   envelope in its witness (`encode_input_sig_witness`). Nodes refuse transactions with
+   signatures or witnesses that no input needs, and any non-empty `signature_script`.
 
-2. **Hybrid signature verification is a stub.** A `Hybrid` envelope passes
-   parsing but the verifier currently returns `false` unconditionally (see
-   `supernova-core/src/types/transaction.rs`, hybrid verification branch).
-   Do not ship Hybrid-mode signing against a Supernova node until that is
-   wired up.
-
-3. **Witness/script formats are not yet exposed through the wallet API.**
-   Internally the codebase distinguishes P2PKH/P2SH/P2WPKH/P2WSH-style
-   scripts, but the wallet's standard address flow commits to a pubkey hash
-   and lets the verifier derive the scheme from the signature envelope.
+2. **Only versioned outputs exist.** An output script is a 34-byte witness program: version,
+   length, and the 32-byte commitment that the address encodes. Bare 32-byte scripts are refused.
 
 ---
 
@@ -224,8 +217,7 @@ builder. An integration that needs m-of-n signing today must compose it
 out-of-band (for example, pre-aggregated signatures under a single address)
 and cannot rely on a script-level OP_CHECKMULTISIG equivalent being honoured.
 
-A native multi-signature flow is on the roadmap alongside the deterministic
-HD derivation rework. Until then, treat addresses as single-signature only.
+A native multi-signature flow is on the roadmap. Until then, treat addresses as single-signature only.
 
 ---
 

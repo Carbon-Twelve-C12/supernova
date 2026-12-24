@@ -19,7 +19,7 @@
 | **Difficulty Retarget** | Every **2,016 blocks** (integer `U512`, 4× clamp, strict 11-block MTP) | Same |
 | **Max Block Weight** | **16,000,000 WU** (SegWit 4:1 witness discount, 16 MiB max wire size) | Same |
 | **Address Format** | **Bech32m** starting with **`nova1`** (42–93 chars) | Bech32m **`tnova1`** |
-| **Default P2P Port** | TCP `8333` (`libp2p 0.57`, Hybrid `X25519 + ML-KEM-1024` Level 5) | TCP `8333` |
+| **Default P2P Port** | TCP `8333` (`libp2p 0.57`, Noise XX transport encryption, post-quantum peer authentication) | TCP `8333` |
 | **Default JSON-RPC Port** | HTTP `8332` (loopback `127.0.0.1` + Bearer token required) | HTTP `8332` |
 | **Block Explorer / Indexer** | `https://supernovanetwork.xyz/testnet/explorer` (`supernova-indexer`) | `/testnet/explorer` |
 | **Source Repositories** | `github.com/Carbon-Twelve-C12/supernova` · `supernova-indexer` · `supernova-web` | Same |
@@ -33,7 +33,7 @@
 | **Standard Spot Deposit** | **6 confirmations** | ~15 minutes | Equivalent confirmation count to Bitcoin; safe for retail/mid-size deposits |
 | **Large / Institutional Deposit** | **24 confirmations** | ~60 minutes | Equivalent 1-hour PoW security depth to Bitcoin's 6-block standard |
 | **Mining Pool Coinbase Payout** | **100 confirmations** | ~4.17 hours | Consensus-enforced coinbase maturity (`MonetarySupplyConservation.tla`) |
-| **Reorg Detection** | Track `blockhash` at every indexed height | Continuous | Core consensus caps unbounded reorgs (`ConsensusForkChoice.tla`) |
+| **Reorg Detection** | Track `blockhash` at every indexed height | Continuous | There is no maximum depth: the chain with the most work wins (`MostWorkReorg.tla`). Re-check credited deposits whenever a hash changes |
 
 ---
 
@@ -149,7 +149,7 @@ Returns `{"jsonrpc":"2.0","id":2,"result":null}` upon acceptance and immediate P
 
 Any exchange, solver, or pool reviewer can independently verify Supernova before deploying:
 ```bash
-# 1. Verify 43/43 executable everystate TLA+ formal proofs (14 models + 15 mutations + 14 traces)
+# 1. Verify 47/47 executable everystate TLA+ formal proofs (15 models + 17 mutations + 15 traces)
 ./scripts/verify-specs.sh
 
 # 2. Verify cross-language wire conformance vectors (specs/conformance_vectors.json)

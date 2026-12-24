@@ -133,7 +133,7 @@ the full command and flags):
 cosign verify-blob \
   --certificate SHA256SUMS.pem \
   --signature  SHA256SUMS.sig \
-  --certificate-identity-regexp 'https://github.com/Carbon-Twelve-C12/supernova/\.github/workflows/release\.yml@.*' \
+  --certificate-identity 'https://github.com/Carbon-Twelve-C12/supernova/.github/workflows/release.yml@refs/tags/<version>' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   SHA256SUMS
 
@@ -152,15 +152,16 @@ sudo install -m 0755 -o root -g root \
 
 ### Option B — Docker
 
-Signed multi-arch images are published to Docker Hub:
+Signed `linux/amd64` images are published to the GitHub Container Registry. Image tags have
+no `v` in front of the version:
 
 ```bash
 cosign verify \
-  --certificate-identity-regexp 'https://github.com/Carbon-Twelve-C12/supernova/\.github/workflows/docker-image\.yml@.*' \
+  --certificate-identity-regexp 'https://github.com/Carbon-Twelve-C12/supernova/\.github/workflows/docker-image\.yml@refs/tags/v.*' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  docker.io/carbon-twelve-c12/supernova:v1.0.0-RC5
+  ghcr.io/carbon-twelve-c12/supernova:1.0.0-RC5
 
-docker pull docker.io/carbon-twelve-c12/supernova:v1.0.0-RC5
+docker pull ghcr.io/carbon-twelve-c12/supernova:1.0.0-RC5
 ```
 
 See `docker/docker-compose.yml` for a ready-to-run node + monitoring
@@ -175,8 +176,8 @@ claim.
 ```bash
 git clone https://github.com/Carbon-Twelve-C12/supernova
 cd supernova
-git verify-tag v1.0.0-RC5     # requires the project's GPG key in your keyring
-cargo build --release --all-features
+git verify-tag v1.0.0-RC5     # needs the maintainer's public GPG or SSH key, see RELEASE_PROCESS.md
+cargo build --release
 ```
 
 ---
@@ -360,8 +361,9 @@ review what the scrape actually contains before enabling.
 ### Backups
 
 Automated backups are on by default (`backup.enable_automated_backups =
-true`). The full procedure — cadence, retention, verification, restore
-drill — is in [`operations/BACKUP_RESTORE.md`](operations/BACKUP_RESTORE.md).
+true`). They contain **only the wallet and the node's identity**, not the
+blockchain, which can be downloaded again. Full backups and the restore
+procedure are in [`operations/BACKUP_RESTORE.md`](operations/BACKUP_RESTORE.md).
 
 Minimum discipline:
 
@@ -396,7 +398,7 @@ Procedure:
 
 1. Read [`CHANGELOG.md`](../CHANGELOG.md) for the target version. Note
    any migration steps.
-2. Back up (`supernova-cli backup create --out /data/supernova/backups/pre-upgrade.tar`).
+2. Back up (see [Backup and Restore](operations/BACKUP_RESTORE.md)).
 3. Fetch and verify the new binary (see
    [Installing the binary](#installing-the-binary)).
 4. Stop the node: `sudo systemctl stop supernova-node`.
@@ -510,10 +512,6 @@ supernova-cli getpeerinfo             # connected peers
 supernova-cli getmempoolinfo          # mempool size, fee stats
 supernova-cli getmininginfo           # mining state (if enabled)
 supernova-cli getchaintips            # all known chain tips (fork detection)
-supernova-cli repair check            # quick integrity check
-supernova-cli repair check --level full
-supernova-cli backup create --out <path>
-supernova-cli backup verify <path>
 ```
 
 ### B. Useful environment variables
@@ -531,7 +529,7 @@ Before taking a Supernova on-call shift:
 - [ ] Paged on `supernova-alerts` channel / PagerDuty service.
 - [ ] Read every runbook in `operations/runbooks/` at least once.
 - [ ] Confirmed credentials / access for: Grafana, log aggregator, seed
-  node SSH, Docker Hub registry.
+  node SSH, GitHub Container Registry.
 - [ ] Ran `supernova-cli` against a reference mainnet or testnet node
   from your laptop successfully.
 - [ ] Know the escalation path (see each runbook's Escalation section).

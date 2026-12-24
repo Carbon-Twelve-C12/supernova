@@ -36,7 +36,7 @@ graph TD
     
     B --> G[Quantum P2P]
     G --> G1[Quantum Handshakes]
-    G --> G2[Quantum Message Encryption]
+    G --> G2[Quantum Message Encryption, planned for v1.1]
     G --> G3[Key Rotation]
     
     B --> H[Quantum Canary System]
@@ -54,7 +54,7 @@ graph TD
     style H fill:#ff9,stroke:#333,stroke-width:2px
 ```
 
-This architecture ensures that every component of Supernova is protected against quantum attacks, from the base layer blockchain to the Lightning Network, making it the world's first truly quantum-resistant blockchain ecosystem.
+This architecture is designed to protect every layer of Supernova against quantum adversaries, from the base-layer blockchain to Layer-2 channels. In `v1.0`, peers authenticate via a hybrid X25519 + ML-KEM-1024 handshake over libp2p's Noise XX transport; transport-level payload encryption using the derived hybrid session keys is scheduled for `v1.1`.
 
 ## Quantum-Resistant Implementation
 

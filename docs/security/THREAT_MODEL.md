@@ -97,8 +97,10 @@ Trust boundaries (TB):
 3. **Clock skew:** Node clocks are within ± 2 hours of median peer time;
    timestamps beyond this window are rejected (see §5.3).
 4. **libp2p Noise transport** provides authenticated encryption for P2P
-   traffic post-handshake; the handshake itself uses ML-KEM-768 for shared
-   secret establishment.
+   traffic. Its key exchange is classical (X25519), so recorded traffic is
+   not protected against a future CRQC. Peers also run a hybrid X25519 +
+   ML-KEM-1024 handshake, but in v1.0 its session keys do not encrypt the
+   traffic yet (planned for v1.1).
 5. **RNG:** `OsRng` (system CSPRNG) is unpredictable. The wallet also mixes
    with `getrandom` via `rand_core`.
 6. **Upstream cryptography:** `pqcrypto-dilithium`, `pqcrypto-sphincsplus`,
@@ -125,7 +127,7 @@ key_rotation,hash}.rs`, `quantum_validation/src/*`.
 | Secret-key exfiltration via memory disclosure | I | Process dump / core file contains key bytes | `Zeroize, ZeroizeOnDrop` on `QuantumSecretKey`, `KemKeyPair`, `QuantumSigningKey`, `KeyRotationManager`. `QuantumKeyPair` wrapper remediation tracked under Phase 1 A5 |
 | Nonce reuse / weak randomness | S | Predictable RNG produces repeated ML-DSA nonces → key recovery | ML-DSA implementation (Dilithium-round3) is deterministic; no application-level nonce generation |
 | Fault-injection on signature | T | Glitch during signing produces valid sig leaking private scalar | Out-of-scope for software layer; mitigated at deployment via ECC RAM (documented in `PERFORMANCE_TUNING.md`) |
-| Downgrade to classical-only when peer claims no PQ support | E | Negotiation-based attacker forces ECDSA-only session | No negotiation: PQ is mandatory. Peers without ML-KEM support fail handshake |
+| Downgrade to classical-only when peer claims no PQ support | E | Negotiation-based attacker forces ECDSA-only session | Signatures: no negotiation, PQ is mandatory. P2P: a peer whose hybrid handshake fails stays connected over Noise XX (X25519), which encrypts all v1.0 traffic in any case |
 
 ### 3.2 Residual / open
 
@@ -148,10 +150,10 @@ key_rotation,hash}.rs`, `quantum_validation/src/*`.
 
 | Threat | Category | Vector | Mitigation |
 |---|---|---|---|
-| 51 % hashrate attack → double spend | S / T | Adversary acquires majority hashrate | Standard PoW assumption §2.2; confirmation-depth recommendations in operator guide; weak-subjectivity checkpoints limit deep rewrites |
+| 51 % hashrate attack → double spend | S / T | Adversary acquires majority hashrate | Standard PoW assumption §2.2; confirmation-depth recommendations in operator guide. There is no maximum reorg depth ([ADR-0011](../adr/0011-pre-genesis-consensus-changes.md)); reorgs deeper than 6 blocks are logged as errors |
 | Long-range rewrite past weak-subjectivity | T | CRQC-era adversary re-mines from genesis | Checkpoints are pinned in `supernova-core/src/consensus/checkpoints.rs`; blocks below latest checkpoint are frozen |
 | Time-warp attack to lower difficulty | T | Attacker backdates block timestamps across retarget window | Median-time-past (MTP) enforcement in `validation/block.rs`; future timestamps > 2h rejected; retarget floor clamps downward adjustment |
-| Selfish mining / block withholding | T | Miner withholds blocks to orphan honest work | Fork-choice v2 (`fork_resolution.rs`): ties broken by hash proximity to difficulty target + earliest-received heuristic; prevents trivial reorg advantage |
+| Selfish mining / block withholding | T | Miner withholds blocks to orphan honest work | With equal work the first branch received stays active (`node/src/storage/persistence.rs`), so a withheld block wins only if it arrives first or is built upon. Not prevented for a miner with a large share of the hashrate |
 | Difficulty manipulation via selective timestamping | T | Colluding miners push timestamps to maximum window | Clamp in `difficulty.rs` caps single-period change; median of last N blocks, not raw |
 | Fork-resolution race → state divergence | T / D | Two valid chains arrive simultaneously | Atomic invalidation set with explicit locking (`blockchain/invalidation.rs`); recursive mark-descendants guarded by single writer |
 | Division-by-zero in difficulty math | D | Malformed header → panic | All divisions use `checked_div` / `saturating_*`; clippy gate `arithmetic_side_effects` under Phase 2 remediation |
@@ -175,10 +177,10 @@ key_rotation,hash}.rs`, `quantum_validation/src/*`.
 
 | Threat | Category | Vector | Mitigation |
 |---|---|---|---|
-| Peer impersonation | S | Attacker spoofs peer identity | libp2p identity keys; handshake authenticated via ML-KEM + signed identity claim |
+| Peer impersonation | S | Attacker spoofs peer identity | libp2p identity keys, authenticated by Noise XX; the hybrid handshake is signed with the ML-DSA-87 node identity and bound to both peer IDs |
 | Eclipse attack | T / E | Attacker monopolises victim's peer connections | Subnet / ASN / region diversity in `eclipse_prevention.rs`; anchor-peer persistence; minimum outbound diversity thresholds |
 | Sybil attack | S / D | Cheap peer creation overwhelms honest peers | Proof-of-work challenge on inbound connection (`peer_identity.rs`); per-IP / per-subnet rate limits; banscore for repeated misbehaviour |
-| MITM on handshake | I / T | Downgrade or substitute KEM pubkey | ML-KEM-768 encapsulation binds session key to peer's long-term identity key; handshake transcript signed |
+| MITM on handshake | I / T | Downgrade or substitute KEM pubkey | Noise XX authenticates both sides; in the hybrid handshake the X25519 and ML-KEM-1024 keys are part of the signed transcript |
 | Message tampering post-handshake | T | Replay or modify P2P messages | libp2p Noise transport provides AEAD with replay-safe nonces |
 | Traffic analysis | I | Adversary infers topology / balances from packet sizes | Out of scope v1; padding planned in v1.1 |
 | P2P message flood / DoS | D | Spam INV / GETDATA / block headers | Per-message-type rate limits (`network/rate_limiter.rs`); banscore increments on violation; eviction of low-score peers |
@@ -296,7 +298,7 @@ rate-limiting. Operators SHOULD run NTP.
 |---|---|---|---|
 | Opcode-driven DoS | D | Pathological script burns CPU | Opcode count cap (per-tx budget); stack depth cap; `OP_CODESEPARATOR` usage bounded |
 | Stack / altstack overflow | T / D | Deep recursion exhausts memory | Fixed-size stacks with explicit overflow check returning `ScriptError::StackOverflow` |
-| Sighash ambiguity | T | Re-interpretable sighash allows fee-bumping attacks | SIGHASH flags strictly parsed; unknown flags rejected |
+| Sighash ambiguity | T | Re-interpretable sighash allows fee-bumping attacks | There are no SIGHASH flags. Every signature covers the network, all inputs with the amounts and scripts they spend, and all outputs (`Transaction::signature_hash`) |
 | Quantum-unsafe opcodes | S | `OP_CHECKSIG` uses classical-only crypto | All signature opcodes route through hybrid verifier (§3); classical-only rejected post-activation |
 | Integer overflow in arithmetic opcodes | T | `OP_ADD` overflow changes semantics | `i64` arithmetic with explicit `checked_*`; overflow → script failure |
 

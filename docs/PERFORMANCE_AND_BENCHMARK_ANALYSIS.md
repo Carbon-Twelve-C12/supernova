@@ -61,7 +61,7 @@ Modern CPUs verify pure-Rust `fips204` (`ML-DSA`) and `fips205` (`SLH-DSA`) sign
 
 ## 4. Settlement Time & Finality Profile
 
-Supernova uses pure Nakamoto Proof-of-Work probabilistic finality (formally verified in [`specs/ConsensusForkChoice.tla`](../specs/ConsensusForkChoice.tla)):
+Supernova uses pure Nakamoto Proof-of-Work probabilistic finality: the chain with the most work wins, without a maximum reorg depth (modelled in [`specs/MostWorkReorg.tla`](../specs/MostWorkReorg.tla)):
 
 | Settlement Tier | Confirmations | Wall-Clock Time | Recommended Use Case |
 |---|---|---|---|
@@ -87,7 +87,7 @@ Supernova uses pure Nakamoto Proof-of-Work probabilistic finality (formally veri
 | **L2 Instant Settlement** | **< 500 ms** | < 500 ms | ~1–2 s (L2 soft conf) | ~0.4–1 s | N/A | N/A |
 | **Post-Quantum Signatures** | **FIPS 204 ML-DSA-65/87 + FIPS 205 SLH-DSA-256s (zero-lattice)** | None (ECDSA / Schnorr — Shor vulnerable) | None (ECDSA / BLS — Shor vulnerable) | None (Ed25519 — Shor vulnerable) | FIPS 204 ML-DSA-65/87 (lattice only) | **Cheetah EC** (Shor vulnerable on spend/reuse) |
 | **Survives Lattice Breakthrough?** | **Yes** (`v2`/`v3` hash-only `SLH-DSA`) | N/A (broken by ECC Shor first) | N/A (broken by ECC Shor first) | N/A (broken by ECC Shor first) | **No** (100% module-lattice dependent) | STARKs yes; v1 Cheetah sigs no |
-| **P2P Transport Security** | **Hybrid X25519 + ML-KEM-1024 (L5)** | Classical BIP324 | Classical Noise/devp2p | Classical QUIC/TLS | ML-KEM P2P | Classical libp2p |
+| **P2P Transport Security** | **Noise XX + PQ peer authentication** (ML-KEM-1024 stream encryption planned for `v1.1`) | Classical BIP324 | Classical Noise/devp2p | Classical QUIC/TLS | ML-KEM P2P | Classical libp2p |
 | **Governance / Immutability** | **Bitcoin-style hard/soft forks (no sudo)** | Bitcoin-style (no sudo) | Social/client PoS | Validator cluster upgrades | **Substrate forkless Wasm upgrades** | Bitcoin-style forks |
 | **Full-Node Hardware Req.** | **Commodity Consumer PC (8 GB RAM, 1 TB SSD)** | Consumer PC / Raspberry Pi | 16–32 GB RAM, 2 TB NVMe | **256–512 GB RAM, 32+ cores, 10 Gbps** | Mid-range server / GPU miner | High-RAM CPU / GPU prover |
 | **Formal Verification** | **40/40 executable `everystate` TLA+ checks** | Informal / partial specs | Beacon-chain partial specs | Audits / fuzzing | Audits / testing | STARK math / testing |
@@ -98,4 +98,4 @@ Supernova uses pure Nakamoto Proof-of-Work probabilistic finality (formally veri
 
 1. **Why Supernova doesn't chase Solana's 1,500 L1 TPS:** Achieving 1,500+ L1 TPS forces 256–512 GB RAM datacenter validators and sacrifices permissionless home verification. A sovereign multi-decade store of value must remain verifiable on commodity consumer hardware (8 GB RAM, 1 TB SSD). Supernova instead delivers **2×–2.6× Bitcoin's L1 capacity** with full NIST post-quantum signatures and delegates retail speed to **Quantum Lightning (< 500 ms)**.
 2. **Why Supernova chooses SegWit Pruning over L1 Plonky2 Aggregation at Genesis (vs. Quantus):** Quantus's ~430 TPS via Plonky2 aggregation is impressive, but embedding recursive ZK circuits inside Layer-1 consensus introduces ZK soundness-bug risk (historically the #1 source of catastrophic inflation bugs) alongside Substrate's forkless runtime-upgrade surface. Supernova keeps Layer-1 maximally conservative (`SHA3-512` + `ML-DSA` + `SLH-DSA` + `16M WU` SegWit pruning) while reserving **`v4`–`v15` witness slots** so audited STARK witness aggregation can be added later as an opt-in soft fork once battle-tested.
-3. **Why Supernova beats Bitcoin, Ethereum, Solana, and Nockchain on Cryptographic Longevity:** All four rely on elliptic curves (`secp256k1`, `Ed25519`, `BLS12-381`, `Cheetah`) vulnerable to Shor's algorithm. Supernova eliminates elliptic-curve spend authority from block 0 and — in direct response to **CIRG Statement #1 (Nov 2026)** on structured-lattice cryptanalysis — pairs **NIST Level 5 `ML-KEM-1024` / `ML-DSA-87`** with **zero-lattice `SLH-DSA-SHAKE-256s` cold and recovery vaults**.
+3. **Why Supernova beats Bitcoin, Ethereum, Solana, and Nockchain on Cryptographic Longevity:** All four rely on elliptic curves (`secp256k1`, `Ed25519`, `BLS12-381`, `Cheetah`) vulnerable to Shor's algorithm. Supernova eliminates elliptic-curve spend authority from block 0 and — in direct response to **CIRG Statement #1 (Nov 2026)** on structured-lattice cryptanalysis — pairs **NIST Level 5 `ML-DSA-87`** signatures (and, from `v1.1`, `ML-KEM-1024` P2P traffic encryption) with **zero-lattice `SLH-DSA-SHAKE-256s` cold and recovery vaults**.

@@ -1,5 +1,9 @@
 # Supernova Disaster Recovery Guide
 
+> **Not implemented:** the `supernova-cli backup`, `repair` and `db` commands shown on this page do
+> not exist. To back up, restore or rebuild a node, follow
+> [Backup and Restore](operations/BACKUP_RESTORE.md).
+
 This document outlines the disaster recovery capabilities and procedures for Supernova nodes. It is intended for system operators and administrators who need to manage recovery from data corruption or system failures.
 
 ## Overview

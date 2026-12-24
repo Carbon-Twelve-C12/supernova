@@ -1,5 +1,9 @@
 # Supernova Operational Runbooks
 
+> **Not implemented:** the `supernova-cli backup`, `repair` and `db` commands shown on this page do
+> not exist. To back up, restore or rebuild a node, follow
+> [Backup and Restore](../BACKUP_RESTORE.md).
+
 This directory contains operational runbooks for the Supernova blockchain network. Each runbook provides step-by-step procedures for handling specific operational scenarios.
 
 ## Quick Reference

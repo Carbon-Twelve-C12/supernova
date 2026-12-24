@@ -78,7 +78,7 @@ All requests use `POST http://127.0.0.1:8332/` with `Authorization: Bearer <API_
 | **Zero-Lattice Cold Vault** | `createcoldvault [label]` | Creates a `v2` SLH-DSA-SHAKE-256s cold storage address |
 | **Timelocked Hot Vault** | `createrecoveryvault [delay_blocks, label]` | Creates a `v3` Recovery Vault (e.g. `576` blocks ≈ 24h) with 0-delay SLH-DSA emergency sweep |
 | **Address Validation** | `decodeoutputdescriptor [bech32m_or_hex]` | Validates Bech32m checksum, HRP (`nova` / `tnova`), witness version (`v0`–`v3`), and rejects malformed/reserved soft-fork scripts |
-| **Disaster Recovery** | `rescanwallet` | Full canonical chain scan rebuilding UTXO index from disk |
+| **Disaster Recovery** | `rescanwallet` | Rebuilds the wallet's coins from the node's UTXO set. Spent history is not scanned |
 
 ---
 

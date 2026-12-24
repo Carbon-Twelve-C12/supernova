@@ -46,7 +46,7 @@ Supernova uses a variant of the CRYSTALS-Dilithium signature scheme, which is a 
 
 For encryption and secure key exchange, Supernova implements CRYSTALS-Kyber, another NIST finalist. This is used for:
 
-- **Encrypted peer-to-peer communications**
+- **The handshake between peers** (in `v1.0` the peer-to-peer traffic itself is encrypted with Noise XX, which uses X25519; encryption with the ML-KEM session keys is planned for `v1.1`)
 - **Secure wallet encryption**
 - **Private transaction features**
 

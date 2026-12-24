@@ -44,7 +44,7 @@ about Supernova is backed by an in-tree commit, ADR, or measurement.
 | Default sig | ML-DSA-3 (NIST Level 3) | secp256k1 Schnorr (Taproot) / ECDSA | secp256k1 ECDSA |
 | Wallet-default sig | ML-DSA-5 (NIST Level 5) | same as above | same as above |
 | High-security sig | SPHINCS+ (used for treasury — see [ADR-0006](../adr/0006-treasury-governance.md) and [ADR-0001](../adr/0001-post-quantum-algorithm-selection.md)) | n/a | n/a |
-| KEM | ML-KEM (Kyber) for P2P handshake | none | none |
+| KEM | ML-KEM (Kyber) for P2P handshake; P2P traffic is encrypted with Noise XX (X25519) in `v1.0` | none | none |
 | Hybrid mode | Classical+PQ (both must verify) supported | n/a | n/a |
 | Quantum threat model | Shor on ECDSA → broken; Grover on hash → 2× security loss accounted for in 512-bit hash | "Q-day" event would invalidate every UTXO whose pubkey is on-chain (the entire post-Taproot supply) | Same as Bitcoin, plus state-trie commitments expose pubkeys on every transaction |
 

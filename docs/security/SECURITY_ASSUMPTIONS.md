@@ -35,7 +35,7 @@ corresponding mitigation in the threat model.
    is free of timing side channels on supported targets (x86_64, aarch64).
 2. **B-2 SPHINCS+.** NIST FIPS 205 SLH-DSA is stateless hash-based and
    EUF-CMA secure given only the hash-function security of SHA3-256 / 512.
-3. **B-3 ML-KEM (Kyber).** NIST FIPS 203 ML-KEM-768 is IND-CCA2 secure.
+3. **B-3 ML-KEM (Kyber).** NIST FIPS 203 ML-KEM-1024 is IND-CCA2 secure.
 4. **B-4 SHA3-512.** Preimage resistance 2²⁵⁶ post-Grover; collision
    resistance 2¹²⁸ post-quantum.
 5. **B-5 BLAKE3.** Used only for internal deduplication / caching, never
@@ -69,7 +69,10 @@ corresponding mitigation in the threat model.
 3. **D-3 Clock sync.** Node clock drift < 2 h relative to median peer
    time. NTP configuration is documented in the operator guide.
 4. **D-4 libp2p transport.** libp2p Noise provides authenticated
-   encryption for all post-handshake traffic.
+   encryption for all post-handshake traffic. Its key exchange is classical
+   (X25519): in v1.0, recorded P2P traffic is not protected against a future
+   quantum computer. The hybrid X25519 + ML-KEM-1024 session between peers
+   does not encrypt the traffic yet (planned for v1.1).
 
 ## E. Host / operator
 

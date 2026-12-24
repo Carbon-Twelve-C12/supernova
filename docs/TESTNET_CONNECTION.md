@@ -16,7 +16,7 @@ Base URL: `https://api.testnet.supernovanetwork.xyz`
 Example endpoints:
 - `/blockchain/info` - Get blockchain information
 - `/node/status` - Get node status
-- `/network/peers` - List connected peers
+- `/network/connection_count` - Number of connected peers
 
 ### Connecting Your Node
 

@@ -744,30 +744,8 @@ supernova-node --config ~/.supernova/config/node2/node.toml &
 
 ### Backup and Restore
 
-#### Creating a Backup
-
-```bash
-# Manual backup
-supernova-cli backup create --output /path/to/backup-directory
-
-# Schedule automatic backups
-# [storage]
-# backup_interval_hours = 24
-# backup_retention_days = 7
-```
-
-#### Restoring from Backup
-
-```bash
-# Stop the node
-sudo systemctl stop supernova-node
-
-# Restore from backup
-supernova-cli backup restore --input /path/to/backup-file.tar.gz
-
-# Start the node
-sudo systemctl start supernova-node
-```
+The node copies its keys automatically. For full backups and restoring, see
+[Backup and Restore](../../operations/BACKUP_RESTORE.md).
 
 ## Conclusion
 

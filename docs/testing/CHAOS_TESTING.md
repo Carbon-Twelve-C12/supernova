@@ -26,8 +26,10 @@ the end of the scenario, after the last injected fault has been healed:
 3. **No silent fork retention.** The set of finalised blocks is a
    prefix of the tip chain on every node. No node is holding a
    stale-tip view below the k-deep reorg horizon.
-4. **Bounded reorg depth.** Any observed reorg is ≤ `MAX_REORG_DEPTH`
-   (weak subjectivity bound, consensus module).
+4. **Most work wins.** Every node ends on the valid chain with the most
+   work, however deep the reorg that takes it there
+   ([ADR-0011](../adr/0011-pre-genesis-consensus-changes.md)). Reorgs
+   deeper than 6 blocks appear in the log as errors.
 5. **Zero consensus-protocol panics.** The runtime must not have
    propagated any `panic!` / `unwrap` originating from consensus,
    validation, or networking modules. This is checked via the panic

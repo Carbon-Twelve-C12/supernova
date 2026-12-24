@@ -383,9 +383,13 @@ Nodes may use Dilithium keys for peer identity:
 ```
 Peer ID Format: 12D3KooW... (standard)
 Quantum Flag: Set in service bits
-Key Exchange: CRYSTALS-Kyber for shared secrets
+Key Exchange: ML-KEM-1024 (Kyber) + X25519 for shared secrets
 Signatures: Dilithium for message signing
 ```
+
+In `v1.0` peers complete this key exchange, but its session keys do not encrypt the traffic yet.
+All traffic is encrypted with Noise XX (X25519), as described under "Security Layer". Encryption
+with the hybrid session keys is planned for `v1.1`.
 
 ### Hybrid Mode
 

@@ -11,7 +11,7 @@ This runbook defines the exact, transparent, zero-premine **Mainnet Genesis Cere
    - Announce the exact **Bitcoin anchor rule**: Block 0 will embed the latest finalized Bitcoin mainnet block hash published immediately before `T-0`, making secret pre-mining mathematically impossible.
 2. **Multi-Node Public Testnet Soak (T-14 to T-2 Days):**
    - Operate your **Intel NUC** (see `INTEL_NUC_SUPERNOVA_NODE_GUIDE.md`) + at least **2 geographically distinct VPS seed nodes** (e.g., US-East + EU-Central) running `supernova-node`, `supernova-indexer`, and `supernova-web`.
-   - Verify 72+ hours of continuous block production, `getblocktemplate` + `submitblock` pool mining, `v3` Timelocked Recovery Vault spends & 0-delay `SLH-DSA` recovery sweeps, `HybridPqSession` (`X25519 + ML-KEM-1024`) P2P peers, and live `supernova-mcp` queries.
+   - Verify 72+ hours of continuous block production, `getblocktemplate` + `submitblock` pool mining, `v3` Timelocked Recovery Vault spends & 0-delay `SLH-DSA` recovery sweeps, `HybridPqSession` (`X25519 + ML-KEM-1024`) handshakes between P2P peers (the traffic itself is encrypted with Noise XX in `v1.0`), and live `supernova-mcp` queries.
 3. **Pool & Community Outreach (T-10 to T-3 Days):**
    - Share [`docs/EXCHANGE_AND_SOLVER_INTEGRATION.md`](./EXCHANGE_AND_SOLVER_INTEGRATION.md) with independent PoW pool operators so 2–3 pools are ready to point workers at Block 1.
    - Publish [`docs/REPRODUCIBLE_BUILDS.md`](./REPRODUCIBLE_BUILDS.md) + pre-launch `v1.0.0-rc` checksums so miners can benchmark CPU rigs on testnet ahead of launch.
