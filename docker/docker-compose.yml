@@ -11,8 +11,8 @@ services:
     restart: unless-stopped
     ports:
       - "9333:9333"  # P2P networking
-      - "9332:9332"  # RPC interface
-      - "9090:9090"  # Prometheus metrics
+      - "127.0.0.1:9332:9332"  # RPC interface
+      - "127.0.0.1:9090:9090"  # Prometheus metrics
     volumes:
       - node1-data:/home/supernova/data
       - node1-checkpoints:/home/supernova/checkpoints
@@ -40,8 +40,8 @@ services:
     restart: unless-stopped
     ports:
       - "19333:9333"  # P2P networking
-      - "19332:9332"  # RPC interface
-      - "19090:9090"  # Prometheus metrics
+      - "127.0.0.1:19332:9332"  # RPC interface
+      - "127.0.0.1:19090:9090"  # Prometheus metrics
     volumes:
       - node2-data:/home/supernova/data
       - node2-checkpoints:/home/supernova/checkpoints
@@ -73,8 +73,8 @@ services:
     command: ["--config", "/home/supernova/config/default.toml", "--mine"]
     ports:
       - "29333:9333"  # P2P networking
-      - "29332:9332"  # RPC interface
-      - "29090:9090"  # Prometheus metrics
+      - "127.0.0.1:29332:9332"  # RPC interface
+      - "127.0.0.1:29090:9090"  # Prometheus metrics
     volumes:
       - miner-data:/home/supernova/data
       - miner-checkpoints:/home/supernova/checkpoints
@@ -106,8 +106,8 @@ services:
     restart: unless-stopped
     ports:
       - "39333:9333"  # P2P networking
-      - "39332:9332"  # RPC interface
-      - "39090:9090"  # Prometheus metrics
+      - "127.0.0.1:39332:9332"  # RPC interface
+      - "127.0.0.1:39090:9090"  # Prometheus metrics
       - "8080:8080"   # Explorer web interface
     volumes:
       - explorer-data:/home/supernova/data

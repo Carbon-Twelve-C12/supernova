@@ -4,15 +4,15 @@
 
 ---
 
-## 1. Reproduce All 47 Formal Verification Proofs & Wire Conformance Vectors
+## 1. Reproduce All 58 Formal Verification Proofs & Wire Conformance Vectors
 
-Verify all **15 executable TLA+ specifications**, **17 broken-mutation counterexample proofs**, and **15 Rust execution trace conformance proofs** (including `MostWorkReorg`, `ConsensusForkChoice`, `MonetarySupplyConservation`, `RecoveryVault`, and `WalletReservationJournal`) in under 10 seconds with zero Java dependencies, plus cross-language Rust ↔ TypeScript wire conformance vectors:
+Verify all **15 executable TLA+ specifications**, **27 broken-mutation counterexample proofs**, and **16 conformance traces** (Rust tests compare 4 of them with what the code does) (including `MostWorkReorg`, `ConsensusForkChoice`, `MonetarySupplyConservation`, `RecoveryVault`, and `WalletReservationJournal`) in under 10 seconds with zero Java dependencies, plus cross-language Rust ↔ TypeScript wire conformance vectors:
 
 ```bash
 # Install everystate (Rust-native TLA+ checker)
 npm install -g everystate   # or: cargo install everystate
 
-# Run the entire 47-check formal verification suite
+# Run the entire 58-check formal verification suite
 ./scripts/verify-specs.sh
 
 # Machine-readable JSON report for CI / audit pipelines

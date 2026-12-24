@@ -11,13 +11,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use supernova_core::types::transaction::Transaction;
 use supernova_core::types::witness_program::OutputDescriptor;
 use supernova_core::consensus::capabilities::NetworkProfile;
-use wallet::quantum_wallet::storage::RecoveryVaultRecord;
+use wallet::quantum_wallet::storage::{RecoveryVaultRecord, UnsettledPayment};
 use wallet::quantum_wallet::utxo_index::COINBASE_MATURITY;
 use wallet::quantum_wallet::vault_spend::{
     build_vault_spends, verify_previous_output, VaultCoin, VaultSigner, VerifiedOutput,
@@ -30,6 +31,21 @@ const ATTO_PER_SNV: u64 = 100_000_000;
 
 /// Highest fee rate honest nodes relay, in base units per vbyte.
 const MAX_FEE_RATE: u64 = 100_000;
+
+/// A block holds up to 16 MiB, which hex doubles. Nothing a node answers is larger.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Longest time to spend on reading one answer.
+const MAX_READ_TIME: Duration = Duration::from_secs(120);
+
+/// How often to wait for a node that answers "too many requests", and for how long at most.
+/// Nodes count requests per minute.
+const MAX_BUSY_WAITS: u32 = 5;
+const MAX_BUSY_WAIT_SECS: u64 = 60;
+
+/// Unused HD indexes that `restore --scan` looks past. Every payment uses an index for its
+/// change, and a node only lists coins that are still unspent.
+const SCAN_LOOK_AHEAD: u32 = 1_000;
 
 const ALL_SCHEMES: [KeyScheme; 3] =
     [KeyScheme::MlDsa87, KeyScheme::MlDsa65, KeyScheme::SlhDsa256sColdVault];
@@ -245,6 +261,11 @@ enum Commands {
         /// Minimum confirmations required on spent inputs (default: 1)
         #[arg(long, default_value_t = 1)]
         min_conf: u64,
+
+        /// Pay although an earlier payment, which the node did not confirm to have sent, may
+        /// still go through or already has
+        #[arg(long)]
+        pay_again: bool,
     },
 
     /// Spend a matured v3 Timelocked Recovery Vault via its hot ML-DSA-87 key (after delay_blocks)
@@ -335,6 +356,26 @@ fn read_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// Read an answer of limited size in limited time. The server chooses both.
+fn read_limited(mut resp: reqwest::blocking::Response) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let mut body = Vec::new();
+    let mut part = vec![0u8; 64 * 1024];
+    loop {
+        let n = resp.read(&mut part).context("Failed to read the RPC response")?;
+        if n == 0 {
+            return Ok(body);
+        }
+        if body.len() + n > MAX_RESPONSE_BYTES {
+            return Err(anyhow!("The RPC response is too large"));
+        }
+        if started.elapsed() > MAX_READ_TIME {
+            return Err(anyhow!("The RPC response takes too long"));
+        }
+        body.extend_from_slice(&part[..n]);
+    }
+}
+
 fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -343,21 +384,36 @@ fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -
         .build()
         .context("Failed to initialize HTTP RPC client")?;
 
-    let mut req = client.post(rpc_url).json(&json!({
+    let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params,
-    }));
-    if let Some(key) = api_key {
-        if !key.trim().is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", key.trim()));
+    });
+    let mut waits = 0;
+    let resp = loop {
+        let mut req = client.post(rpc_url).json(&request);
+        if let Some(key) = api_key {
+            if !key.trim().is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", key.trim()));
+            }
         }
-    }
-
-    let resp = req
-        .send()
-        .with_context(|| format!("Failed to reach Supernova RPC at {}", rpc_url))?;
+        let resp = req
+            .send()
+            .with_context(|| format!("Failed to reach Supernova RPC at {}", rpc_url))?;
+        if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || waits == MAX_BUSY_WAITS {
+            break resp;
+        }
+        waits += 1;
+        let seconds = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, MAX_BUSY_WAIT_SECS);
+        eprintln!("The node is limiting requests; trying again in {seconds} s");
+        std::thread::sleep(Duration::from_secs(seconds));
+    };
     let status = resp.status();
     if status.is_redirection() {
         let target = resp.headers().get(reqwest::header::LOCATION).map(|v| {
@@ -374,8 +430,7 @@ fn rpc_call(rpc_url: &str, api_key: Option<&str>, method: &str, params: Value) -
             status
         ));
     }
-    let body: Value = resp
-        .json()
+    let body: Value = serde_json::from_slice(&read_limited(resp)?)
         .with_context(|| format!("Non-JSON response from {} (HTTP {})", rpc_url, status))?;
     if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
         return Err(anyhow!("RPC '{}' error: {}", method, err));
@@ -407,6 +462,13 @@ fn fetch_live_utxos(rpc_url: &str, api_key: Option<&str>, addresses: &[String]) 
         let batch: Vec<RpcUtxo> =
             serde_json::from_value(val).context("Failed to parse getaddressutxos response")?;
         for coin in batch {
+            if !chunk.iter().any(|a| **a == coin.address) {
+                return Err(anyhow!(
+                    "The node listed a coin of {:?}, which is not an address of this wallet. \
+                     Do not trust this node",
+                    coin.address
+                ));
+            }
             if !seen.insert((parse_txid(&coin.txid)?, coin.vout)) {
                 return Err(anyhow!(
                     "The node listed the coin {}:{} more than once. Do not trust this node",
@@ -424,7 +486,7 @@ fn parse_txid(txid: &str) -> Result<[u8; 32]> {
     hex::decode(txid)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| anyhow!("The node returned an invalid txid: {}", txid))
+        .ok_or_else(|| anyhow!("The node returned an invalid txid: {:?}", txid))
 }
 
 /// Check a coin the node reported against the transaction that created it.
@@ -552,6 +614,17 @@ fn open_hd_wallet(
     Ok((storage, keystore, network))
 }
 
+/// Whether `path`, which need not exist yet, lies in `dir`.
+fn is_inside(path: &Path, dir: &Path) -> Result<bool> {
+    let dir = dir.canonicalize()?;
+    let path = std::env::current_dir()?.join(path);
+    let existing = path
+        .ancestors()
+        .find_map(|p| p.canonicalize().ok())
+        .ok_or_else(|| anyhow!("Invalid path {}", path.display()))?;
+    Ok(existing.starts_with(dir))
+}
+
 fn copy_dir_secure(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() {
         return Err(anyhow!(
@@ -644,6 +717,26 @@ fn build_and_broadcast_vault_spend(
     }
 
     let vault_script = hex::decode(&vault.script_pubkey_hex).context("Corrupt vault record")?;
+    let signer = VaultSigner {
+        network: network.profile(),
+        script: &vault_script,
+        hot: &hot_kp,
+        recovery: &rec_kp,
+        recovery_sweep: is_recovery_sweep,
+    };
+    // Checking a coin takes a request, and nodes limit those. Dust, which anyone can send
+    // here, must not use them up.
+    let input_fee = signer.input_fee(&dest_script, fee_rate)?;
+    let (ready, dust): (Vec<RpcUtxo>, Vec<RpcUtxo>) =
+        ready.into_iter().partition(|u| u.value > input_fee);
+    if ready.is_empty() {
+        return Err(anyhow!(
+            "The node reports {} coin(s) that can be moved now, but at --fee-rate {} moving \
+             them costs more than they are worth",
+            dust.len(),
+            fee_rate
+        ));
+    }
     let mut coins = Vec::with_capacity(ready.len());
     // Count and value of the block rewards that mature at each height.
     let mut immature: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
@@ -688,15 +781,8 @@ fn build_and_broadcast_vault_spend(
             ));
         }
     }
-    let movable = coins.len();
+    let movable = coins.len() + dust.len();
 
-    let signer = VaultSigner {
-        network: network.profile(),
-        script: &vault_script,
-        hot: &hot_kp,
-        recovery: &rec_kp,
-        recovery_sweep: is_recovery_sweep,
-    };
     let spends = build_vault_spends(coins, &signer, &dest_script, fee_rate)?;
     let spent: usize = spends.iter().map(|s| s.transaction.inputs().len()).sum();
     if spent < movable {
@@ -735,6 +821,31 @@ fn build_and_broadcast_vault_spend(
         return Err(anyhow!("{} of {} transactions were not sent", failed, spends.len()));
     }
     Ok(())
+}
+
+/// The highest index at or after `from` whose address holds coins, within the look-ahead.
+///
+/// Change always goes to ML-DSA-87 addresses, so only those are asked for.
+fn look_ahead(
+    rpc_url: &str,
+    api_key: Option<&str>,
+    keystore: &Keystore,
+    schemes: &[KeyScheme],
+    network: NetworkArg,
+    from: u32,
+) -> Result<Option<u32>> {
+    if !schemes.contains(&KeyScheme::MlDsa87) {
+        return Ok(None);
+    }
+    let mut indexes = BTreeMap::new();
+    for index in from..from.saturating_add(SCAN_LOOK_AHEAD) {
+        let address =
+            keystore.derive_hd_address_for_hrp(index, KeyScheme::MlDsa87, None, network.hrp())?;
+        indexes.insert(address.to_string(), index);
+    }
+    let addresses: Vec<String> = indexes.keys().cloned().collect();
+    let coins = fetch_live_utxos(rpc_url, api_key, &addresses)?;
+    Ok(coins.iter().filter_map(|c| indexes.get(&c.address).copied()).max())
 }
 
 /// Persist a vault, both of its keys and the HD index they used.
@@ -868,7 +979,17 @@ fn main() -> Result<()> {
             };
             let mut derived = Vec::new();
             let (mut next, mut end) = (0u32, count);
-            while next < end {
+            loop {
+                if next >= end {
+                    if !scan {
+                        break;
+                    }
+                    let api_key = cli.api_key.as_deref();
+                    let found =
+                        look_ahead(&cli.rpc_url, api_key, &keystore, &schemes, cli.network, next)?;
+                    let Some(index) = found else { break };
+                    end = index.saturating_add(1).saturating_add(count);
+                }
                 let mut batch = Vec::new();
                 for index in next..end {
                     for key_scheme in &schemes {
@@ -922,6 +1043,12 @@ fn main() -> Result<()> {
             );
             for (idx, key_scheme, addr) in &derived {
                 println!("  [{}] {} ({:?})", idx, addr, key_scheme);
+            }
+            if scan {
+                println!(
+                    "Only coins that are unspent now could be found. If some are missing, \
+                     restore into a fresh directory with a larger --count."
+                );
             }
             println!("v3 Recovery Vaults need `restore-vault` as well.");
         }
@@ -1181,6 +1308,7 @@ fn main() -> Result<()> {
             amount,
             fee_rate,
             min_conf,
+            pay_again,
         } => {
             if !amount.is_finite() || amount <= 0.0 {
                 return Err(anyhow!("--amount must be a positive finite SNV value"));
@@ -1203,6 +1331,26 @@ fn main() -> Result<()> {
                 return Err(anyhow!("Wallet has no addresses; run `init` or `new-address`"));
             }
             let live_utxos = fetch_live_utxos(&cli.rpc_url, cli.api_key.as_deref(), &wallet_addrs)?;
+
+            // An earlier payment that the node called failed may have been broadcast all the
+            // same. Spending one of its coins again makes sure that only one can confirm.
+            let unsettled = storage.load_unsettled_payment()?.filter(|_| !pay_again);
+            if let Some(earlier) = &unsettled {
+                let listed = live_utxos.iter().any(|u| {
+                    u.vout == earlier.coin.1 && u.txid.eq_ignore_ascii_case(&hex::encode(earlier.coin.0))
+                });
+                if !listed {
+                    return Err(anyhow!(
+                        "Nothing was sent. An earlier payment of {:.8} SNV to {} (TxID {}) was \
+                         reported as failed, but the coin it spends is gone. Either it was paid \
+                         after all, or another payment used that coin. Look up the TxID, best on \
+                         another node, then add --pay-again if a new payment is still wanted",
+                        snv(earlier.amount),
+                        earlier.recipient,
+                        hex::encode(earlier.txid)
+                    ));
+                }
+            }
             let mut spendable: Vec<Utxo> = Vec::new();
             for u in live_utxos {
                 if u.confirmations < min_conf {
@@ -1238,29 +1386,17 @@ fn main() -> Result<()> {
                 ));
             }
 
-            // Change goes to a new key, never to a vault key or an address already in use.
-            // The key is stored before anything can pay it.
-            let change_addr = keystore.derive_next_address_for_hrp(
-                KeyScheme::MlDsa87,
-                Some("change".to_string()),
-                network.hrp(),
-            )?;
-            storage.store_keypair(
-                &change_addr.to_string(),
-                &keystore.get_keypair(&change_addr.to_string())?,
-            )?;
-            let (mnemonic, _) = storage
-                .load_hd_mnemonic()?
-                .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
-            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
-
             let cfg = BuilderConfig {
                 fee_rate,
                 ..BuilderConfig::default()
             };
-            let mut builder = TransactionBuilder::new(Arc::new(keystore), network.profile(), cfg);
+            let keystore = Arc::new(keystore);
+            let mut builder =
+                TransactionBuilder::new(Arc::clone(&keystore), network.profile(), cfg);
             builder.add_output(recipient_addr, amount_base)?;
-            builder.set_change_address(change_addr);
+            if let Some(earlier) = &unsettled {
+                builder.require_coin(earlier.coin.0, earlier.coin.1);
+            }
 
             // Verify the chosen coins, and choose again if one turns out to be an immature
             // block reward, which only its own transaction reveals.
@@ -1296,10 +1432,48 @@ fn main() -> Result<()> {
                     break;
                 }
             }
+
+            // Change goes to a new key, never to a vault key or an address already in use.
+            // The key is stored before anything can pay it.
+            let change_addr = keystore.derive_next_address_for_hrp(
+                KeyScheme::MlDsa87,
+                Some("change".to_string()),
+                network.hrp(),
+            )?;
+            storage.store_keypair(
+                &change_addr.to_string(),
+                &keystore.get_keypair(&change_addr.to_string())?,
+            )?;
+            let (mnemonic, _) = storage
+                .load_hd_mnemonic()?
+                .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
+            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
+            builder.set_change_address(change_addr);
+
             let signed_tx = builder.build_and_sign()?;
             let sent: u64 = signed_tx.outputs().iter().map(|o| o.value()).sum();
             let fee = builder.selected_value().saturating_sub(sent);
-            let txid = broadcast(&cli.rpc_url, cli.api_key.as_deref(), &signed_tx)?;
+            if unsettled.is_none() {
+                if let Some(coin) = builder.selected_outpoints().first() {
+                    storage.store_unsettled_payment(&UnsettledPayment {
+                        txid: signed_tx.hash(),
+                        coin: *coin,
+                        recipient: to.clone(),
+                        amount: amount_base,
+                    })?;
+                }
+            }
+            let txid = broadcast(&cli.rpc_url, cli.api_key.as_deref(), &signed_tx).with_context(
+                || {
+                    format!(
+                        "The node did not confirm that it sent the payment. It may go through \
+                         all the same: look for TxID {}. Repeating this command is safe, because \
+                         the new payment spends the same coin and only one of them can confirm",
+                        hex::encode(signed_tx.hash())
+                    )
+                },
+            )?;
+            storage.clear_unsettled_payment()?;
 
             println!("Transaction broadcast successfully!");
             println!("  TxID      : {}", txid);
@@ -1353,6 +1527,12 @@ fn main() -> Result<()> {
             drop(storage);
 
             let dst = expand_dir(&output);
+            if is_inside(&dst, &dir)? {
+                return Err(anyhow!(
+                    "Backup destination {} is inside the wallet directory; choose another path",
+                    dst.display()
+                ));
+            }
             copy_dir_secure(&dir, &dst)?;
             println!("Encrypted wallet backed up cleanly:");
             println!("  Source      : {}", dir.display());

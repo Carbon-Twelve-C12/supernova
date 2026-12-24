@@ -15,9 +15,12 @@
 \*   supernova-core/src/governance/treasury.rs
 \*     - TREASURY_ALLOCATION_PERCENT (= 0)       -> MineBlock (zero non-miner issuance)
 \*   node/src/mining/coinbase.rs
-\*     - CoinbaseBuilder::create_coinbase_tx()   -> MineBlock
-\*   supernova-core/src/types/transaction.rs
-\*     - Transaction::calculate_fee()            -> SpendMatureCoinbase (value conservation)
+\*     - build_coinbase_transaction()            -> MineBlock (what our own templates pay)
+\*   node/src/storage/persistence.rs
+\*     - check_block_value_with_overlay()        -> MineBlock, SpendCoinbase (what consensus accepts)
+\*
+\* Consensus caps what a coinbase pays in total, not whom it pays: ZeroNonMinerIssuance is about
+\* our own templates. `height` is the height of the tip, so a spend confirms at height + 1.
 \*
 \* Promises:
 \*   1. HardCapNeverExceeded:    totalMinted never exceeds MaxSupply across all halvings.
@@ -31,8 +34,9 @@ EXTENDS Naturals
 CONSTANTS
   EnforceHalvingCap,       \* TRUE (fixed): subsidy halves every 2 blocks and hits 0 after epoch 2
   ZeroTreasuryTax,         \* TRUE (fixed): TREASURY_ALLOCATION_PERCENT = 0
-  EnforceCoinbaseMaturity, \* TRUE (fixed): coinbase spend requires height >= coinbaseHeight + 2
-  EnforceSingleSpend       \* TRUE (fixed): UTXO cannot be spent twice
+  EnforceCoinbaseMaturity, \* TRUE (fixed): the spending block is at coinbaseHeight + 2 or later
+  EnforceSingleSpend,      \* TRUE (fixed): UTXO cannot be spent twice
+  EnforceValueBalance      \* TRUE (fixed): outputs of a spend are not worth more than its inputs
 
 VARIABLES
   height,           \* 0..7
@@ -56,7 +60,7 @@ SubsidyAt(h) ==
 
 Init ==
   /\ height = 0
-  /\ totalMinted = 0
+  /\ totalMinted = SubsidyAt(0)  \* the genesis coinbase counts, although nobody can spend it
   /\ treasuryMinted = 0
   /\ coinbaseHeight = 0
   /\ coinbaseState = "None"
@@ -67,9 +71,9 @@ Init ==
 \* Mine the next block, issuing exact halving subsidy with 0% treasury tax.
 MineBlock ==
   /\ height < 7
-  /\ LET sub == SubsidyAt(height)
+  /\ LET nextH == height + 1
+         sub == SubsidyAt(nextH)
          tax == IF ZeroTreasuryTax THEN 0 ELSE 1
-         nextH == height + 1
      IN
        /\ height' = nextH
        /\ totalMinted' = totalMinted + sub
@@ -77,7 +81,7 @@ MineBlock ==
        /\ IF coinbaseState = "None" THEN
             /\ coinbaseHeight' = nextH
             /\ coinbaseState' = "Immature"
-          ELSE IF coinbaseState = "Immature" /\ nextH >= coinbaseHeight + 2 THEN
+          ELSE IF coinbaseState = "Immature" /\ nextH + 1 >= coinbaseHeight + 2 THEN
             /\ coinbaseHeight' = coinbaseHeight
             /\ coinbaseState' = "Mature"
           ELSE
@@ -86,18 +90,20 @@ MineBlock ==
        /\ UNCHANGED <<spendCount, immatureSpent, inflationDetected>>
 
 \* Spend the tracked coinbase UTXO once mature (or prematurely if broken mutation disables check).
-SpendCoinbase ==
+SpendCoinbase(paysTooMuch) ==
   /\ coinbaseState \in {"Immature", "Mature", "Spent"}
   /\ spendCount < 2
   /\ (EnforceSingleSpend => coinbaseState /= "Spent")
-  /\ (EnforceCoinbaseMaturity => (coinbaseState = "Mature" /\ height >= coinbaseHeight + 2))
-  /\ immatureSpent' = IF (coinbaseState = "Immature" \/ height < coinbaseHeight + 2)
+  /\ (EnforceCoinbaseMaturity => (coinbaseState /= "Immature" /\ height + 1 >= coinbaseHeight + 2))
+  /\ (EnforceValueBalance => ~paysTooMuch)
+  /\ inflationDetected' = (inflationDetected \/ paysTooMuch)
+  /\ immatureSpent' = IF (coinbaseState = "Immature" \/ height + 1 < coinbaseHeight + 2)
                         THEN TRUE ELSE immatureSpent
   /\ coinbaseState' = "Spent"
   /\ spendCount' = spendCount + 1
-  /\ UNCHANGED <<height, totalMinted, treasuryMinted, coinbaseHeight, inflationDetected>>
+  /\ UNCHANGED <<height, totalMinted, treasuryMinted, coinbaseHeight>>
 
-Next == MineBlock \/ SpendCoinbase
+Next == MineBlock \/ \E paysTooMuch \in BOOLEAN : SpendCoinbase(paysTooMuch)
 
 Spec == Init /\ [][Next]_vars
 

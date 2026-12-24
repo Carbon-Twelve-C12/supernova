@@ -22,6 +22,10 @@
 \*   3. HtlcOpsOnlyWhenActive: HTLCs are never settled/failed after channel closes.
 \*   4. StuckNegotiationEscapable: ClosingNegotiation can always ForceClose (no stuck funds).
 \*   5. TerminalStatesFinal:  Closed and ForceClosed never revert to Active.
+\*
+\* Used by running nodes: only with Lightning switched on (LightningManager).
+\* StuckNegotiationEscapable and TerminalStatesFinal are not checked. The code also allows a
+\* force close before the channel is active; the model does not cover that.
 
 EXTENDS Naturals
 

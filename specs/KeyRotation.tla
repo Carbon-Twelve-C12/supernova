@@ -15,6 +15,10 @@
 \*   2. RevokedNeverVerifies:      A Revoked key NEVER successfully verifies a signature.
 \*   3. RevokedNeverDowngraded:    A Revoked key NEVER becomes Expired or Active again.
 \*   4. ActiveConsistentWithGrace: Completing rotation makes new key Active and retires GracePeriod.
+\*
+\* Used by running nodes: no. Nothing outside key_rotation.rs uses KeyRotationManager.
+\* RevokedNeverDowngraded and ActiveConsistentWithGrace are not checked. The code also trims
+\* its key history, which can drop a revoked key; the model keeps it.
 
 EXTENDS Naturals
 

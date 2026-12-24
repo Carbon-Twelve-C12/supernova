@@ -11,6 +11,7 @@ use libp2p::{core::transport::Transport, identity, noise, tcp, yamux, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// Quantum-safe P2P configuration
@@ -539,28 +540,25 @@ pub const HYBRID_PQ_P2P_PROTOCOL_VERSION: &str = "/supernova/pq-hybrid-mlkem1024
 /// Minimum allowed ML-DSA security level on Hybrid PQ P2P handshakes (rejects Level 1 downgrade).
 pub const MIN_HYBRID_PQ_SECURITY_LEVEL: u8 = 3;
 
-/// Ephemeral X25519 scalar + Montgomery public point helper using RFC 7748 clamping & zeroization.
+/// Generate an ephemeral X25519 key pair (RFC 7748 section 5).
+///
+/// The secret stays in the byte form of the RFC. Reducing it modulo the group order would
+/// lose the factor of 8 that clamping puts in, and with it the protection against points of
+/// small order.
 fn generate_ephemeral_x25519() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
-    use curve25519_dalek::{constants::X25519_BASEPOINT, Scalar};
+    use curve25519_dalek::MontgomeryPoint;
     use rand::{rngs::OsRng, RngCore};
     let mut secret = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *secret);
-    // RFC 7748 §5 X25519 scalar clamping (clears low 3 bits for cofactor 8, sets bit 254, clears bit 255)
-    secret[0] &= 248;
-    secret[31] &= 127;
-    secret[31] |= 64;
-    let scalar = Scalar::from_bytes_mod_order(*secret);
-    let public = (X25519_BASEPOINT * scalar).to_bytes();
-    (Zeroizing::new(scalar.to_bytes()), public)
+    let public = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
+    (secret, public)
 }
 
+/// X25519 of RFC 7748 section 5, refusing the all-zero result as in section 6.1.
 fn x25519_diffie_hellman(secret_bytes: &[u8; 32], peer_public: &[u8; 32]) -> Result<[u8; 32], P2PError> {
-    use curve25519_dalek::{MontgomeryPoint, Scalar};
-    let scalar = Scalar::from_bytes_mod_order(*secret_bytes);
-    let point = MontgomeryPoint(*peer_public);
-    let shared = (point * scalar).to_bytes();
-    // Reject low-order / all-zero contributor points (RFC 7748 §6.1).
-    if shared.iter().all(|&b| b == 0) {
+    use curve25519_dalek::MontgomeryPoint;
+    let shared = MontgomeryPoint(*peer_public).mul_clamped(*secret_bytes).to_bytes();
+    if bool::from(shared.ct_eq(&[0u8; 32])) {
         return Err(P2PError::InvalidMessage);
     }
     Ok(shared)
@@ -665,7 +663,7 @@ impl HybridPqSession {
         }
     }
 
-    /// Encrypt an outbound P2P frame under the hybrid X25519+ML-KEM-768 AEAD session key.
+    /// Encrypt an outbound P2P frame under the hybrid X25519+ML-KEM-1024 AEAD session key.
     /// Wire format: `[8-byte BE sequence_counter || ChaCha20Poly1305 ciphertext+tag]`.
     pub fn encrypt_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, P2PError> {
         use chacha20poly1305::{
@@ -1323,6 +1321,54 @@ mod tests {
         match config.symmetric_decrypt(&tampered, &key) {
             Err(P2PError::DecryptionFailed) => {}
             other => panic!("expected DecryptionFailed, got {:?}", other),
+        }
+    }
+
+    /// RFC 7748 sections 5.2 and 6.1.
+    #[test]
+    fn x25519_matches_rfc7748() {
+        let bytes = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+        for (scalar, u, shared) in [
+            (
+                "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+                "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+                "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+            ),
+            (
+                "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+                "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+                "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+            ),
+        ] {
+            let got = x25519_diffie_hellman(&bytes(scalar), &bytes(u)).unwrap();
+            assert_eq!(got, bytes(shared));
+        }
+    }
+
+    /// Points of small order make the shared secret independent of our key. Clamping makes
+    /// every scalar a multiple of the cofactor, so they must give zero and be refused, for
+    /// every key and not only for some.
+    #[test]
+    fn x25519_refuses_every_low_order_point() {
+        let low_order = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ];
+        for point in low_order {
+            let point: [u8; 32] = hex::decode(point).unwrap().try_into().unwrap();
+            for _ in 0..32 {
+                let (secret, _) = generate_ephemeral_x25519();
+                assert!(
+                    x25519_diffie_hellman(&secret, &point).is_err(),
+                    "accepted low-order point {}",
+                    hex::encode(point)
+                );
+            }
         }
     }
 

@@ -1,104 +1,117 @@
 ---- MODULE RecoveryVault ----
-\* Formal specification of Supernova v3 Timelocked Recovery Vaults (OP_VAULT-style
-\* anti-coercion and hot-key-theft protection backed by offline SLH-DSA-SHAKE-256s keys).
+\* Formal specification of the consensus rules for spending a v3 Timelocked Recovery Vault.
 \*
-\* Rust sources:
-\*   supernova-core/src/types/witness_program.rs
-\*     - RecoveryVaultController::new()              -> Init
-\*     - RecoveryVaultController::begin_unvault()    -> BeginUnvault
-\*     - RecoveryVaultController::complete_withdraw() -> CompleteHotWithdraw
-\*     - RecoveryVaultController::emergency_recover() -> EmergencyRecover
-\*     - OutputDescriptor::verify_v3_vault_spend()   -> CompleteHotWithdraw / EmergencyRecover
+\* Rust source: supernova-core/src/types/witness_program.rs
+\*   - OutputDescriptor::verify_v3_vault_spend_authoritative() -> HotWithdraw, RecoverySweep
+\* The confirmation height comes from the node's UTXO set (Confirm, Reorg).
+\*
+\* The delay counts from the block that confirmed the deposit, not from an attempt to withdraw.
+\* There is no "unvaulting" step on the chain, so consensus gives no warning: once a deposit is
+\* DelayBlocks old, whoever has the hot key can spend it at once. RecoveryVaultController in the
+\* same file has such a step, but no node and no wallet uses it, and it is not modelled here.
 \*
 \* Promises:
-\*   1. HotNeverSpendsBeforeDelay: Hot key CANNOT withdraw before unlockHeight elapses.
-\*   2. MutualExclusionTerminal:   A vault is NEVER both Withdrawn and Recovered.
-\*   3. RecoveryKeyImmutable:      Hot key can never swap or mutate the committed recovery key.
+\*   1. HotNeverSpendsBeforeDelay: The hot key never spends a deposit younger than the delay,
+\*                                 whatever height the witness claims.
+\*   2. MutualExclusionTerminal:   A vault is never both withdrawn and recovered.
+\*   3. RecoveryKeyImmutable:      Only the recovery key of the commitment can sweep.
 \*   4. TerminalImpliesRecorded:   Terminal states always match their recorded outcome flags.
 
 EXTENDS Naturals
 
 CONSTANTS
-  EnforceTimelock,     \* TRUE (fixed): hot withdraw requires height >= unlockHeight
-  GuardTerminalState,  \* TRUE (fixed): terminal Withdrawn/Recovered reject further transitions
-  BindRecoveryKey      \* TRUE (fixed): commitment pins offline recovery key immutably
+  EnforceTimelock,     \* TRUE (fixed): a hot spend requires height >= confirmation + delay
+  UseChainHeight,      \* TRUE (fixed): the claimed confirmation height must match the UTXO set
+  GuardTerminalState,  \* TRUE (fixed): a spent output cannot be spent again
+  BindRecoveryKey      \* TRUE (fixed): both public keys must match the commitment
 
 VARIABLES
-  vaultState,          \* "Vaulted" | "Unvaulting" | "Withdrawn" | "Recovered"
-  height,              \* 0..4
-  unlockHeight,        \* 0..6
-  withdrawn,           \* TRUE if hot withdrawal completed
-  recovered,           \* TRUE if offline recovery sweep completed
-  prematureHotWithdraw,\* TRUE if hot withdrawal executed before unlockHeight
-  recoveryKeyMutated   \* TRUE if recovery key commitment was altered
+  vaultState,          \* "Unconfirmed" | "Vaulted" | "Withdrawn" | "Recovered"
+  height,              \* height of the next block, in which a spend would confirm
+  confirmHeight,       \* height of the block with the deposit (0: none)
+  withdrawn,           \* the hot key has spent the vault
+  recovered,           \* the recovery path has spent the vault
+  prematureHotWithdraw,\* the hot key has spent it before the delay was over
+  recoveryKeyMutated   \* a recovery key other than the committed one was accepted
 
-vars == <<vaultState, height, unlockHeight, withdrawn, recovered,
+vars == <<vaultState, height, confirmHeight, withdrawn, recovered,
           prematureHotWithdraw, recoveryKeyMutated>>
 
 DelayBlocks == 2
+MaxHeight == 6
 
 Init ==
-  /\ vaultState = "Vaulted"
-  /\ height = 0
-  /\ unlockHeight = 0
+  /\ vaultState = "Unconfirmed"
+  /\ height = 1
+  /\ confirmHeight = 0
   /\ withdrawn = FALSE
   /\ recovered = FALSE
   /\ prematureHotWithdraw = FALSE
   /\ recoveryKeyMutated = FALSE
 
 AdvanceBlock ==
-  /\ height < 4
+  /\ height < MaxHeight
   /\ height' = height + 1
-  /\ UNCHANGED <<vaultState, unlockHeight, withdrawn, recovered,
+  /\ UNCHANGED <<vaultState, confirmHeight, withdrawn, recovered,
                  prematureHotWithdraw, recoveryKeyMutated>>
 
-\* Hot key initiates unvaulting countdown (delay = 2 blocks).
-BeginUnvault ==
-  /\ vaultState = "Vaulted"
-  /\ vaultState' = "Unvaulting"
-  /\ unlockHeight' = height + DelayBlocks
-  /\ UNCHANGED <<height, withdrawn, recovered, prematureHotWithdraw, recoveryKeyMutated>>
+\* The next block confirms the deposit.
+Confirm ==
+  /\ vaultState = "Unconfirmed"
+  /\ height < MaxHeight
+  /\ vaultState' = "Vaulted"
+  /\ confirmHeight' = height
+  /\ height' = height + 1
+  /\ UNCHANGED <<withdrawn, recovered, prematureHotWithdraw, recoveryKeyMutated>>
 
-\* Hot key completes withdrawal (must wait until height >= unlockHeight).
-CompleteHotWithdraw ==
-  /\ IF GuardTerminalState
-       THEN vaultState = "Unvaulting"
-       ELSE vaultState \in {"Unvaulting", "Recovered"}
-  /\ (EnforceTimelock => height >= unlockHeight)
-  /\ prematureHotWithdraw' = IF height < unlockHeight THEN TRUE ELSE prematureHotWithdraw
+\* A reorg undoes the block with the deposit, and with it every spend. The deposit can confirm
+\* again at another height, and the delay starts again.
+Reorg ==
+  /\ vaultState # "Unconfirmed"
+  /\ vaultState' = "Unconfirmed"
+  /\ height' = confirmHeight
+  /\ confirmHeight' = 0
+  /\ withdrawn' = FALSE
+  /\ recovered' = FALSE
+  /\ UNCHANGED <<prematureHotWithdraw, recoveryKeyMutated>>
+
+Spendable(other) ==
+  \/ vaultState = "Vaulted"
+  \/ ~GuardTerminalState /\ vaultState = other
+
+\* `claimed` is the confirmation height that the spender wrote into the witness.
+HotWithdraw(claimed) ==
+  /\ Spendable("Recovered")
+  /\ UseChainHeight => claimed = confirmHeight
+  /\ EnforceTimelock => height >= claimed + DelayBlocks
+  /\ prematureHotWithdraw' =
+       (prematureHotWithdraw \/ height < confirmHeight + DelayBlocks)
   /\ vaultState' = "Withdrawn"
   /\ withdrawn' = TRUE
-  /\ UNCHANGED <<height, unlockHeight, recovered, recoveryKeyMutated>>
+  /\ UNCHANGED <<height, confirmHeight, recovered, recoveryKeyMutated>>
 
-\* Offline SLH-DSA-SHAKE-256s recovery key sweeps funds with 0 delay from Vaulted or Unvaulting.
-EmergencyRecover ==
-  /\ IF GuardTerminalState
-       THEN vaultState \in {"Vaulted", "Unvaulting"}
-       ELSE vaultState \in {"Vaulted", "Unvaulting", "Withdrawn"}
+\* No delay. `committed` tells whether the key is the one in the commitment.
+RecoverySweep(committed) ==
+  /\ Spendable("Withdrawn")
+  /\ BindRecoveryKey => committed
+  /\ recoveryKeyMutated' = (recoveryKeyMutated \/ ~committed)
   /\ vaultState' = "Recovered"
   /\ recovered' = TRUE
-  /\ UNCHANGED <<height, unlockHeight, withdrawn, prematureHotWithdraw, recoveryKeyMutated>>
-
-\* Attacker with stolen hot key attempts to substitute their own recovery key.
-AttemptKeySubstitution ==
-  /\ IF BindRecoveryKey
-       THEN UNCHANGED vars
-       ELSE /\ recoveryKeyMutated' = TRUE
-            /\ UNCHANGED <<vaultState, height, unlockHeight, withdrawn, recovered, prematureHotWithdraw>>
+  /\ UNCHANGED <<height, confirmHeight, withdrawn, prematureHotWithdraw>>
 
 Next ==
   \/ AdvanceBlock
-  \/ BeginUnvault
-  \/ CompleteHotWithdraw
-  \/ EmergencyRecover
-  \/ AttemptKeySubstitution
+  \/ Confirm
+  \/ Reorg
+  \/ \E claimed \in 0..MaxHeight : HotWithdraw(claimed)
+  \/ \E committed \in BOOLEAN : RecoverySweep(committed)
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-  /\ vaultState \in {"Vaulted", "Unvaulting", "Withdrawn", "Recovered"}
-  /\ height \in 0..4
-  /\ unlockHeight \in 0..6
+  /\ vaultState \in {"Unconfirmed", "Vaulted", "Withdrawn", "Recovered"}
+  /\ height \in 1..MaxHeight
+  /\ confirmHeight \in 0..MaxHeight
   /\ withdrawn \in BOOLEAN
   /\ recovered \in BOOLEAN
   /\ prematureHotWithdraw \in BOOLEAN

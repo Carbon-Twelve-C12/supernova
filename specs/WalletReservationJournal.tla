@@ -1,103 +1,116 @@
 ---- MODULE WalletReservationJournal ----
-\* Formal specification of the Crash- & Reorg-Safe Wallet UTXO Reservation Journal.
+\* Formal specification of the crash- and reorg-safe journal of wallet coins used by a payment.
 \*
 \* Rust sources:
 \*   wallet/src/quantum_wallet/reservation_journal.rs
-\*     - ReservationJournal::open()                        -> Init / CrashRestart
-\*     - ReservationJournal::reserve()                     -> ReserveUtxo
-\*     - ReservationJournal::mark_submitted_uncertain()    -> PersistUncertain
-\*     - (RPC broadcast after PersistUncertain)            -> BroadcastTx
-\*     - ReservationJournal::confirm_spent()               -> ConfirmSpent
-\*     - ReservationJournal::abandon()                     -> AbandonToTombstone
-\*     - ReservationJournal::release_abandoned_tombstone() -> ReleaseTombstone
+\*     - reserve()                  -> ReserveUtxo
+\*     - mark_submitted_uncertain() -> PersistUncertain, PersistFails
+\*     - confirm_spent_by_outpoint() -> ConfirmSpent
+\*     - abandon()                  -> AbandonToTombstone
+\*     - release_abandoned_tombstone() -> ReleaseTombstone
+\*     - open()                     -> CrashRestart
+\*   node/src/wallet_manager.rs
+\*     - submit_transaction_to_mempool() -> all of the above in order, then BroadcastTx
+\*     - rebroadcast_unconfirmed()       -> BroadcastTx again; frees what was never sent
+\*
+\* One coin and its payment. Of the writes that can fail, only the one right before sending is
+\* modelled. A payment that can never confirm, because another of its inputs is gone, keeps its
+\* coins locked: nothing here promises that a locked coin becomes free again.
 \*
 \* Promises:
-\*   1. NoDoubleReservation:               An already-locked UTXO is never reserved twice.
-\*   2. BroadcastRequiresPersistedUncertain: Broadcast never occurs before SubmittedUncertain is persisted.
-\*   3. ConfirmedSpentIsTerminal:          Once ConfirmedSpent, a UTXO never re-enters Available/Reserved.
-\*   4. UncertainSurvivesCrash:            A crash after SubmittedUncertain never resets the UTXO to Available.
+\*   1. NoDoubleReservation:               A coin of a payment that was sent is never reserved again.
+\*   2. BroadcastRequiresPersistedUncertain: Nothing is sent before SubmittedUncertain is on disk.
+\*   3. ConfirmedSpentIsTerminal:          Once ConfirmedSpent, a coin is never released, also
+\*                                         not after a reorg.
+\*   4. UncertainSurvivesCrash:            The coin of a sent payment stays locked on disk.
 
 EXTENDS Naturals
 
 CONSTANTS
-  GuardUncertainSurvivesCrash \* TRUE (fixed): journal fsyncs SubmittedUncertain to disk before broadcast
+  GuardUncertainSurvivesCrash, \* TRUE (fixed): the journal is on disk, not only in memory
+  UndoFailedWrite,             \* TRUE (fixed): memory never runs ahead of a failed write
+  KeepConfirmed                \* TRUE (fixed): ConfirmedSpent is terminal
 
 VARIABLES
-  resState,            \* "Available" | "Reserved" | "SubmittedUncertain" | "ConfirmedSpent" | "AbandonedTombstone"
-  persistedUncertain,  \* TRUE once SubmittedUncertain has been fsynced to disk
-  broadcastSent,       \* TRUE if RPC broadcast was issued
-  doubleReserved,      \* TRUE if a second reservation acquired an already-locked outpoint
-  broadcastUnpersisted,\* TRUE if broadcast happened without persisted SubmittedUncertain
-  resurrectedConfirmed \* TRUE if ConfirmedSpent was ever released or re-reserved
+  resState,            \* state in memory: "Available" | "Reserved" | "SubmittedUncertain"
+                       \*                  | "ConfirmedSpent" | "AbandonedTombstone"
+  diskState,           \* state on disk
+  broadcastSent,       \* the payment was sent to the network
+  doubleReserved,      \* the coin was reserved again after that
+  broadcastUnpersisted,\* the payment was sent while the disk did not say so
+  resurrectedConfirmed \* the coin was released after a confirmation
 
-vars == <<resState, persistedUncertain, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+vars == <<resState, diskState, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
 
 Init ==
   /\ resState = "Available"
-  /\ persistedUncertain = FALSE
+  /\ diskState = "Available"
   /\ broadcastSent = FALSE
   /\ doubleReserved = FALSE
   /\ broadcastUnpersisted = FALSE
   /\ resurrectedConfirmed = FALSE
 
-\* ReservationJournal::reserve()
+Write(state) == resState' = state /\ diskState' = state
+
 ReserveUtxo ==
   /\ resState = "Available"
-  /\ resState' = "Reserved"
-  /\ UNCHANGED <<persistedUncertain, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+  /\ Write("Reserved")
+  /\ doubleReserved' = (doubleReserved \/ broadcastSent)
+  /\ UNCHANGED <<broadcastSent, broadcastUnpersisted, resurrectedConfirmed>>
 
-\* ReservationJournal::mark_submitted_uncertain() (fsync BEFORE RPC broadcast)
 PersistUncertain ==
   /\ resState = "Reserved"
-  /\ resState' = "SubmittedUncertain"
-  /\ persistedUncertain' = TRUE
+  /\ Write("SubmittedUncertain")
   /\ UNCHANGED <<broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
 
-\* RPC sendrawtransaction (only after PersistUncertain)
+\* The disk is full, for example. The caller reports an error and does not send.
+PersistFails ==
+  /\ resState = "Reserved"
+  /\ resState' = IF UndoFailedWrite THEN "Reserved" ELSE "SubmittedUncertain"
+  /\ UNCHANGED <<diskState, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+
+\* First sending and every repetition. A confirmed payment is sent again for a while, because a
+\* reorg can undo the confirmation.
 BroadcastTx ==
-  /\ resState = "SubmittedUncertain"
-  /\ ~broadcastSent
+  /\ resState \in {"SubmittedUncertain", "ConfirmedSpent"}
   /\ broadcastSent' = TRUE
-  /\ broadcastUnpersisted' = (broadcastUnpersisted \/ ~persistedUncertain)
-  /\ UNCHANGED <<resState, persistedUncertain, doubleReserved, resurrectedConfirmed>>
+  /\ broadcastUnpersisted' =
+       (broadcastUnpersisted \/ diskState \notin {"SubmittedUncertain", "ConfirmedSpent"})
+  /\ UNCHANGED <<resState, diskState, doubleReserved, resurrectedConfirmed>>
 
-\* Crash & restart (ReservationJournal::open() recovers persisted journal)
+\* Possible in every state. Only what is on disk is left.
 CrashRestart ==
-  /\ resState = "SubmittedUncertain"
-  /\ IF GuardUncertainSurvivesCrash THEN
-       /\ resState' = "SubmittedUncertain"
-       /\ UNCHANGED <<persistedUncertain, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
-     ELSE
-       \* Broken pre-fix behavior: in-memory lock lost on crash -> outpoint resets to Available
-       \* while broadcastSent is already TRUE, enabling a double-spend reservation!
-       /\ resState' = "Available"
-       /\ persistedUncertain' = FALSE
-       /\ doubleReserved' = (doubleReserved \/ broadcastSent)
-       /\ UNCHANGED <<broadcastSent, broadcastUnpersisted, resurrectedConfirmed>>
-
-\* ReservationJournal::confirm_spent()
-ConfirmSpent ==
-  /\ resState \in {"SubmittedUncertain", "AbandonedTombstone"}
-  /\ resState' = "ConfirmedSpent"
-  /\ UNCHANGED <<persistedUncertain, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
-
-\* ReservationJournal::abandon()
-AbandonToTombstone ==
-  /\ resState \in {"Reserved", "SubmittedUncertain"}
-  /\ resState' = "AbandonedTombstone"
-  /\ UNCHANGED <<persistedUncertain, broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
-
-\* ReservationJournal::release_abandoned_tombstone() (only when unbroadcast or verified absent)
-ReleaseTombstone ==
-  /\ resState = "AbandonedTombstone"
-  /\ ~broadcastSent
-  /\ resState' = "Available"
-  /\ persistedUncertain' = FALSE
+  /\ IF GuardUncertainSurvivesCrash
+       THEN resState' = diskState /\ UNCHANGED diskState
+       ELSE Write("Available")
   /\ UNCHANGED <<broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+
+ConfirmSpent ==
+  /\ resState = "SubmittedUncertain"
+  /\ broadcastSent
+  /\ Write("ConfirmedSpent")
+  /\ UNCHANGED <<broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+
+\* The node gives up a payment only if it did not send it: our own mempool refused it, or the
+\* node stopped before SubmittedUncertain was on disk.
+AbandonToTombstone ==
+  /\ \/ resState = "Reserved"
+     \/ resState = "SubmittedUncertain" /\ ~broadcastSent
+  /\ Write("AbandonedTombstone")
+  /\ UNCHANGED <<broadcastSent, doubleReserved, broadcastUnpersisted, resurrectedConfirmed>>
+
+\* Also after a crash between AbandonToTombstone and this step.
+ReleaseTombstone ==
+  /\ \/ resState = "AbandonedTombstone"
+     \/ ~KeepConfirmed /\ resState = "ConfirmedSpent"
+  /\ Write("Available")
+  /\ resurrectedConfirmed' = (resurrectedConfirmed \/ resState = "ConfirmedSpent")
+  /\ UNCHANGED <<broadcastSent, doubleReserved, broadcastUnpersisted>>
 
 Next ==
   \/ ReserveUtxo
   \/ PersistUncertain
+  \/ PersistFails
   \/ BroadcastTx
   \/ CrashRestart
   \/ ConfirmSpent
@@ -106,9 +119,11 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+States == {"Available", "Reserved", "SubmittedUncertain", "ConfirmedSpent", "AbandonedTombstone"}
+
 TypeOK ==
-  /\ resState \in {"Available", "Reserved", "SubmittedUncertain", "ConfirmedSpent", "AbandonedTombstone"}
-  /\ persistedUncertain \in BOOLEAN
+  /\ resState \in States
+  /\ diskState \in States
   /\ broadcastSent \in BOOLEAN
   /\ doubleReserved \in BOOLEAN
   /\ broadcastUnpersisted \in BOOLEAN
@@ -121,6 +136,7 @@ BroadcastRequiresPersistedUncertain == ~broadcastUnpersisted
 ConfirmedSpentIsTerminal == ~resurrectedConfirmed
 
 UncertainSurvivesCrash ==
-  broadcastSent => resState \in {"SubmittedUncertain", "ConfirmedSpent", "AbandonedTombstone"}
+  broadcastSent => /\ resState \in {"SubmittedUncertain", "ConfirmedSpent"}
+                   /\ diskState \in {"SubmittedUncertain", "ConfirmedSpent"}
 
 ====

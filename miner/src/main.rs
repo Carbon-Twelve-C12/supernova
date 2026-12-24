@@ -422,6 +422,68 @@ fn mine_header_parallel(
     (solved, total_hashes.load(Ordering::Relaxed))
 }
 
+/// What became of a solved block.
+#[derive(Debug, PartialEq)]
+enum Submission {
+    Accepted,
+    /// The node looked at the block and refused it.
+    Rejected(String),
+    /// The node never answered in time for the block to matter.
+    Dropped(String),
+}
+
+/// Submit a solved block, and keep trying while the node is unreachable or busy.
+///
+/// The block is worth a whole reward until another one takes its place.
+async fn submit_block(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+    block_hex: &str,
+    (hash, previous): (&str, &str),
+    stop: &AtomicBool,
+    delay: Duration,
+) -> Submission {
+    // Attempts at a node that is up. One that is down has no other work for the miner.
+    const MAX_ATTEMPTS: u32 = 20;
+    let mut attempts = 0;
+    let mut retried = false;
+    loop {
+        let refusal =
+            match rpc_call(client, url, api_key, "submitblock", json!([block_hex])).await {
+                Ok(Value::Null) => return Submission::Accepted,
+                Ok(other) => Ok(excerpt(&other.to_string())),
+                // The node itself answered; anything else says nothing about the block.
+                Err(e) if e.starts_with("RPC error") => Ok(e),
+                Err(e) => Err(e),
+            };
+        if let (Ok(reason), false) = (&refusal, retried) {
+            return Submission::Rejected(reason.clone());
+        }
+        // An earlier attempt may have arrived although its answer did not.
+        let tip = rpc_call(client, url, api_key, "getbestblockhash", json!([])).await;
+        if let Ok(Value::String(tip)) = &tip {
+            if tip.eq_ignore_ascii_case(hash) {
+                return Submission::Accepted;
+            }
+            if !tip.eq_ignore_ascii_case(previous) {
+                return Submission::Dropped("another block took its place".to_string());
+            }
+            attempts += 1;
+        }
+        let error = match refusal {
+            Ok(reason) => return Submission::Rejected(reason),
+            Err(e) => e,
+        };
+        if attempts >= MAX_ATTEMPTS || stop.load(Ordering::Relaxed) {
+            return Submission::Dropped(error);
+        }
+        warn!("submitblock failed: {}. Trying again", error);
+        retried = true;
+        tokio::time::sleep(delay).await;
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -636,31 +698,29 @@ async fn main() {
                 }
             };
 
-            match rpc_call(
+            let submission = submit_block(
                 &client,
                 &cli.rpc_url,
                 cli.api_key.as_deref(),
-                "submitblock",
-                json!([block_hex]),
+                &block_hex,
+                (&block_hash, &tpl.previousblockhash),
+                &stop_flag,
+                Duration::from_secs(3),
             )
-            .await
-            {
-                Ok(Value::Null) => {
+            .await;
+            match submission {
+                Submission::Accepted => {
                     mined_count += 1;
                     info!(
                         "Block #{} ACCEPTED by node! hash={} (total mined: {})",
                         tpl.height, block_hash, mined_count
                     );
                 }
-                Ok(other) => {
-                    warn!(
-                        "Block #{} rejected by node: {}",
-                        tpl.height,
-                        excerpt(&other.to_string())
-                    );
+                Submission::Rejected(reason) => {
+                    warn!("Block #{} rejected by node: {}", tpl.height, reason);
                 }
-                Err(e) => {
-                    warn!("submitblock failed: {}", e);
+                Submission::Dropped(reason) => {
+                    warn!("Block #{} was not submitted: {}", tpl.height, reason);
                 }
             }
         } else {
@@ -1057,6 +1117,91 @@ mod tests {
         }
         for url in ["http://127.0.0.1:8332", "http://[::1]:8332", "http://localhost", "https://node.example"] {
             assert!(!is_plain_remote(url), "{url}");
+        }
+    }
+
+    /// Answer the requests in turn, the last answer again and again. Returns their methods.
+    fn serve_in_turn(responses: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&methods);
+        std::thread::spawn(move || {
+            for (n, mut stream) in listener.incoming().flatten().enumerate() {
+                let mut request = Vec::new();
+                let mut part = [0u8; 4096];
+                while !request.ends_with(b"}") {
+                    match stream.read(&mut part) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let body = request.split("\r\n\r\n").nth(1).unwrap_or("{}").to_string();
+                let body: Value = serde_json::from_str(&body).unwrap();
+                seen.lock().unwrap().push(body["method"].as_str().unwrap().to_string());
+                let _ = stream.write_all(responses[n.min(responses.len() - 1)].as_bytes());
+            }
+        });
+        (url, methods)
+    }
+
+    async fn submit(responses: Vec<String>, stop: bool) -> (Submission, usize) {
+        let (url, methods) = serve_in_turn(responses);
+        let result = submit_block(
+            &http_client().unwrap(),
+            &url,
+            None,
+            "00",
+            ("aa", "bb"),
+            &AtomicBool::new(stop),
+            Duration::from_millis(1),
+        )
+        .await;
+        let methods = methods.lock().unwrap();
+        (result, methods.iter().filter(|m| *m == "submitblock").count())
+    }
+
+    /// A solved block is worth a whole reward. One failed request must not lose it.
+    #[tokio::test]
+    async fn a_solved_block_survives_a_failed_submission() {
+        let answer = |result: Value| http("200 OK", "", &json!({ "result": result }).to_string());
+        let busy = || http("429 Too Many Requests", "", "{}");
+        let tip = |hash: &str| answer(json!(hash));
+
+        // Busy, then no answer at all, then accepted.
+        let lost = String::new();
+        let turns = vec![busy(), tip("bb"), lost.clone(), lost.clone(), answer(Value::Null)];
+        assert_eq!(submit(turns, false).await, (Submission::Accepted, 3));
+
+        // The first attempt arrived, but its answer was lost.
+        let turns = vec![lost.clone(), tip("aa")];
+        assert_eq!(submit(turns, false).await, (Submission::Accepted, 1));
+        let turns = vec![lost, tip("bb"), answer(json!("duplicate")), tip("aa")];
+        assert_eq!(submit(turns, false).await, (Submission::Accepted, 2));
+    }
+
+    #[tokio::test]
+    async fn submitting_ends_when_there_is_nothing_to_gain() {
+        let answer = |result: Value| http("200 OK", "", &json!({ "result": result }).to_string());
+        let busy = || http("429 Too Many Requests", "", "{}");
+
+        // Refused by the node.
+        let refused = json!({ "error": { "code": -25, "message": "bad" } }).to_string();
+        for refusal in [answer(json!("duplicate")), http("200 OK", "", &refused)] {
+            let (result, attempts) = submit(vec![refusal], false).await;
+            assert!(matches!(result, Submission::Rejected(_)), "{result:?}");
+            assert_eq!(attempts, 1);
+        }
+        // Another block came first, the miner is stopping, or the node never takes it.
+        for (turns, stop, expected) in [
+            (vec![busy(), answer(json!("cc"))], false, 1),
+            (vec![busy()], true, 1),
+            (vec![[busy(), answer(json!("bb"))]; 20].concat(), false, 20),
+        ] {
+            let (result, attempts) = submit(turns, stop).await;
+            assert!(matches!(result, Submission::Dropped(_)), "{result:?}");
+            assert_eq!(attempts, expected);
         }
     }
 }

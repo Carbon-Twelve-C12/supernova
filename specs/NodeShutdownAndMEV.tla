@@ -13,6 +13,10 @@
 \*   1. ShutdownPhaseMonotonic: Shutdown phase NEVER regresses (e.g. Flushing -> Preparing).
 \*   2. EarlyRevealPreservesCommitment: Attempting reveal before min_wait NEVER deletes commitment.
 \*   3. NoDoubleShutdown: Once shutdown starts, concurrent shutdown() cannot reset phase.
+\*
+\* Used by running nodes: ShutdownCoordinator yes; MEVProtection no, because no node uses its pool
+\* (SecureTransactionPool).
+\* NoDoubleShutdown is not checked on its own; it follows from ShutdownPhaseMonotonic.
 
 EXTENDS Naturals
 

@@ -1,0 +1,7 @@
+{"state":{"vaultState":"Unconfirmed","height":1,"confirmHeight":0,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"Confirm","state":{"vaultState":"Vaulted","height":2,"confirmHeight":1,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"AdvanceBlock","state":{"vaultState":"Vaulted","height":3,"confirmHeight":1,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"HotWithdraw","state":{"vaultState":"Withdrawn","height":3,"confirmHeight":1,"withdrawn":true,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"Reorg","state":{"vaultState":"Unconfirmed","height":1,"confirmHeight":0,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"Confirm","state":{"vaultState":"Vaulted","height":2,"confirmHeight":1,"withdrawn":false,"recovered":false,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}
+{"action":"RecoverySweep","state":{"vaultState":"Recovered","height":2,"confirmHeight":1,"withdrawn":false,"recovered":true,"prematureHotWithdraw":false,"recoveryKeyMutated":false}}

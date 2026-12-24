@@ -15,8 +15,9 @@
       "green-verification": 4
     },
     "specs_verified": 15,
-    "broken_mutations_proven": 17,
-    "conformance_traces_verified": 15,
+    "broken_mutations_proven": 27,
+    "conformance_traces_verified": 16,
+    "conformance_traces_compared_with_rust_runs": 4,
     "verified": 25
   },
   "state_machines": [
@@ -29,6 +30,7 @@
       "category": "implicit-booleans",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/OracleSlashing.tla",
       "verified_cfg": "specs/OracleSlashing.cfg",
       "broken_cfgs": [
@@ -51,6 +53,7 @@
       "category": "unenforced-enum",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/KeyRotation.tla",
       "verified_cfg": "specs/KeyRotation.cfg",
       "broken_cfgs": [
@@ -73,6 +76,7 @@
       "category": "unenforced-enum",
       "severity": "P1",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/LightningChannel.tla",
       "verified_cfg": "specs/LightningChannel.cfg",
       "broken_cfgs": [
@@ -95,6 +99,7 @@
       "category": "split-brain-mirror",
       "severity": "P1",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/LightningChannel.tla",
       "verified_cfg": "specs/LightningChannel.cfg",
       "broken_cfgs": [
@@ -137,6 +142,7 @@
       "category": "unenforced-enum",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/AtomicSwapHTLC.tla",
       "verified_cfg": "specs/AtomicSwapHTLC.cfg",
       "broken_cfgs": [
@@ -158,6 +164,7 @@
       "category": "unenforced-enum",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/AtomicSwapHTLC.tla",
       "verified_cfg": "specs/AtomicSwapHTLC.cfg",
       "broken_cfgs": [
@@ -387,6 +394,7 @@
       "category": "unenforced-enum",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/NodeShutdownAndMEV.tla",
       "verified_cfg": "specs/NodeShutdownAndMEV.cfg",
       "broken_cfgs": [
@@ -406,6 +414,7 @@
       "category": "implicit-collections",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/NodeShutdownAndMEV.tla",
       "verified_cfg": "specs/NodeShutdownAndMEV.cfg",
       "broken_cfgs": [
@@ -426,6 +435,7 @@
       "severity": "P0",
       "status": "verified",
       "defect": "stop() holds std::sync::Mutex<bool> across .await while background task tries to lock it to exit -> guaranteed 5s deadlock.",
+      "used_by_nodes": false,
       "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
@@ -438,6 +448,7 @@
       "severity": "P0",
       "status": "verified",
       "defect": "DashMap self-deadlocks in is_peer_banned/update_peer_reputation/record_failed_attempt; expired bans leave PeerInfo.state == Banned forever; blind update_peer_state().",
+      "used_by_nodes": false,
       "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
@@ -450,6 +461,7 @@
       "severity": "P0",
       "status": "verified",
       "defect": "Lock-order inversion between cleanup_expired() and get_stats(); failed challenge stays active for unlimited brute-force retries.",
+      "used_by_nodes": true,
       "spec": "specs/NodeLifecyclePeerIdentity.tla"
     },
     {
@@ -495,6 +507,7 @@
       "severity": "P1",
       "status": "verified",
       "defect": "flush() marks Clean and drops tombstones BEFORE db.save()?; separate Option<UnspentOutput> + state allows impossible combos.",
+      "used_by_nodes": false,
       "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
@@ -507,6 +520,7 @@
       "severity": "P1",
       "status": "verified",
       "defect": "initialize_with_genesis() checks current_height > 0 while genesis height is 0, permitting genesis overwrite.",
+      "used_by_nodes": true,
       "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
@@ -519,6 +533,7 @@
       "severity": "P1",
       "status": "verified",
       "defect": "load() replays WAL into self.utxos and immediately overwrites *utxos = loaded_utxos, discarding replayed entries.",
+      "used_by_nodes": false,
       "spec": "specs/NodeStorageIntegrity.tla"
     },
     {
@@ -801,15 +816,18 @@
       "crate": "node",
       "symbol": "ChainState::reorganize_to / move_tip / resume_reorganization",
       "file": "node/src/storage/persistence.rs",
-      "lines": "1755-1960",
+      "lines": "1764-2003",
       "category": "consensus-fork-choice",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/MostWorkReorg.tla",
       "verified_cfg": "specs/MostWorkReorg.cfg",
       "broken_cfgs": [
         "specs/MostWorkReorgBroken.cfg",
-        "specs/MostWorkReorgNoReturn.cfg"
+        "specs/MostWorkReorgNoReturn.cfg",
+        "specs/MostWorkReorgNoCheck.cfg",
+        "specs/MostWorkReorgMixed.cfg"
       ],
       "invariants": [
         "OneBranchActive",
@@ -828,6 +846,7 @@
       "category": "implicit-booleans",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/WalletKeystoreUtxo.tla",
       "verified_cfg": "specs/WalletKeystoreUtxo.cfg",
       "broken_cfgs": [
@@ -848,6 +867,7 @@
       "category": "implicit-collections",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/WalletKeystoreUtxo.tla",
       "verified_cfg": "specs/WalletKeystoreUtxo.cfg",
       "broken_cfgs": [
@@ -935,6 +955,7 @@
       "category": "implicit-booleans",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/MinerLifecycle.tla",
       "verified_cfg": "specs/MinerLifecycle.cfg",
       "broken_cfgs": [
@@ -957,6 +978,7 @@
       "category": "implicit-booleans",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/MinerLifecycle.tla",
       "verified_cfg": "specs/MinerLifecycle.cfg",
       "broken_cfgs": [
@@ -1031,6 +1053,7 @@
       "category": "implicit-options",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/GreenOracleRegistry.tla",
       "verified_cfg": "specs/GreenOracleRegistry.cfg",
       "broken_cfgs": [
@@ -1051,6 +1074,7 @@
       "category": "implicit-sentinel",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/GreenOracleRegistry.tla",
       "verified_cfg": "specs/GreenOracleRegistry.cfg",
       "broken_cfgs": [
@@ -1092,6 +1116,7 @@
       "category": "consensus-fork-choice",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": false,
       "spec": "specs/ConsensusForkChoice.tla",
       "verified_cfg": "specs/ConsensusForkChoice.cfg",
       "broken_cfgs": [
@@ -1114,10 +1139,15 @@
       "category": "monetary-conservation",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/MonetarySupplyConservation.tla",
       "verified_cfg": "specs/MonetarySupplyConservation.cfg",
       "broken_cfgs": [
-        "specs/MonetarySupplyConservationBroken.cfg"
+        "specs/MonetarySupplyConservationBroken.cfg",
+        "specs/MonetarySupplyConservationUncapped.cfg",
+        "specs/MonetarySupplyConservationImmature.cfg",
+        "specs/MonetarySupplyConservationDoubleSpend.cfg",
+        "specs/MonetarySupplyConservationInflated.cfg"
       ],
       "invariants": [
         "HardCapNeverExceeded",
@@ -1131,16 +1161,19 @@
     {
       "id": "SM-CORE-30",
       "crate": "supernova-core",
-      "symbol": "RecoveryVaultController / OutputDescriptor (v3 Timelocked Recovery Vault)",
+      "symbol": "OutputDescriptor::verify_v3_vault_spend_authoritative (v3 Timelocked Recovery Vault)",
       "file": "supernova-core/src/types/witness_program.rs",
-      "lines": "350-650",
+      "lines": "523-603",
       "category": "vault-lifecycle",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/RecoveryVault.tla",
       "verified_cfg": "specs/RecoveryVault.cfg",
       "broken_cfgs": [
-        "specs/RecoveryVaultBroken.cfg"
+        "specs/RecoveryVaultBroken.cfg",
+        "specs/RecoveryVaultForgedHeight.cfg",
+        "specs/RecoveryVaultKeySwap.cfg"
       ],
       "invariants": [
         "HotNeverSpendsBeforeDelay",
@@ -1159,10 +1192,13 @@
       "category": "utxo-reservation-wal",
       "severity": "P0",
       "status": "verified-and-hardened",
+      "used_by_nodes": true,
       "spec": "specs/WalletReservationJournal.tla",
       "verified_cfg": "specs/WalletReservationJournal.cfg",
       "broken_cfgs": [
-        "specs/WalletReservationJournalBroken.cfg"
+        "specs/WalletReservationJournalBroken.cfg",
+        "specs/WalletReservationJournalFailedWrite.cfg",
+        "specs/WalletReservationJournalUnconfirm.cfg"
       ],
       "invariants": [
         "NoDoubleReservation",

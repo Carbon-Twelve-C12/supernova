@@ -32,7 +32,7 @@ Adopt a three-pillar **Formal State Machine Architecture** backed by [`everystat
    - Exercise real Rust state machines in tests that emit JSONL traces (`specs/traces/*.jsonl`) and check them against the TLA+ specs via `everystate conform`.
 
 3. **Unified Registry & Agent Experience (`specs/registry.json`, `AGENTS.md`, `.claude/skills/formal-verification/`)**
-   - Maintain `specs/registry.json` as the single machine-readable catalog of all 82 state machines across the workspace (verified, spec-only, and cataloged).
+   - Maintain `specs/registry.json` as the single machine-readable catalog of all 87 state machines across the workspace (verified, spec-only, and cataloged).
    - Provide `./scripts/verify-specs.sh` (with `--json` output for CI and coding agents) and `.github/workflows/formal-verification.yml`.
    - Ship the `everystate` formal-verification skill and `AGENTS.md` instructions so both human developers and AI coding agents verify state-machine changes automatically before merging.
 
@@ -48,4 +48,4 @@ Adopt a three-pillar **Formal State Machine Architecture** backed by [`everystat
 ### Negative / Trade-offs
 - Models are finite and bounded (e.g., 2-3 retries, bounded chain height); a model pass guarantees safety/liveness within those bounds and assumptions, not a full-program proof.
 - Keeping `specs/*.tla` synchronized with Rust edits requires discipline — mitigated by `everystate conform` trace checks, `AGENTS.md`, and path-filtered CI in `.github/workflows/formal-verification.yml`.
-- All 8 formally verified specifications (covering `supernova-core`, `node`, `wallet`, `miner`, and `green-verification`) have matching Rust guards, broken-mutation proofs, and `everystate conform` traces; the remaining cataloged lower-severity state machines in `specs/registry.json` can be promoted incrementally using the skill in `specs/FORMAL_VERIFICATION_SKILL.md`.
+- All 15 specifications have broken-mutation proofs and `everystate conform` traces. Rust tests compare the traces of 3 of them with the code; the others were written by hand. Several specs cover library code that running nodes do not use (see `AGENTS.md`); the remaining cataloged lower-severity state machines in `specs/registry.json` can be promoted incrementally using the skill in `specs/FORMAL_VERIFICATION_SKILL.md`.

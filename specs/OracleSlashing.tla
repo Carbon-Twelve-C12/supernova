@@ -14,6 +14,10 @@
 \*   3. OverturnedNeverSlashes:  An overturned proposal never deducts stake.
 \*   4. NoContestAfterFinal:   A finalized (Executed/Overturned) proposal cannot be contested.
 \*   5. EventuallyResolvable:  Every proposed slash can eventually reach a terminal state.
+\*
+\* Used by running nodes: no.
+\* The environmental oracle registry is library code that the node does not call.
+\* NoContestAfterFinal and EventuallyResolvable are not checked.
 
 EXTENDS Naturals
 

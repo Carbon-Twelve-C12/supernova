@@ -13,7 +13,7 @@ This Docker image contains everything needed to run a Supernova blockchain node.
 ```bash
 # Run a full node with default settings
 docker run -d --name supernova-node \
-  -p 9333:9333 -p 9332:9332 -p 9090:9090 \
+  -p 9333:9333 -p 127.0.0.1:9332:9332 -p 127.0.0.1:9090:9090 \
   -v supernova-data:/home/supernova/data \
   mjohnson518/supernova:latest
 ```
@@ -61,7 +61,7 @@ The container exposes the following ports:
 
 ```bash
 docker run -d --name supernova-node \
-  -p 9333:9333 -p 9332:9332 -p 9090:9090 \
+  -p 9333:9333 -p 127.0.0.1:9332:9332 -p 127.0.0.1:9090:9090 \
   -v supernova-data:/home/supernova/data \
   -v supernova-checkpoints:/home/supernova/checkpoints \
   -v supernova-logs:/home/supernova/logs \
@@ -75,7 +75,7 @@ docker run -d --name supernova-node \
 
 ```bash
 docker run -d --name supernova-miner \
-  -p 9333:9333 -p 9332:9332 -p 9090:9090 \
+  -p 9333:9333 -p 127.0.0.1:9332:9332 -p 127.0.0.1:9090:9090 \
   -v supernova-data:/home/supernova/data \
   -v supernova-checkpoints:/home/supernova/checkpoints \
   -v supernova-logs:/home/supernova/logs \
@@ -90,7 +90,7 @@ docker run -d --name supernova-miner \
 
 ```bash
 docker run -d --name supernova-explorer \
-  -p 9333:9333 -p 9332:9332 -p 9090:9090 -p 8080:8080 \
+  -p 9333:9333 -p 127.0.0.1:9332:9332 -p 127.0.0.1:9090:9090 -p 8080:8080 \
   -v supernova-data:/home/supernova/data \
   -v supernova-checkpoints:/home/supernova/checkpoints \
   -v supernova-logs:/home/supernova/logs \

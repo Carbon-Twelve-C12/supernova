@@ -16,10 +16,10 @@ Modern digital stores of value face a converging, dual-horizon cryptographic cri
 
 1. **Finalized Pure-Rust NIST Post-Quantum Cryptography (FIPS 202 / 203 / 204 / 205):** `SHA3-512` Proof-of-Work, `ML-DSA-65` (`v0`) and `ML-DSA-87` (`v1`, NIST Level 5, module rank $k=8$) transaction signatures, **zero-lattice `SLH-DSA-SHAKE-256s` hash-only Cold Vaults (`v2`)**, deterministic 24-word BIP39 post-quantum HD wallets, and a **Hybrid `X25519 + ML-KEM-1024` (NIST Level 5, $k=4$)** handshake between P2P peers over `libp2p 0.57`. In `v1.0` the P2P traffic itself is encrypted with Noise XX (X25519); encryption with the hybrid session keys is planned for `v1.1` (see §4.3).
 2. **SegWit Witness Separation & Crypto-Agile Output Descriptors (`v0`–`v15`):** Distinct `txid`/`wtxid`, a 4:1 witness weight discount (`MAX_BLOCK_WEIGHT = 16,000,000 WU`), BIP-141-style coinbase witness commitments, and >97% per-transaction archival witness pruning (`prune_witnesses()`), achieving **13.7–18.4 sustained L1 TPS** (2.0×–2.6× Bitcoin L1) while keeping full validation runnable on consumer hardware.
-3. **Native `v3` Timelocked Recovery Vaults (`OP_VAULT`-Style Anti-Coercion & AI-Agent-Safe Custody):** Opt-in UTXO vaults pairing consensus-enforced timelocked `ML-DSA` hot spends with **0-block-delay offline `SLH-DSA-SHAKE-256s` emergency recovery sweeps** — protecting against hot-key theft, physical coercion, and compromised autonomous AI agents without weakening base UTXO finality.
+3. **Native `v3` Timelocked Recovery Vaults (Deposit-Relative Anti-Coercion & AI-Agent-Safe Custody):** Opt-in UTXO vaults pairing consensus-enforced deposit-relative timelocked `ML-DSA` hot spends with **0-block-delay offline `SLH-DSA-SHAKE-256s` emergency recovery sweeps** — protecting against hot-key theft, physical coercion, and compromised autonomous AI agents without weakening base UTXO finality.
 4. **Trustless 1-Click BTC → SNV Atomic Swaps & Post-Quantum Lightning:** A non-custodial SHA-256 HTLC Liquidity Router enabling Bitcoin holders to migrate directly into post-quantum `v2`/`v3` vaults with zero bridge custodians, alongside sub-second (`< 500 ms`) post-quantum Lightning payment channels (`10,000–100,000+ TPS`).
 5. **Fair-Launch Monetary Hard Cap & Zero-Tax Green Accountability:** Strict **42,000,000 SNV** maximum supply (`50 SNV` initial subsidy, halving every `420,000` blocks at a `150 s` cadence), **0% premine, 0% foundation reserve, and 0% mandatory protocol tax** (100% of block rewards go directly to miners), paired with bonded `ML-DSA` green oracle committees verifying voluntary Renewable Energy Certificates (RECs) and carbon-offset retirements.
-6. **40/40 Executable TLA+ Formal Verification, Panic-Free Rust (`ADR-0009`) & Agent Interoperability:** Machine-checked invariants across **85 cataloged state machines** via zero-Java `everystate` TLA+ models, broken-mutation proofs, and Rust execution conformance traces, complemented by deterministic reproducible release builds and a non-custodial Model Context Protocol server (`supernova-mcp`) for AI-agent chain inspection and node/miner operations.
+6. **58/58 Executable TLA+ Formal Verification, Panic-Free Rust (`ADR-0009`) & Agent Interoperability:** Machine-checked invariants across **87 cataloged state machines** via zero-Java `everystate` TLA+ models, broken-mutation proofs, and Rust execution conformance traces, complemented by deterministic reproducible release builds and a non-custodial Model Context Protocol server (`supernova-mcp`) for AI-agent chain inspection and node/miner operations.
 
 ---
 
@@ -135,7 +135,7 @@ ASN/IP-subnet peer diversity caps and commit-reveal mempool MEV protection are s
 
 ---
 
-## 5. `v3` Timelocked Recovery Vaults (`OP_VAULT`-Style Custody)
+## 5. `v3` Timelocked Recovery Vaults (Deposit-Relative Recovery Custody)
 
 Supernova solves self-custody theft and physical coercion **without weakening normal UTXO finality** (unlike global account-level reversible transactions).
 
@@ -152,10 +152,10 @@ where vault_commitment = SHA3-512("supernova-vault-v3" || SHA3-512(hot_pk)[..32]
      $$\text{current\_height} \ge \text{utxo\_confirm\_height} + \text{delay\_blocks}$$
    - Any spend attempt prior to the elapsed block delay is rejected by consensus (`HotNeverSpendsBeforeDelay` proved in `specs/RecoveryVault.tla`).
 2. **Path B — `RecoverySweep` (0-Delay Offline `SLH-DSA-SHAKE-256s` or `ML-DSA-87`):**
-   - Reveals `(hot_pk_hash, recovery_pk, signature)`, proves `vault_commitment` matches, verifies `vault_recovery_sighash`, and **executes immediately with zero block delay** — sweeping funds to a fresh offline cold vault before an attacker's timelock can expire.
+   - Reveals `(hot_pk_hash, recovery_pk, signature)`, proves `vault_commitment` matches, verifies `vault_recovery_sighash`, and **executes immediately with zero block delay**, so the owner can sweep a deposit at any time while it is unspent.
 
 ### AI-Agent-Safe Custody Pattern
-Because `v3` vaults separate day-to-day operational spending from sovereign clawback authority, an owner can provision a bounded hot key (`ML-DSA`) to an autonomous AI agent while retaining the offline hash-only `SLH-DSA-SHAKE-256s` recovery key. Even if the agent is compromised or prompt-injected, the owner retains a guaranteed consensus window to claw back funds instantaneously.
+Because `v3` vaults separate day-to-day operational spending from sovereign clawback authority, an owner can provision a bounded hot key (`ML-DSA`) to an autonomous AI agent while retaining the offline hash-only `SLH-DSA-SHAKE-256s` recovery key. The delay counts from the block that confirmed the deposit, not from a withdrawal attempt, and a hot spend is not announced on the chain. A compromised agent therefore cannot touch a deposit during its first `delay_blocks` blocks, but it can spend older deposits at once. To stay protected, the owner has to move funds to a new vault before the delay ends. A two-stage withdrawal-trigger covenant (`OP_VAULT`-style on-chain unvaulting) is planned as an opt-in `v4` soft fork.
 
 ---
 
@@ -188,12 +188,12 @@ Supernova rejects the false dichotomy between Proof-of-Work security and environ
 
 ## 8. Formal Verification, Panic-Free Engineering & AI Agent Infrastructure
 
-### 8.1 Executable `everystate` TLA+ Formal Verification (40/40 Checks)
-Supernova catalogs **85 state machines** across core consensus, cryptography, Lightning, swaps, wallet, miner, and node subsystems in [`specs/registry.json`](../specs/registry.json), verified with zero-Java Rust-native `everystate` (`./scripts/verify-specs.sh` — **40/40 passing checks**):
+### 8.1 Executable `everystate` TLA+ Formal Verification (58/58 Checks)
+Supernova catalogs **87 state machines** across core consensus, cryptography, Lightning, swaps, wallet, miner, and node subsystems in [`specs/registry.json`](../specs/registry.json), verified with zero-Java Rust-native `everystate` (`./scripts/verify-specs.sh` — **58/58 passing checks**):
 
 | Formal Specification | Key Safety / Liveness Invariants Proved | Mutation Catch & Trace |
 |---|---|---|
-| `MostWorkReorg.tla` | `MostWorkWins`, `NeverSettlesOnLessWork`, `NoInvalidBlockActive`, `OneBranchActive` | `Broken.cfg`, `NoReturn.cfg` (exit 12) + `.jsonl` trace |
+| `MostWorkReorg.tla` | `MostWorkWins`, `NeverSettlesOnLessWork`, `NoInvalidBlockActive`, `OneBranchActive` | 4 mutations (exit 12) + 2 `.jsonl` traces |
 | `ConsensusForkChoice.tla` | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` | `Broken.cfg` (exit 12) + `.jsonl` trace |
 | `MonetarySupplyConservation.tla` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` | `Broken.cfg` (exit 12) + `.jsonl` trace |
 | `RecoveryVault.tla` | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` | `Broken.cfg` (exit 12) + `.jsonl` trace |
@@ -238,7 +238,7 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 | **P2P Transport** | **Noise XX (X25519) + PQ peer handshake** (ML-KEM-1024 traffic encryption planned for `v1.1`) | Classical BIP324 | Classical | Classical | ML-KEM P2P | Classical libp2p |
 | **Upgrade Governance** | **Bitcoin-style forks (zero sudo)** | Bitcoin-style | Social PoS | Cluster upgrades | Substrate forkless Wasm | Bitcoin-style forks |
 | **Home Full-Node Viable?** | **Yes (commodity 8-core PC, 8 GB RAM)** | Yes | Mid-range PC | No (256–512 GB RAM) | Mid-range / GPU | High-RAM / GPU |
-| **Formal Verification** | **40/40 `everystate` TLA+ checks** | Partial | Partial | Audits | Audits | STARK math |
+| **Formal Verification** | **58/58 `everystate` TLA+ checks** | Partial | Partial | Audits | Audits | STARK math |
 
 ---
 
@@ -247,7 +247,7 @@ Derived directly from `MAX_BLOCK_WEIGHT = 16,000,000 WU` (`4:1` witness discount
 ### Transparent Pre-Mainnet Disclosures
 - **Pre-Mainnet Status:** Supernova is entering multi-node staging soak testing ahead of Mainnet Genesis. Real-world hashrate decentralization and market liquidity begin at genesis.
 - **Independent Creator & Sole Maintainer:** At launch, Supernova is stewarded openly by its sole developer with zero foundation or VC reserve. All protocol rules are enforced strictly by node operators running reproducible, independently verifiable binaries.
-- **External Cryptography & Consensus Audit:** While Supernova relies exclusively on finalized NIST standards (`fips203`/`fips204`/`fips205`), panic-free Rust, and 40/40 executable TLA+ proofs, independent external security audits remain a high-priority post-soak milestone.
+- **External Cryptography & Consensus Audit:** While Supernova relies exclusively on finalized NIST standards (`fips203`/`fips204`/`fips205`), panic-free Rust, and 58/58 executable TLA+ proofs, independent external security audits remain a high-priority post-soak milestone.
 
 ### References
 1. S. Nakamoto, *Bitcoin: A Peer-to-Peer Electronic Cash System*, 2008.

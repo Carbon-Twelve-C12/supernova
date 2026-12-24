@@ -727,16 +727,97 @@ impl Node {
             .is_none_or(|tip| tip.timestamp().saturating_add(OLD) < now)
     }
 
+    /// Put a transaction from a peer into the mempool if it could be mined in the next block.
+    /// Returns whether it was new and accepted.
+    fn admit_transaction(
+        transaction: Transaction,
+        from_peer: Option<PeerId>,
+        chain_state: &RwLock<ChainState>,
+        mempool: &TransactionPool,
+    ) -> bool {
+        let tx_hash = transaction.hash();
+        let id = hex::encode(&tx_hash[..8]);
+        tracing::debug!("Processing received transaction {} from peer {:?}", id, from_peer);
+
+        if mempool.holds_equivalent(&transaction) {
+            tracing::trace!("Transaction already in mempool, ignoring");
+            return false;
+        }
+
+        // Check the authorization against the current UTXO set and compute the true fee
+        // rate. Fails closed if the lock is poisoned or an output is missing.
+        let fee_rate = match chain_state.read() {
+            Ok(chain) => {
+                if chain.spends_reserved_soft_fork(&transaction) {
+                    tracing::warn!(
+                        "Rejecting non-standard transaction {} from peer {:?}: spends reserved soft-fork witness version (v4..v15)",
+                        id,
+                        from_peer
+                    );
+                    return false;
+                }
+                if let Err(e) = chain.verify_transaction_authorization(&transaction) {
+                    tracing::warn!(
+                        "Rejecting unauthorized transaction {} from peer {:?}: {}",
+                        id,
+                        from_peer,
+                        e
+                    );
+                    return false;
+                }
+                chain.calculate_transaction_fee_rate(&transaction)
+            }
+            Err(e) => {
+                tracing::warn!("Cannot verify transaction {} (chain lock poisoned): {}", id, e);
+                return false;
+            }
+        };
+        let Some(fee_rate) = fee_rate else {
+            tracing::warn!(
+                "Rejecting transaction {} from peer {:?}: missing prevout or invalid fee",
+                id,
+                from_peer
+            );
+            return false;
+        };
+
+        // Per-peer DoS rate limiting applies here.
+        let peer = from_peer.map(|p| p.to_string());
+        match mempool.add_transaction_from_peer(transaction, fee_rate, peer.as_deref()) {
+            Ok(()) => {
+                tracing::info!("Added received transaction {} to mempool", id);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("Failed to add received transaction to mempool: {}", e);
+                false
+            }
+        }
+    }
+
     /// Process network events (transactions, blocks, peer status, and IBD sync)
     async fn process_network_events(
         mut event_rx: mpsc::Receiver<crate::network::NetworkEvent>,
         mempool: Arc<TransactionPool>,
         chain_state: Arc<RwLock<ChainState>>,
-        command_tx: mpsc::Sender<crate::network::NetworkCommand>,
+        mut command_tx: mpsc::Sender<crate::network::NetworkCommand>,
         wallet_manager: Option<Arc<RwLock<crate::wallet_manager::WalletManager>>>,
         sync_status: Arc<SyncStatus>,
     ) {
         tracing::info!("Network event processing task started");
+
+        // The network waits for room in our event queue, so we must never wait for room in
+        // its command queue, which others fill too. Both would wait forever. This queue is
+        // only ours, and holds more than all waiting events can produce.
+        let (outbox, mut outgoing) = mpsc::channel(1024);
+        let network_tx = std::mem::replace(&mut command_tx, outbox);
+        let forwarder = tokio::spawn(async move {
+            while let Some(command) = outgoing.recv().await {
+                if network_tx.send(command).await.is_err() {
+                    break;
+                }
+            }
+        });
         
         // What peers claim about their chains, and the sync in progress with one of them.
         let mut sync = SyncTracker::default();
@@ -850,74 +931,15 @@ impl Node {
                 }
             };
             match event {
-                crate::network::NetworkEvent::NewTransaction { transaction, fee_rate: _claimed_fee_rate, from_peer } => {
-                    let tx_hash = transaction.hash();
-                    tracing::debug!("Processing received transaction {} from peer {:?}", 
-                        hex::encode(&tx_hash[..8]), from_peer);
-                    
-                    // Check if already in mempool
-                    if mempool.holds_equivalent(&transaction) {
-                        tracing::trace!("Transaction already in mempool, ignoring");
-                        continue;
-                    }
-                    
-                    // Verify the transaction is authorized against the current
-                    // UTXO set and compute its true UTXO-backed fee rate before
-                    // relaying it into the mempool (fail-closed on lock poison or missing UTXOs).
-                    let computed_fee_rate = match chain_state.read() {
-                        Ok(chain) => {
-                            if chain.spends_reserved_soft_fork(&transaction) {
-                                tracing::warn!(
-                                    "Rejecting non-standard transaction {} from peer {:?}: spends reserved soft-fork witness version (v4..v15)",
-                                    hex::encode(&tx_hash[..8]),
-                                    from_peer
-                                );
-                                continue;
-                            }
-                            if let Err(e) = chain.verify_transaction_authorization(&transaction) {
-                                tracing::warn!(
-                                    "Rejecting unauthorized transaction {} from peer {:?}: {}",
-                                    hex::encode(&tx_hash[..8]),
-                                    from_peer,
-                                    e
-                                );
-                                continue;
-                            }
-                            match chain.calculate_transaction_fee_rate(&transaction) {
-                                Some(rate) => rate,
-                                None => {
-                                    tracing::warn!(
-                                        "Rejecting transaction {} from peer {:?}: missing prevout or invalid fee",
-                                        hex::encode(&tx_hash[..8]),
-                                        from_peer
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Cannot verify transaction {} (chain lock poisoned): {}",
-                                hex::encode(&tx_hash[..8]),
-                                e
-                            );
-                            continue;
-                        }
-                    };
-
-                    // Add to mempool with per-peer DoS rate limiting
-                    let peer_id_str = from_peer.map(|p| p.to_string());
-                    match mempool.add_transaction_from_peer(
-                        transaction,
-                        computed_fee_rate,
-                        peer_id_str.as_deref(),
-                    ) {
-                        Ok(_) => {
-                            tracing::info!("Added received transaction {} to mempool", hex::encode(&tx_hash[..8]));
-                        }
-                        Err(e) => {
-                            tracing::warn!("Failed to add received transaction to mempool: {}", e);
-                        }
+                crate::network::NetworkEvent::NewTransaction { transaction, from_peer, receipt, .. } => {
+                    let relay =
+                        Self::admit_transaction(transaction, from_peer, &chain_state, &mempool);
+                    // Only what we would mine ourselves is passed on. Otherwise one node could
+                    // flood all others with transactions that never cost it a fee.
+                    if let Some(receipt) = receipt {
+                        let _ = command_tx
+                            .send(crate::network::NetworkCommand::JudgeTransaction { receipt, relay })
+                            .await;
                     }
                 }
                 crate::network::NetworkEvent::NewBlock { block, from_peer, total_difficulty, .. } => {
@@ -1206,6 +1228,17 @@ impl Node {
                                     .await;
                             }
                         }
+                        crate::network::protocol::Message::Ping(nonce) => {
+                            let _ = command_tx
+                                .send(crate::network::NetworkCommand::SendToPeer {
+                                    peer_id,
+                                    message: crate::network::protocol::Message::Pong(nonce),
+                                })
+                                .await;
+                        }
+                        crate::network::protocol::Message::Pong(nonce) => {
+                            serve_budget.confirm(&peer_id, nonce);
+                        }
                         crate::network::protocol::Message::GetHeaders {
                             start_height,
                             end_height,
@@ -1256,6 +1289,14 @@ impl Node {
                             if !serve_budget.allows(peer_id, Instant::now()) =>
                         {
                             tracing::debug!("Block serving budget of {} used up", peer_id);
+                            if let Some(nonce) = serve_budget.last_unconfirmed(&peer_id) {
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Ping(nonce),
+                                    })
+                                    .await;
+                            }
                         }
                         crate::network::protocol::Message::GetBlocksByHash { block_hashes } => {
                             let raw_blocks: Vec<Vec<u8>> = match chain_state.read() {
@@ -1281,7 +1322,8 @@ impl Node {
                                 Err(_) => Vec::new(),
                             };
                             if !raw_blocks.is_empty() {
-                                serve_budget.charge(peer_id, raw_blocks.iter().map(Vec::len).sum());
+                                let nonce = serve_budget
+                                    .charge(peer_id, raw_blocks.iter().map(Vec::len).sum());
                                 tracing::debug!(
                                     "IBD server: serving {} block(s) by hash to {}",
                                     raw_blocks.len(),
@@ -1293,6 +1335,12 @@ impl Node {
                                         message: crate::network::protocol::Message::Blocks {
                                             blocks: raw_blocks,
                                         },
+                                    })
+                                    .await;
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Ping(nonce),
                                     })
                                     .await;
                             }
@@ -1332,7 +1380,8 @@ impl Node {
                                 Err(_) => Vec::new(),
                             };
                             if !raw_blocks.is_empty() {
-                                serve_budget.charge(peer_id, raw_blocks.iter().map(Vec::len).sum());
+                                let nonce = serve_budget
+                                    .charge(peer_id, raw_blocks.iter().map(Vec::len).sum());
                                 tracing::debug!(
                                     "IBD server: serving {} block(s) ({}..={}) to {}",
                                     raw_blocks.len(),
@@ -1348,6 +1397,12 @@ impl Node {
                                         },
                                     })
                                     .await;
+                                let _ = command_tx
+                                    .send(crate::network::NetworkCommand::SendToPeer {
+                                        peer_id,
+                                        message: crate::network::protocol::Message::Ping(nonce),
+                                    })
+                                    .await;
                             }
                         }
                         _ => {}
@@ -1359,6 +1414,8 @@ impl Node {
             }
         }
         
+        drop(command_tx);
+        let _ = forwarder.await;
         tracing::info!("Network event processing task stopped");
     }
 
@@ -2243,6 +2300,7 @@ pub(crate) mod mempool_chain_regressions {
             transaction: tx.clone(),
             fee_rate: 0,
             from_peer: Some(PeerId::random()),
+            receipt: None,
         }
     }
 
@@ -2506,5 +2564,95 @@ pub(crate) mod mempool_chain_regressions {
             )),
             "no sync request after an orphan block: {commands:?}"
         );
+    }
+
+    /// Double spends cost their author nothing. The peer they come through needs its
+    /// allowance for the payments of others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relayed_double_spends_do_not_use_up_the_relays_allowance() {
+        let h = Harness::new(2);
+        let relay = PeerId::random();
+        let from_relay = |tx: &Transaction| {
+            let mut event = tx_event(tx);
+            if let NetworkEvent::NewTransaction { from_peer, .. } = &mut event {
+                *from_peer = Some(relay);
+            }
+            event
+        };
+        let mut events: Vec<_> = (0..150)
+            .map(|n| from_relay(&h.spend(&[1], vec![pay(FUNDING - 1_000_000 - n)])))
+            .collect();
+        let honest = h.spend(&[2], vec![pay(FUNDING - 1_000_000)]);
+        events.push(from_relay(&honest));
+        for batch in events.chunks(50) {
+            h.deliver(batch.to_vec()).await;
+        }
+        assert!(h.has(&honest), "the honest payment was refused");
+    }
+
+    /// The network and this loop wait for each other's queues.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_queues_do_not_stop_the_network() {
+        let h = Harness::new(0);
+        let (event_tx, event_rx) = mpsc::channel(2);
+        let (command_tx, mut command_rx) = mpsc::channel(1);
+        // Somebody else, such as the wallet, has filled the command queue.
+        command_tx.send(NetworkCommand::Start).await.unwrap();
+        // Like the network loop: reads commands only when all its events are delivered.
+        let network = tokio::spawn(async move {
+            for _ in 0..50 {
+                let event = NetworkEvent::MessageReceived {
+                    peer_id: PeerId::random(),
+                    message: crate::network::protocol::Message::GetStatus,
+                };
+                event_tx.send(event).await.unwrap();
+            }
+            drop(event_tx);
+            let mut commands = 0;
+            while command_rx.recv().await.is_some() {
+                commands += 1;
+            }
+            commands
+        });
+        let node = Node::process_network_events(
+            event_rx,
+            Arc::clone(&h.mempool),
+            Arc::clone(&h.chain),
+            command_tx,
+            None,
+            Arc::default(),
+        );
+        let limit = std::time::Duration::from_secs(20);
+        assert!(tokio::time::timeout(limit, node).await.is_ok(), "both wait for ever");
+        assert!(network.await.unwrap() >= 51);
+    }
+
+    /// Requests are answered only as long as the peer reads the answers.
+    #[tokio::test]
+    async fn block_answers_wait_for_the_peer_to_confirm_the_last_ones() {
+        use crate::network::protocol::Message;
+        let h = Harness::new(0);
+        let peer_id = PeerId::random();
+        let ask = NetworkEvent::MessageReceived {
+            peer_id,
+            message: Message::GetBlocksByHash { block_hashes: vec![h.genesis.hash()] },
+        };
+        let commands = h.commands_for(vec![ask]).await;
+        let sent: Vec<_> = commands
+            .iter()
+            .filter_map(|c| match c {
+                NetworkCommand::SendToPeer { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(sent[..], [Message::Blocks { .. }, Message::Ping(_)]),
+            "{commands:?}"
+        );
+        let ping = NetworkEvent::MessageReceived { peer_id, message: Message::Ping(7) };
+        assert!(h.commands_for(vec![ping]).await.iter().any(|c| matches!(
+            c,
+            NetworkCommand::SendToPeer { message: Message::Pong(7), .. }
+        )));
     }
 }

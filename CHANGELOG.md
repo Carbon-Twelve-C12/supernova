@@ -24,7 +24,8 @@ All nodes have to update together, and the testnet starts again with a new genes
 - Coinbase data without a witness commitment, unused signatures or witnesses, and any `signature_script` are refused.
 - Outputs are versioned witness programs only (`v0`-`v3`; `v4`-`v15` reserved). Bare 32-byte scripts are refused.
 - The id of a gossip message covers its topic, and for messages between neighbours each publication.
-- New formal model `specs/MostWorkReorg.tla`; `./scripts/verify-specs.sh` now runs 47 checks.
+- The P2P handshake uses X25519 as in RFC 7748 and refuses low-order points. Nodes confirm block answers with `Ping`/`Pong`, and pass a transaction on only after their own mempool took it. A node without this gets about 24 MiB of blocks per connection, so update all nodes together.
+- New formal model `specs/MostWorkReorg.tla`; `./scripts/verify-specs.sh` now runs 58 checks.
 
 ### Added
 - **Typed Domain-Separated SHA3-512 Framing** (`supernova-core/src/crypto/domain_hash.rs`): `DomainTag` registry + length-prefixed `DomainHasher` eliminating concatenation aliasing across consensus, P2P, vaults, MMR, and wallet journals.
@@ -202,6 +203,14 @@ All nodes have to update together, and the testnet starts again with a new genes
   later checks.
 
 ### Fixed
+- **Sync:** peers take turns, so a peer that claims a huge chain and reconnects cannot keep a node from syncing. Block answers that a peer does not read no longer pile up in memory.
+- **P2P:** neighbours cannot replay each other's old messages, use up the shared limits, listen to another peer's inbox, or keep a node from calling its seeds. Full queues cannot stop the network loop.
+- **Storage:** a failure right after a block was written cannot leave the tip in memory behind the disk, unreadable parents are errors, and blocks without real work are not remembered as invalid.
+- **Mempool:** `SlhDsaVault` signatures are relayed only with security level 5.
+- **Wallet:** dust and request limits no longer stop an emergency vault sweep, repeating a payment that was reported as failed cannot pay twice (`--pay-again` overrides), and `restore --scan` finds change behind long gaps.
+- **Miner:** a solved block is submitted again if the node is busy or unreachable.
+- **RPC:** `createrecoveryvault` refuses an unreadable `delay_blocks` instead of using the default.
+- **Deployment:** the compose files publish RPC and metrics on localhost only, and Kubernetes no longer opens RPC on a NodePort.
 - Mempool fee-rate cap wiring (`285244c`).
 - Argon2id-based keystore hashing (`fafc162`).
 - Duplicate merge-residue files (`<name> 2.rs`) removed from tracked

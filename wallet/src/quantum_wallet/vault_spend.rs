@@ -168,6 +168,20 @@ impl VaultSigner<'_> {
             .map_err(|e| TransactionError::ValidationError(e.to_string()))?;
         Ok((bytes as usize, tx.vbytes()))
     }
+
+    /// Size of a spend of one coin, and what each further coin adds to it.
+    fn input_sizes(&self, destination: &[u8]) -> Result<((usize, u64), (usize, u64)), TransactionError> {
+        let coin = VaultCoin { txid: [0; 32], vout: 0, value: 0, confirm_height: 0 };
+        let one = self.measure(std::slice::from_ref(&coin), destination)?;
+        let two = self.measure(&[coin.clone(), coin], destination)?;
+        Ok((one, (two.0 - one.0, two.1 - one.1)))
+    }
+
+    /// What adding a coin to a spend costs. A coin worth no more than this is left behind.
+    pub fn input_fee(&self, destination: &[u8], fee_rate: u64) -> Result<u64, TransactionError> {
+        let (_, (_, vbytes)) = self.input_sizes(destination)?;
+        Ok(vbytes.saturating_mul(fee_rate))
+    }
 }
 
 /// Build the spends that move `coins` to `destination`, most valuable coins first.
@@ -180,11 +194,12 @@ pub fn build_vault_spends(
     destination: &[u8],
     fee_rate: u64,
 ) -> Result<Vec<VaultSpend>, TransactionError> {
-    let first = coins.first().ok_or(TransactionError::NoUtxos)?.clone();
-    let (one_bytes, one_vbytes) = signer.measure(std::slice::from_ref(&first), destination)?;
-    let (two_bytes, two_vbytes) = signer.measure(&[first.clone(), first], destination)?;
-    let input_fee = (two_vbytes - one_vbytes).saturating_mul(fee_rate);
-    let max_inputs = 1 + MAX_SPEND_BYTES.saturating_sub(one_bytes) / (two_bytes - one_bytes).max(1);
+    if coins.is_empty() {
+        return Err(TransactionError::NoUtxos);
+    }
+    let ((one_bytes, one_vbytes), (added_bytes, _)) = signer.input_sizes(destination)?;
+    let input_fee = signer.input_fee(destination, fee_rate)?;
+    let max_inputs = 1 + MAX_SPEND_BYTES.saturating_sub(one_bytes) / added_bytes.max(1);
 
     let available = coins.iter().fold(0u64, |a, c| a.saturating_add(c.value));
     coins.retain(|c| c.value > input_fee);

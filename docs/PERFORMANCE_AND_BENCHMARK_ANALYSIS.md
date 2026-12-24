@@ -90,7 +90,7 @@ Supernova uses pure Nakamoto Proof-of-Work probabilistic finality: the chain wit
 | **P2P Transport Security** | **Noise XX + PQ peer authentication** (ML-KEM-1024 stream encryption planned for `v1.1`) | Classical BIP324 | Classical Noise/devp2p | Classical QUIC/TLS | ML-KEM P2P | Classical libp2p |
 | **Governance / Immutability** | **Bitcoin-style hard/soft forks (no sudo)** | Bitcoin-style (no sudo) | Social/client PoS | Validator cluster upgrades | **Substrate forkless Wasm upgrades** | Bitcoin-style forks |
 | **Full-Node Hardware Req.** | **Commodity Consumer PC (8 GB RAM, 1 TB SSD)** | Consumer PC / Raspberry Pi | 16–32 GB RAM, 2 TB NVMe | **256–512 GB RAM, 32+ cores, 10 Gbps** | Mid-range server / GPU miner | High-RAM CPU / GPU prover |
-| **Formal Verification** | **40/40 executable `everystate` TLA+ checks** | Informal / partial specs | Beacon-chain partial specs | Audits / fuzzing | Audits / testing | STARK math / testing |
+| **Formal Verification** | **58/58 executable `everystate` TLA+ checks** | Informal / partial specs | Beacon-chain partial specs | Audits / fuzzing | Audits / testing | STARK math / testing |
 
 ---
 

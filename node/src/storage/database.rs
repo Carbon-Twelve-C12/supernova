@@ -1427,6 +1427,17 @@ impl BlockchainDB {
         Ok(())
     }
 
+    /// Make every later [`Self::store_block`] fail after its write.
+    #[cfg(test)]
+    pub(crate) fn poison_block_filter_for_test(&self) {
+        let filter = Arc::clone(&self.block_filter);
+        let _ = std::thread::spawn(move || {
+            let _guard = filter.write();
+            panic!("poison the block filter lock");
+        })
+        .join();
+    }
+
     /// Let `count` more atomic writes succeed and fail all later ones.
     #[cfg(test)]
     pub(crate) fn fail_writes_after_for_test(&self, count: Option<usize>) {

@@ -1,7 +1,6 @@
 use crate::commands::{print_error, print_info, print_success};
 use crate::config::{Config, OutputFormat};
 use crate::rpc::RpcClient;
-use crate::wallet::WalletManager;
 use anyhow::Result;
 use chrono::TimeZone;
 use colored::*;
@@ -173,23 +172,10 @@ pub async fn history(config: &Config, address: Option<String>) -> Result<()> {
     let addr = if let Some(a) = address {
         a
     } else {
-        // Try to get address from default wallet
-        let wallet_manager = WalletManager::new(Config::wallet_dir()?)?;
-        let wallets = wallet_manager.list_wallets()?;
-
-        if wallets.is_empty() {
-            print_error("No wallets found. Create one first or specify an address.");
-            return Ok(());
-        }
-
-        // For simplicity, use the first address of the first wallet
-        let wallet = wallet_manager.load_wallet(&wallets[0])?;
-        if wallet.addresses.is_empty() {
-            print_error("Wallet has no addresses.");
-            return Ok(());
-        }
-
-        wallet.addresses[0].address.clone()
+        print_error(
+            "Please specify a Supernova address (or use `supernova-wallet` for local post-quantum wallet management).",
+        );
+        return Ok(());
     };
 
     let short_addr = format_short_id(&addr);

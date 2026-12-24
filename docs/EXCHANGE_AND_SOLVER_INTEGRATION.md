@@ -44,7 +44,7 @@ Supernova uses versioned post-quantum output descriptors (`v0`–`v15`) with **z
 | Wallet Tier | Recommended Descriptor | Cryptography | Why |
 |---|---|---|---|
 | **Automated Hot Wallet** | **`v1` (`ML-DSA-87`)** *(or `v0` `ML-DSA-65`)* | NIST FIPS 204 Level 5 ($k=8$) | Fast signing (~0.5 ms), compact enough for batched 50-output withdrawals (~332 pays/s) |
-| **Warm Operational Reserve** | **`v3` Timelocked Recovery Vault** | `ML-DSA-87` hot (delayed) + **0-delay offline `SLH-DSA-256s`** recovery | If hot servers are compromised, security ops can immediately sweep funds before the timelock expires (`RecoveryVault.tla`) |
+| **Warm Operational Reserve** | **`v3` Timelocked Recovery Vault** | `ML-DSA-87` hot (delayed) + **0-delay offline `SLH-DSA-256s`** recovery | The hot key cannot spend a deposit during the first `delay_blocks` after it confirmed. Older deposits have no such protection, so move them to a new vault before the delay ends |
 | **Offline Cold Storage** | **`v2` (`SLH-DSA-SHAKE-256s`)** | NIST FIPS 205 Hash-Only (SHAKE-256) | **Zero lattice assumptions** — immune even to theoretical future structured-lattice breakthroughs |
 
 ### Address Validation Regex
@@ -149,7 +149,7 @@ Returns `{"jsonrpc":"2.0","id":2,"result":null}` upon acceptance and immediate P
 
 Any exchange, solver, or pool reviewer can independently verify Supernova before deploying:
 ```bash
-# 1. Verify 47/47 executable everystate TLA+ formal proofs (15 models + 17 mutations + 15 traces)
+# 1. Verify 58/58 executable everystate TLA+ checks (15 models + 27 mutations + 16 traces)
 ./scripts/verify-specs.sh
 
 # 2. Verify cross-language wire conformance vectors (specs/conformance_vectors.json)

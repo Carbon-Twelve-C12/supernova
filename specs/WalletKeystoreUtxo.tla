@@ -22,6 +22,8 @@
 \*   3. DisjointUtxoStates:  An outpoint is NEVER in more than one of {pending, confirmed, spent}.
 \*   4. NoDuplicateBalance:  Adding the same UTXO twice NEVER double-counts confirmed balance.
 \*   5. SpentIsTerminal:     Once an outpoint is Spent, it never re-enters pending or confirmed.
+\*
+\* Used by running nodes: yes, through the wallet of the node.
 
 EXTENDS Naturals
 

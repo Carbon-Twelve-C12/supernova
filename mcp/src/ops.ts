@@ -319,8 +319,7 @@ export interface FormalVerificationStatus {
     id: string;
     name: string;
     specFile: string;
-    brokenConfig: string;
-    traceFile?: string;
+    brokenConfigs: string[];
     invariants: string[];
   }>;
   verifyCommand: string;
@@ -347,10 +346,9 @@ export function readFormalVerificationStatus(repoRoot?: string): FormalVerificat
         .filter((sm) => typeof sm.spec === 'string' && sm.spec.length > 0)
         .map((sm) => ({
           id: String(sm.id ?? ''),
-          name: String(sm.name ?? ''),
+          name: String(sm.symbol ?? ''),
           specFile: String(sm.spec ?? ''),
-          brokenConfig: String(sm.broken_config ?? ''),
-          traceFile: typeof sm.conformance_trace === 'string' ? sm.conformance_trace : undefined,
+          brokenConfigs: Array.isArray(sm.broken_cfgs) ? sm.broken_cfgs.map(String) : [],
           invariants: Array.isArray(sm.invariants) ? sm.invariants.map(String) : [],
         }));
 

@@ -14,9 +14,9 @@ services:
       - ./config:/home/supernova/config:ro
       - bootstrap-logs:/home/supernova/logs
     ports:
-      - "8332:8332"   # RPC
+      - "127.0.0.1:8332:8332"   # RPC
       - "8333:8333"   # P2P
-      - "9100:9100"   # Metrics
+      - "127.0.0.1:9100:9100"   # Metrics
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.10
@@ -47,9 +47,9 @@ services:
       - miner1-data:/data
       - ./config:/config:ro
     ports:
-      - "8342:8332"
+      - "127.0.0.1:8342:8332"
       - "8343:8333"
-      - "9101:9100"
+      - "127.0.0.1:9101:9100"
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.11
@@ -76,9 +76,9 @@ services:
       - miner2-data:/data
       - ./config:/config:ro
     ports:
-      - "8352:8332"
+      - "127.0.0.1:8352:8332"
       - "8353:8333"
-      - "9102:9100"
+      - "127.0.0.1:9102:9100"
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.12
@@ -102,9 +102,9 @@ services:
       - fullnode1-data:/data
       - ./config:/config:ro
     ports:
-      - "8362:8332"
+      - "127.0.0.1:8362:8332"
       - "8363:8333"
-      - "9103:9100"
+      - "127.0.0.1:9103:9100"
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.13
@@ -128,8 +128,8 @@ services:
       - ./config:/config:ro
     ports:
       - "9735:9735"   # Lightning P2P
-      - "8380:8380"   # Lightning API
-      - "9104:9100"   # Metrics
+      - "127.0.0.1:8380:8380"   # Lightning API
+      - "127.0.0.1:9104:9100"   # Metrics
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.14
@@ -152,8 +152,8 @@ services:
       - oracle-data:/data
       - ./config:/config:ro
     ports:
-      - "8390:8390"
-      - "9105:9100"
+      - "127.0.0.1:8390:8390"
+      - "127.0.0.1:9105:9100"
     networks:
       supernova-testnet:
         ipv4_address: 172.20.0.15

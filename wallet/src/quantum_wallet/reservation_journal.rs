@@ -256,10 +256,15 @@ impl ReservationJournal {
             });
         }
 
+        let before = rec.clone();
         rec.state = ReservationState::SubmittedUncertain;
         rec.txid = Some(txid.into());
         rec.updated_at_unix = now_unix;
-        self.persist()?;
+        if let Err(e) = self.persist() {
+            // The caller will not send it, so it must not look as if it had been sent.
+            self.records.insert(reservation_id.to_string(), before);
+            return Err(e);
+        }
         self.records
             .get(reservation_id)
             .ok_or_else(|| ReservationError::NotFound {
@@ -488,5 +493,24 @@ mod tests {
         assert!(journal.is_outpoint_locked(&outpoint));
         assert!(journal.abandon("res-op", 103).is_err());
         assert!(journal.reserve("res-dup", vec![outpoint], 104).is_err());
+    }
+
+    /// The caller does not send a payment that could not be recorded, so nothing else may send
+    /// it later either.
+    #[test]
+    fn failed_write_does_not_mark_a_payment_as_submitted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("res.json");
+        let mut journal = ReservationJournal::open(&path).expect("open");
+        journal
+            .reserve("res", vec!["txA:0".to_string()], 100)
+            .expect("reserve");
+        // The temporary file cannot be created.
+        fs::create_dir(path.with_extension("journal.tmp")).expect("mkdir");
+        assert!(journal.mark_submitted_uncertain("res", "tx", 101).is_err());
+
+        let on_disk = ReservationJournal::open(&path).expect("reopen");
+        assert_eq!(on_disk.get("res").map(|r| r.state), Some(ReservationState::Reserved));
+        assert_eq!(journal.get("res"), on_disk.get("res"));
     }
 }

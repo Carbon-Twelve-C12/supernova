@@ -28,7 +28,6 @@ This directory contains Kubernetes manifests for deploying a 3-node Supernova te
 │  - supernova-headless: Internal DNS for pod discovery            │
 │  - supernova-rpc: ClusterIP for internal RPC access              │
 │  - supernova-p2p: LoadBalancer for external P2P connections      │
-│  - supernova-rpc-external: NodePort for external RPC access      │
 │                                                                  │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -131,14 +130,13 @@ kubectl exec -n supernova-testnet supernova-node-0 -- \
 curl http://supernova-rpc.supernova-testnet.svc.cluster.local:8332/health/ready
 ```
 
-### External RPC Access (NodePort)
+### RPC Access from Your Computer
+
+The RPC API has wallet and shutdown methods, so it is not published outside the cluster.
 
 ```bash
-# Get the NodePort
-kubectl get svc supernova-rpc-external -n supernova-testnet
-
-# Access from outside (replace <node-ip> with any cluster node IP)
-curl http://<node-ip>:30332/health/ready
+kubectl port-forward -n supernova-testnet svc/supernova-rpc 8332:8332
+curl http://localhost:8332/health/ready
 ```
 
 ### External P2P Access (LoadBalancer)

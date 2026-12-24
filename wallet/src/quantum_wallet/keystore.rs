@@ -750,7 +750,12 @@ impl Keystore {
     }
     
     /// Load keypair from storage (used during wallet initialization)
+    ///
+    /// Its HD index counts as used, whatever index was saved for the next address.
     pub fn load_keypair(&self, address: String, keypair: KeyPair) -> Result<(), KeystoreError> {
+        if let Some(index) = keypair.hd_index {
+            self.next_hd_index.fetch_max(index.saturating_add(1), Ordering::SeqCst);
+        }
         self.keypairs.write().map_err(|_| 
             KeystoreError::EncryptionError("Lock poisoned".to_string())
         )?.insert(address, keypair);
@@ -768,6 +773,31 @@ impl Default for Keystore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index is saved after the key. A crash in between, or two threads saving in the
+    /// other order, leaves an index on disk that a stored key already uses.
+    #[test]
+    fn an_index_that_a_stored_key_uses_is_not_given_out_again() {
+        let open = || {
+            let mut keystore = Keystore::new();
+            keystore
+                .initialize_from_mnemonic("pass", &format!("{}art", "abandon ".repeat(23)), "")
+                .unwrap();
+            keystore
+        };
+        let before = open();
+        let used = before.derive_hd_address_for_hrp(5, KeyScheme::MlDsa87, None, "rnova").unwrap();
+        let key = before.get_keypair(&used.to_string()).unwrap();
+
+        let reopened = open();
+        reopened.set_next_hd_index(5);
+        reopened.load_keypair(used.to_string(), key).unwrap();
+        let next = reopened
+            .derive_next_address_for_hrp(KeyScheme::MlDsa87, None, "rnova")
+            .unwrap();
+        assert_ne!(next.to_string(), used.to_string());
+        assert_eq!(reopened.next_hd_index(), 7);
+    }
     
     #[test]
     fn test_keypair_generation() {

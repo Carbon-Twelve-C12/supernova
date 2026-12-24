@@ -363,13 +363,12 @@ impl ChainState {
         // Commit block, metadata, height index, UTXOs, utxo_h:*, cb_height:*, and blk_work:*
         // in ONE atomic sled multi-tree transaction so a crash can never leave partial genesis.
         self.db.apply_reorg_atomically(&changes)?;
-        // Refresh bloom filter / cache (idempotent content-addressed write).
-        self.db.store_block(&genesis_hash, &genesis_data)?;
-
         self.best_block_hash = genesis_hash;
         self.current_height = 0;
         self.chain_work.insert(genesis_hash, Work::zero());
         self.reported_tip = genesis_hash;
+        // Refresh bloom filter / cache (idempotent content-addressed write).
+        self.db.store_block(&genesis_hash, &genesis_data)?;
 
         tracing::info!("Genesis block initialized atomically");
         Ok(())
@@ -405,7 +404,7 @@ impl ChainState {
         if self.best_block_hash == block.hash() {
             return Some(self.current_height);
         }
-        self.expected_height(block)
+        self.expected_height(block).ok().flatten()
     }
 
     /// Blocks that left and joined the active chain since the last call. Call it while still
@@ -508,7 +507,7 @@ impl ChainState {
         Ok(())
     }
 
-    /// Get time since last block was added
+    /// Get the time since the tip last moved
     pub fn time_since_last_block(&self) -> Duration {
         SystemTime::now()
             .duration_since(self.last_block_time)
@@ -556,14 +555,20 @@ impl ChainState {
         if self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
             return Ok(mtp);
         }
+        let next_height = self.current_height.saturating_add(1);
         let interval = self.params.retarget.interval;
-        let is_boundary = interval > 0 && self.current_height.saturating_add(1) % interval == 0;
+        let is_boundary = interval > 0 && next_height % interval == 0;
         let boundary_min = if is_boundary {
             tip.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
         } else {
             0
         };
-        Ok(mtp.saturating_add(1).max(boundary_min))
+        let period_end_min = if interval >= 2 && next_height % interval == interval - 1 {
+            self.period_start_timestamp(&tip, interval)?
+        } else {
+            0
+        };
+        Ok(mtp.saturating_add(1).max(boundary_min).max(period_end_min))
     }
 
     /// The required `bits` for the block at `current_height + 1`, derived from the
@@ -646,7 +651,7 @@ impl ChainState {
         // identity nor proof-of-work. A genuinely orphan block (parent unknown)
         // keeps its claimed height and is rejected downstream when its ancestors
         // cannot be walked.
-        if let Some(expected) = self.expected_height(&block) {
+        if let Some(expected) = self.expected_height(&block)? {
             if block.height() != expected {
                 tracing::warn!(
                     "Block {} claimed height {} but its parent implies {}; using the derived height",
@@ -660,9 +665,6 @@ impl ChainState {
 
         let block_hash = block.hash();
         let prev_hash = *block.prev_block_hash();
-
-        // Update last block time even if we don't accept the block
-        self.last_block_time = SystemTime::now();
 
         // A block we already hold was judged when it arrived. Validating it again could only
         // fail for the wrong reason (its own outputs are now in the UTXO set) and count
@@ -747,12 +749,13 @@ impl ChainState {
                 (self.current_height, self.best_block_hash) = Self::read_tip(&self.db)?;
                 return Err(e);
             }
-            // Refresh bloom filter / block cache (idempotent content-addressed write)
-            self.db.store_block(&block_hash, &block_data)?;
-
             self.chain_work.insert(block_hash, new_chain_work);
             self.current_height = block.height();
             self.best_block_hash = block_hash;
+            self.last_block_time = SystemTime::now();
+            // Refresh the bloom filter and block cache. The block is the tip on disk already,
+            // so this comes after the fields above: it may fail.
+            self.db.store_block(&block_hash, &block_data)?;
 
             tracing::info!("Block added to chain: height={}, hash={}", self.current_height, hex::encode(&block_hash[..8]));
 
@@ -809,16 +812,12 @@ impl ChainState {
     ///
     /// The subsidy cap (`check_block_value`) and the retarget schedule depend on the height,
     /// so `process` replaces the claimed one with this value.
-    fn expected_height(&self, block: &Block) -> Option<u64> {
+    fn expected_height(&self, block: &Block) -> Result<Option<u64>, StorageError> {
         let prev = block.prev_block_hash();
         if *prev == [0u8; 32] {
-            return Some(0); // genesis
+            return Ok(Some(0)); // genesis
         }
-        self.db
-            .get_block(prev)
-            .ok()
-            .flatten()
-            .and_then(|p| p.height().checked_add(1))
+        Ok(self.db.get_block(prev)?.and_then(|p| p.height().checked_add(1)))
     }
 
     /// Validate a block's difficulty `bits` against what the chain requires
@@ -932,6 +931,27 @@ impl ChainState {
         Ok(timestamps)
     }
 
+    /// Return the timestamp of the first block of the difficulty retarget period whose
+    /// final block is the direct child of `parent` (height `H` with `H % interval == interval - 1`).
+    /// Walks `interval - 2` steps back from `parent` (height `H - 1`) along `prev_block_hash`.
+    fn period_start_timestamp(
+        &self,
+        parent: &Block,
+        interval: u64,
+    ) -> Result<u64, StorageError> {
+        let mut cursor = parent.clone();
+        for _ in 0..interval.saturating_sub(2) {
+            let prev_hash = *cursor.prev_block_hash();
+            cursor = self.db.get_block(&prev_hash)?.ok_or_else(|| {
+                StorageError::DatabaseError(format!(
+                    "difficulty retarget: period start ancestor {} is missing",
+                    hex::encode(&prev_hash[..8])
+                ))
+            })?;
+        }
+        Ok(cursor.header().timestamp())
+    }
+
     /// Median-time-past: the median timestamp of up to the last 11 blocks ending
     /// at `parent` (inclusive), gathered by walking `prev_block_hash` along the
     /// block's OWN chain — never the canonical height index. A block's timestamp
@@ -966,6 +986,15 @@ impl ChainState {
         // Check if block is already marked as invalid
         if self.invalid_block_tracker.is_permanently_invalid(&block_hash) {
             tracing::warn!("Block {} is permanently invalid, rejecting", hex::encode(&block_hash[..8]));
+            return Ok(false);
+        }
+
+        // Everything below may record the hash as invalid. That record must cost at least the
+        // minimum work of a block, or a peer could fill the list for free.
+        if !difficulty_retarget::target_within_limit(block.header().bits(), &self.params.retarget)
+            || !block.verify_proof_of_work()
+        {
+            tracing::warn!("Block {} has no valid proof of work", hex::encode(&block_hash[..8]));
             return Ok(false);
         }
 
@@ -1111,6 +1140,46 @@ impl ChainState {
                         Some(block.height()),
                     ).map_err(|e| StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e)))?;
                     return Ok(false);
+                }
+
+                // BIP-54 second retarget time rule: the last block of a difficulty period
+                // (`height % interval == interval - 1`) may not carry a timestamp earlier
+                // than the first block of that same period.
+                if !is_regtest
+                    && self.params.retarget.interval >= 2
+                    && block.height() % self.params.retarget.interval
+                        == self.params.retarget.interval - 1
+                {
+                    let period_start_ts = self.period_start_timestamp(
+                        &ts_parent,
+                        self.params.retarget.interval,
+                    )?;
+                    if block.timestamp() < period_start_ts {
+                        tracing::warn!(
+                            "Block {} at retarget period end {} precedes period start ({} < {})",
+                            hex::encode(&block_hash[..8]),
+                            block.height(),
+                            block.timestamp(),
+                            period_start_ts
+                        );
+                        self.invalid_block_tracker
+                            .mark_invalid(
+                                block_hash,
+                                InvalidationReason::InvalidStructure(
+                                    "Retarget period end timestamp precedes period start"
+                                        .to_string(),
+                                ),
+                                Some(ts_prev_hash),
+                                Some(block.height()),
+                            )
+                            .map_err(|e| {
+                                StorageError::DatabaseError(format!(
+                                    "Failed to mark block invalid: {}",
+                                    e
+                                ))
+                            })?;
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -1980,6 +2049,7 @@ impl ChainState {
         }
         self.db.apply_reorg_atomically(&changes)?;
         (self.best_block_hash, self.current_height) = (tip, height);
+        self.last_block_time = SystemTime::now();
         Ok(())
     }
 
@@ -3176,6 +3246,55 @@ mod tests {
         Ok(())
     }
 
+    /// Once a block is on disk as the tip it is the tip in memory too, whatever fails after
+    /// that. Otherwise its children look like a fork of themselves.
+    #[tokio::test]
+    async fn a_failure_after_the_commit_does_not_lose_the_tip() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::with_config(
+            temp_dir.path(),
+            crate::storage::database::BlockchainDBConfig { use_bloom_filters: true, ..Default::default() },
+        )?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db.clone())?;
+        let block = mine(unique_coinbase_block_at(a1h, 2, 0x207f_ffff, 1_000));
+        db.poison_block_filter_for_test();
+        assert!(cs.process_block(block.clone()).await.is_err());
+        assert_eq!(db.get_metadata(b"best_hash")?.as_deref(), Some(&block.hash()[..]));
+        assert_eq!(cs.get_best_block_hash(), block.hash());
+        assert_eq!(cs.get_height(), 2);
+        Ok(())
+    }
+
+    /// Junk from peers must not make a node whose chain stands still look healthy.
+    #[tokio::test]
+    async fn only_a_new_tip_resets_the_time_since_the_last_block() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 1);
+        let mut cs = regtest_chain_state(db)?;
+        cs.last_block_time = SystemTime::now() - STALE_TIP_THRESHOLD * 2;
+        let orphan = mine(unique_coinbase_block_at([7; 32], 9, 0x207f_ffff, 1));
+        assert!(cs.process_block(orphan).await.is_err());
+        assert!(cs.is_tip_stale());
+        let next = mine(unique_coinbase_block_at(a1h, 2, 0x207f_ffff, 2));
+        assert!(cs.process_block(next).await?);
+        assert!(!cs.is_tip_stale());
+        Ok(())
+    }
+
+    /// The height a peer claims is never used because the parent could not be read.
+    #[tokio::test]
+    async fn an_unreadable_parent_is_an_error() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let parent = [9; 32];
+        BlockchainDB::new(temp_dir.path())?.store_block(&parent, b"unreadable")?;
+        let cs = regtest_chain_state(Arc::new(BlockchainDB::new(temp_dir.path())?))?;
+        let block = Block::new_with_params(1, parent, vec![], 0x207f_ffff);
+        assert!(cs.expected_height(&block).is_err());
+        Ok(())
+    }
+
     /// Mine `count` blocks on `parent` (starting at height 2) and feed them to the chain one by one.
     async fn extend(
         cs: &mut ChainState,
@@ -3363,57 +3482,122 @@ mod tests {
         Ok(())
     }
 
+    /// What is on disk, as a state of `specs/MostWorkReorg.tla`. `branches` start at one block.
+    fn model_state(
+        db: &BlockchainDB,
+        branches: [&[Block]; 3],
+        stored: [usize; 3],
+        bad: [usize; 3],
+        up: bool,
+    ) -> Result<String, StorageError> {
+        // Branch and block number, both from 1. The block below the branches is in none.
+        let place = |hash: &[u8]| {
+            branches
+                .iter()
+                .enumerate()
+                .find_map(|(i, branch)| {
+                    let n = branch.iter().position(|block| block.hash() == hash)?;
+                    Some((i + 1, n + 1))
+                })
+                .unwrap_or((0, 0))
+        };
+        let mut on = [0; 3];
+        if let (branch @ 1.., n) = place(&ChainState::read_tip(db)?.1) {
+            on[branch - 1] = n;
+        }
+        let ((to, to_h), (from, from_h)) = match db.get_metadata(REORG_JOURNAL_KEY)? {
+            Some(journal) => (place(&journal[..32]), place(&journal[32..])),
+            None => ((0, 0), (0, 0)),
+        };
+        Ok(format!(
+            "\"state\":{{\"stored\":{stored:?},\"bad\":{bad:?},\"on\":{on:?},\
+             \"journal\":{{\"to\":{to},\"toH\":{to_h},\"from\":{from},\"fromH\":{from_h}}},\
+             \"up\":{up}}}}}"
+        ))
+    }
+
     /// `specs/MostWorkReorg.tla` describes this code only as long as the code takes the steps
-    /// that the trace checked against it claims.
+    /// that the traces checked against it claim.
     #[tokio::test]
     async fn long_reorg_takes_the_steps_of_the_formal_model() -> Result<(), StorageError> {
-        let state = |stored: usize, a: usize, b: usize, unfinished: bool, up: bool| {
-            format!(
-                "\"state\":{{\"stored\":{stored},\"bad\":0,\"knownBad\":false,\"tipA\":{a},\
-                 \"tipB\":{b},\"unfinished\":{unfinished},\"up\":{up}}}}}"
-            )
-        };
-        let mut trace = vec![format!("{{{}", state(0, 2, 0, false, true))];
-        for stored in 1..=3 {
-            trace.push(format!(
-                "{{\"action\":\"ReceiveBlock\",{}",
-                state(stored, 2, 0, false, true)
-            ));
+        // Our branch has two blocks. The other has three, and in the second case its second
+        // block pays too much. Each action is one write, except for "Retarget".
+        let valid = &["Undo", "Undo", "Connect", "Connect", "Connect"][..];
+        let invalid = &["Undo", "Undo", "Connect", "Undo", "Connect", "Connect"][..];
+        let cases = [
+            (0, valid, include_str!("../../../specs/traces/MostWorkReorg.crash_and_resume.jsonl")),
+            (2, invalid, include_str!("../../../specs/traces/MostWorkReorg.invalid_block.jsonl")),
+        ];
+        for (bad, actions, recorded) in cases {
+            let mut trace = Vec::new();
+            for steps in 1..=actions.len() {
+                let dir = tempdir().unwrap();
+                let db = Arc::new(BlockchainDB::new(dir.path())?);
+                let (_g, fork) = seed_base_chain(&db, 0x207f_ffff, 1);
+                let mut cs = regtest_chain_state(db.clone())?;
+                cs.reorg_step_bytes = 1;
+                let a = extend(&mut cs, fork, 1_000, 2).await?;
+                let b = if bad == 0 {
+                    branch(fork, 5_000, 3)
+                } else {
+                    let mut b = branch(fork, 5_000, 1);
+                    b.push(greedy_block(b[0].hash(), 3));
+                    b.extend(branch_at(b[1].hash(), 4, 6_000, 1));
+                    b
+                };
+                let state = |stored, up| {
+                    model_state(&db, [&a, &b, &[]], [2, stored, 0], [0, bad, 0], up)
+                };
+                let mut received = vec![format!("{{{}", state(0, true)?)];
+                for (i, block) in b[..2].iter().enumerate() {
+                    assert!(!cs.process_block(block.clone()).await?);
+                    received.push(format!("{{\"action\":\"ReceiveBlock\",{}", state(i + 1, true)?));
+                }
+                received.push(format!("{{\"action\":\"ReceiveBlock\",{}", state(3, true)?));
+                if steps == 1 {
+                    trace = received;
+                }
+                if steps < actions.len() {
+                    db.fail_writes_after_for_test(Some(steps));
+                    assert!(matches!(
+                        cs.process_block(b[2].clone()).await,
+                        Err(StorageError::DatabaseError(_))
+                    ));
+                    db.fail_writes_after_for_test(None);
+                } else {
+                    assert_eq!(cs.process_block(b[2].clone()).await.is_ok(), bad == 0);
+                }
+                // What a crash after this step would leave behind.
+                let mut record = |action: &str, up| -> Result<(), StorageError> {
+                    trace.push(format!("{{\"action\":\"{action}\",{}", state(3, up)?));
+                    Ok(())
+                };
+                record(actions[steps - 1], true)?;
+                if bad == 0 && steps == 2 {
+                    record("Crash", false)?;
+                    record("Restart", true)?;
+                    record("Resume", true)?;
+                }
+                if bad != 0 && steps == 3 {
+                    record("Retarget", true)?;
+                }
+            }
+            assert_eq!(trace.join("\n"), recorded.trim_end());
         }
-        for steps in 1..=5 {
-            let dir = tempdir().unwrap();
-            let db = Arc::new(BlockchainDB::new(dir.path())?);
-            let (_g, fork) = seed_base_chain(&db, 0x207f_ffff, 1);
-            let mut cs = regtest_chain_state(db.clone())?;
-            cs.reorg_step_bytes = 1;
-            let a = extend(&mut cs, fork, 1_000, 2).await?;
-            let b = branch(fork, 5_000, 3);
-            for block in &b[..2] {
-                assert!(!cs.process_block(block.clone()).await?);
-            }
-            if steps < 5 {
-                db.fail_writes_after_for_test(Some(steps));
-                assert!(cs.process_block(b[2].clone()).await.is_err());
-                db.fail_writes_after_for_test(None);
-            } else {
-                assert!(cs.process_block(b[2].clone()).await?);
-            }
-            // What a crash after this step would leave behind.
-            let tip = ChainState::read_tip(&db)?.1;
-            let active = |chain: &[Block]| {
-                chain.iter().position(|block| block.hash() == tip).map_or(0, |i| i + 1)
-            };
-            let unfinished = db.get_metadata(REORG_JOURNAL_KEY)?.is_some();
-            let observed = |up| state(3, active(&a), active(&b), unfinished, up);
-            trace.push(format!("{{\"action\":\"Step\",{}", observed(true)));
-            if steps == 2 {
-                trace.push(format!("{{\"action\":\"Crash\",{}", observed(false)));
-                trace.push(format!("{{\"action\":\"Restart\",{}", observed(true)));
-            }
-        }
-        let recorded = include_str!("../../../specs/traces/MostWorkReorg.crash_and_resume.jsonl");
-        assert_eq!(trace.join("\n"), recorded.trim_end());
         Ok(())
+    }
+
+    /// A block at `height` whose coinbase claims one unit too much.
+    fn greedy_block(parent: [u8; 32], height: u64) -> Block {
+        let coinbase = Transaction::new(
+            1,
+            vec![supernova_core::types::transaction::TransactionInput::new_coinbase(
+                supernova_core::types::coinbase::encode_height(height),
+            )],
+            vec![TransactionOutput::new(5_000_000_001, vec![0x88, 0xac])],
+            0,
+        );
+        mine(Block::new_with_params(1, parent, vec![coinbase], 0x207f_ffff))
     }
 
     /// An invalid block in a heavier branch must cost the attacker the branch, not us the
@@ -3433,26 +3617,13 @@ mod tests {
             let mut theirs = branch(a1h, 5_000, bad);
             let parent = theirs.last().map_or(a1h, Block::hash);
             let greedy_height = 2 + bad;
-            let greedy_cb = Transaction::new(
-                1,
-                vec![supernova_core::types::transaction::TransactionInput::new_coinbase(
-                    supernova_core::types::coinbase::encode_height(greedy_height),
-                )],
-                vec![TransactionOutput::new(5_000_000_001, vec![0x88, 0xac])],
-                0,
-            );
-            let greedy = mine(Block::new_with_params(
-                1,
-                parent,
-                vec![greedy_cb],
-                0x207f_ffff,
-            ));
+            let greedy = greedy_block(parent, greedy_height);
             theirs.push(greedy.clone());
             theirs.extend(branch_at(greedy.hash(), greedy_height + 1, 6_000, 7 - bad));
             // Blocks arrive out of the node's control, so store them all, then activate.
             for block in &theirs {
                 let mut block = block.clone();
-                block.set_height(cs.expected_height(&block).unwrap());
+                block.set_height(cs.expected_height(&block).unwrap().unwrap());
                 cs.store_block(&block)?;
             }
             let last = theirs.last().unwrap();
@@ -3498,7 +3669,7 @@ mod tests {
         let theirs = branch(a1h, 5_000, 3);
         for block in &theirs {
             let mut block = block.clone();
-            block.set_height(cs.expected_height(&block).unwrap());
+            block.set_height(cs.expected_height(&block).unwrap().unwrap());
             cs.store_block(&block)?;
         }
         assert!(!cs.process_block(theirs[1].clone()).await?, "equal work");
@@ -3635,7 +3806,7 @@ mod tests {
 
         // Genesis (null prev hash) is height 0.
         let genesis = Block::new_with_params(1, [0u8; 32], vec![], 0x207f_ffff);
-        assert_eq!(chain_state.expected_height(&genesis), Some(0));
+        assert_eq!(chain_state.expected_height(&genesis).unwrap(), Some(0));
 
         // A stored parent at height 5 implies its child is height 6 — derived
         // from the parent, NOT from the child's (untrusted) wire height.
@@ -3645,11 +3816,11 @@ mod tests {
             .unwrap();
         let mut child = Block::new_with_params(1, parent.hash(), vec![], 0x207f_ffff);
         child.set_height(999); // lying wire height is ignored
-        assert_eq!(chain_state.expected_height(&child), Some(6));
+        assert_eq!(chain_state.expected_height(&child).unwrap(), Some(6));
 
         // An unknown parent (orphan) cannot derive a height.
         let orphan = Block::new_with_params(1, [7u8; 32], vec![], 0x207f_ffff);
-        assert_eq!(chain_state.expected_height(&orphan), None);
+        assert_eq!(chain_state.expected_height(&orphan).unwrap(), None);
     }
 
     #[tokio::test]
@@ -3810,6 +3981,34 @@ mod tests {
         );
     }
 
+    /// Remembering an invalid block takes memory and may push out an older entry, so a block
+    /// must carry the work of a real one before that happens.
+    #[tokio::test]
+    async fn blocks_without_real_work_are_not_remembered() -> Result<(), StorageError> {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
+        let (_g, a1h) = seed_base_chain(&db, 0x207f_ffff, 300);
+        let mut cs = regtest_chain_state(db)?;
+        cs.invalid_block_tracker
+            .mark_permanently_invalid([5; 32], InvalidationReason::ParentInvalid, None)
+            .unwrap();
+
+        let easy = mine(unique_coinbase_block_at(a1h, 2, 0x20ff_ffff, 301));
+        let easy_child = mine(unique_coinbase_block_at([5; 32], 2, 0x20ff_ffff, 302));
+        let no_work = (303..)
+            .map(|tag| unique_coinbase_block_at([5; 32], 2, 0x207f_ffff, tag))
+            .find(|block| !block.verify_proof_of_work())
+            .unwrap();
+        for block in [easy, easy_child, no_work] {
+            assert!(cs.process_block(block.clone()).await.is_err());
+            assert!(!cs.invalid_block_tracker.is_invalid(&block.hash()));
+        }
+        let child = mine(unique_coinbase_block_at([5; 32], 2, 0x207f_ffff, 400));
+        assert!(cs.process_block(child.clone()).await.is_err());
+        assert!(cs.invalid_block_tracker.is_invalid(&child.hash()));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn validate_block_enforces_bip34_coinbase_height() {
         use supernova_core::types::transaction::TransactionInput;
@@ -3890,6 +4089,98 @@ mod tests {
         assert!(
             cs.process_block(a4).await.is_err(),
             "a boundary block that ignores the required retarget must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_block_enforces_bip54_period_end_not_before_start() {
+        // BIP-54 second retarget time rule: on a non-regtest chain with interval 4,
+        // block 3 (period end) must not carry a timestamp earlier than block 0 (period start),
+        // even if block 3's timestamp is strictly above the median-time-past of blocks 0..=2.
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let bits = 0x207f_fffe; // non-regtest pow_limit_bits so strict time rules apply
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let start_ts = now - 500;
+
+        let mut g = unique_coinbase_block_at([0u8; 32], 0, bits, 410);
+        g.header.set_timestamp(start_ts);
+        let g = mine(g);
+        let params = ChainParams {
+            retarget: RetargetParams {
+                target_block_time: 30,
+                interval: 4,
+                pow_limit_bits: bits,
+            },
+            ..ChainParams::regtest()
+        };
+        let mut cs = ChainState::with_params(db.clone(), params).unwrap();
+        cs.initialize_with_genesis(g.clone()).unwrap();
+
+        // Blocks 1 and 2 are backdated earlier than block 0 (legal individually since
+        // block 0 alone gives MTP = start_ts for block 1? Make block 1 > start_ts and
+        // wait: MTP of [start_ts] is start_ts, so to make MTP(0..=2) < start_ts we build
+        // period 1 at heights 4..=7 where block 4 has a high timestamp and blocks 5, 6
+        // drop back down above MTP!).
+        let mut b1 = unique_coinbase_block_at(g.hash(), 1, bits, 411);
+        b1.header.set_timestamp(start_ts + 10);
+        let b1 = mine(b1);
+        assert!(cs.process_block(b1.clone()).await.unwrap());
+
+        let mut b2 = unique_coinbase_block_at(b1.hash(), 2, bits, 412);
+        b2.header.set_timestamp(start_ts + 20);
+        let b2 = mine(b2);
+        assert!(cs.process_block(b2.clone()).await.unwrap());
+
+        let mut b3 = unique_coinbase_block_at(b2.hash(), 3, bits, 413);
+        b3.header.set_timestamp(start_ts + 90);
+        let b3 = mine(b3);
+        assert!(cs.process_block(b3.clone()).await.unwrap());
+
+        // Block 4 starts period 1 with a jumped timestamp (start_ts + 400).
+        let period1_bits = cs.get_difficulty_target();
+        let mut b4 = unique_coinbase_block_at(b3.hash(), 4, period1_bits, 414);
+        b4.header.set_timestamp(start_ts + 400);
+        let b4 = mine(b4);
+        assert!(cs.process_block(b4.clone()).await.unwrap());
+
+        // Blocks 5 and 6 have timestamps above MTP (~start_ts + 20..90) but below b4 (start_ts + 400).
+        let mut b5 = unique_coinbase_block_at(b4.hash(), 5, period1_bits, 415);
+        b5.header.set_timestamp(start_ts + 100);
+        let b5 = mine(b5);
+        assert!(cs.process_block(b5.clone()).await.unwrap());
+
+        let mut b6 = unique_coinbase_block_at(b5.hash(), 6, period1_bits, 416);
+        b6.header.set_timestamp(start_ts + 110);
+        let b6 = mine(b6);
+        assert!(cs.process_block(b6.clone()).await.unwrap());
+
+        // Now next_block_min_time() for period-end block 7 MUST be >= b4.timestamp() (start_ts + 400).
+        assert!(
+            cs.next_block_min_time().unwrap() >= start_ts + 400,
+            "next_block_min_time must enforce BIP-54 period-end >= period-start floor"
+        );
+
+        // Block 7 (height 7 % 4 == 3, period end) dated start_ts + 200 is > MTP (~start_ts + 100),
+        // yet < period 1 start (start_ts + 400) -> MUST be rejected!
+        let mut bad_b7 = unique_coinbase_block_at(b6.hash(), 7, period1_bits, 417);
+        bad_b7.header.set_timestamp(start_ts + 200);
+        let bad_b7 = mine(bad_b7);
+        assert!(
+            cs.process_block(bad_b7).await.is_err(),
+            "period-end block earlier than period start must be rejected"
+        );
+
+        // Block 7 dated start_ts + 400 (>= period 1 start and > MTP) -> MUST be accepted!
+        let mut good_b7 = unique_coinbase_block_at(b6.hash(), 7, period1_bits, 418);
+        good_b7.header.set_timestamp(start_ts + 400);
+        let good_b7 = mine(good_b7);
+        assert!(
+            cs.process_block(good_b7).await.unwrap(),
+            "period-end block at or after period start must be accepted"
         );
     }
 

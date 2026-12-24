@@ -79,6 +79,18 @@ pub struct RecoveryVaultRecord {
     pub created_at: u64,
 }
 
+const UNSETTLED_PAYMENT_KEY: &[u8] = b"unsettled_payment";
+
+/// A signed payment that a node was asked to broadcast, with unknown result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsettledPayment {
+    pub txid: [u8; 32],
+    /// One of the coins it spends. Another payment that spends it too excludes this one.
+    pub coin: ([u8; 32], u32),
+    pub recipient: String,
+    pub amount: u64,
+}
+
 impl WalletStorage {
     /// Open wallet storage with restricted directory permissions (`0o700` on Unix).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
@@ -576,6 +588,36 @@ impl WalletStorage {
         Ok(plaintext)
     }
     
+    /// Remember a payment before it is broadcast, until a node confirms that it took it.
+    pub fn store_unsettled_payment(&self, payment: &UnsettledPayment) -> Result<(), StorageError> {
+        let bytes = bincode::serialize(payment)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .insert(UNSETTLED_PAYMENT_KEY, bytes)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.flush()
+    }
+
+    /// The payment, if any, of which nobody knows whether a node took it.
+    pub fn load_unsettled_payment(&self) -> Result<Option<UnsettledPayment>, StorageError> {
+        self.db
+            .get(UNSETTLED_PAYMENT_KEY)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+            .map(|bytes| {
+                bincode::deserialize(&bytes)
+                    .map_err(|e| StorageError::SerializationError(e.to_string()))
+            })
+            .transpose()
+    }
+
+    /// Forget the payment stored by [`Self::store_unsettled_payment`].
+    pub fn clear_unsettled_payment(&self) -> Result<(), StorageError> {
+        self.db
+            .remove(UNSETTLED_PAYMENT_KEY)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.flush()
+    }
+
     /// Store transaction
     pub fn store_transaction(&self, txid: &[u8; 32], transaction: &supernova_core::types::transaction::Transaction) -> Result<(), StorageError> {
         let key = format!("tx_{}", hex::encode(txid));

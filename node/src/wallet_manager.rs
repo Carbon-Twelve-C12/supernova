@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use wallet::quantum_wallet::{
-    Keystore, ReservationJournal, ReservationState, Utxo, UtxoError, UtxoIndex, WalletStorage,
+    Keystore, ReservationError, ReservationJournal, ReservationState, Utxo, UtxoError, UtxoIndex, WalletStorage,
 };
 
 use crate::config::{NetworkEnvironment, NodeConfig};
@@ -282,6 +282,7 @@ impl WalletManager {
             .ok_or_else(|| WalletManagerError::StorageError("Wallet seed is missing".to_string()))?;
         storage
             .store_hd_mnemonic(&mnemonic, self.keystore.next_hd_index())
+            .and_then(|()| storage.flush())
             .map_err(|e| WalletManagerError::StorageError(e.to_string()))
     }
 
@@ -775,18 +776,25 @@ impl WalletManager {
             let mut journal = self.reservation_journal.write().map_err(|_| {
                 WalletManagerError::StorageError("Reservation journal lock poisoned".to_string())
             })?;
-            // The node stopped before sending these, so nobody else has seen them.
-            let unsent: Vec<String> = journal
+            // The node stopped before sending these, so nobody else has seen them. It only ever
+            // abandons payments that it did not send.
+            let unsent: Vec<(String, ReservationState)> = journal
                 .records()
-                .filter(|r| r.state == ReservationState::Reserved)
-                .map(|r| r.reservation_id.clone())
+                .filter(|r| {
+                    matches!(
+                        r.state,
+                        ReservationState::Reserved | ReservationState::AbandonedTombstone
+                    )
+                })
+                .map(|r| (r.reservation_id.clone(), r.state))
                 .collect();
-            for id in unsent {
-                journal
-                    .abandon(&id, unix_now())
-                    .map(|_| ())
-                    .and_then(|()| journal.release_abandoned_tombstone(&id))
-                    .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+            for (id, state) in unsent {
+                let journal_err =
+                    |e: ReservationError| WalletManagerError::StorageError(e.to_string());
+                if state == ReservationState::Reserved {
+                    journal.abandon(&id, unix_now()).map_err(journal_err)?;
+                }
+                journal.release_abandoned_tombstone(&id).map_err(journal_err)?;
             }
             journal
                 .records()
@@ -884,11 +892,17 @@ impl WalletManager {
         };
 
         // 2. Keep a copy, so the payment can be sent again if the network drops it.
-        self.storage
-            .read()
-            .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?
-            .store_transaction(&txid, &transaction)
-            .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        //    It must reach the disk before the journal says that the payment was sent.
+        {
+            let storage = self
+                .storage
+                .read()
+                .map_err(|_| WalletManagerError::StorageError("Lock poisoned".to_string()))?;
+            storage
+                .store_transaction(&txid, &transaction)
+                .and_then(|()| storage.flush())
+                .map_err(|e| WalletManagerError::StorageError(e.to_string()))?;
+        }
 
         // 3. Persist Reserved -> SubmittedUncertain in ReservationJournal BEFORE
         //    any network broadcast (formal invariant `BroadcastRequiresPersistedUncertain`).
@@ -1355,6 +1369,131 @@ mod tests {
         assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 0);
         let kept: u64 = payment.outputs().iter().map(|o| o.value()).sum();
         assert_eq!(wallet.read().unwrap().get_balance(1).unwrap(), kept);
+    }
+
+    /// What the node never sent must not lock coins after a restart, wherever it stopped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coins_of_unsent_payments_are_free_after_a_restart() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        for stop_after_abandon in [false, true] {
+            let wallet = open(&h, dir.path()).unwrap();
+            {
+                let mut journal = wallet.reservation_journal.write().unwrap();
+                journal.reserve("id", vec!["coin:0".to_string()], 1).unwrap();
+                if stop_after_abandon {
+                    journal.mark_submitted_uncertain("id", "id", 2).unwrap();
+                    journal.abandon("id", 3).unwrap();
+                }
+            }
+            drop(wallet);
+            let wallet = open(&h, dir.path()).unwrap();
+            assert_eq!(wallet.rebroadcast_unconfirmed().unwrap(), 0);
+            let journal = wallet.reservation_journal.read().unwrap();
+            assert!(!journal.is_outpoint_locked("coin:0"), "abandoned: {stop_after_abandon}");
+        }
+    }
+
+    /// Records what the wallet does with a coin, as a run of `specs/WalletReservationJournal.tla`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn payments_take_the_steps_of_the_formal_model() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let coin = format!("{}:0", hex::encode(deposit.hash()));
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![deposit]);
+        accept(&h, &wallet, &b1).await;
+
+        let state = |wallet: &Arc<RwLock<WalletManager>>, sent: bool| {
+            let of = |journal: &ReservationJournal| {
+                let record = journal.records().find(|r| r.outpoints.contains(&coin));
+                record.map_or("Available".to_string(), |r| format!("{:?}", r.state))
+            };
+            let on_disk = ReservationJournal::open(dir.path().join("reservation_journal.json")).unwrap();
+            let wallet = wallet.read().unwrap();
+            let in_memory = of(&wallet.reservation_journal.read().unwrap());
+            format!(
+                "\"state\":{{\"resState\":\"{in_memory}\",\"diskState\":\"{}\",\
+                 \"broadcastSent\":{sent}}}}}",
+                of(&on_disk)
+            )
+        };
+        let restart = |wallet: Arc<RwLock<WalletManager>>| {
+            drop(wallet);
+            Arc::new(RwLock::new(open(&h, dir.path()).unwrap()))
+        };
+        let mut trace = vec![format!("{{{}", state(&wallet, false))];
+        let mut add = |action: &str, state: String| {
+            trace.push(format!("{{\"action\":\"{action}\",{state}"));
+        };
+
+        // The node stops after the first of the two writes before sending.
+        wallet.read().unwrap().reservation_journal.write().unwrap()
+            .reserve("id", vec![coin.clone()], 1)
+            .unwrap();
+        add("ReserveUtxo", state(&wallet, false));
+        wallet = restart(wallet);
+        add("CrashRestart", state(&wallet, false));
+        // Both writes of the release happen in one call.
+        wallet.read().unwrap().reservation_journal.write().unwrap().abandon("id", 2).unwrap();
+        add("AbandonToTombstone", state(&wallet, false));
+        assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 0);
+        add("ReleaseTombstone", state(&wallet, false));
+
+        // A payment, sent in one call.
+        let payment = pay_from(&wallet.read().unwrap(), FUNDING / 10);
+        wallet.read().unwrap().submit_transaction_to_mempool(payment.clone()).unwrap();
+        trace.push("{\"action\":\"ReserveUtxo\"}".to_string());
+        trace.push("{\"action\":\"PersistUncertain\"}".to_string());
+        let mut add = |action: &str, state: String| {
+            trace.push(format!("{{\"action\":\"{action}\",{state}"));
+        };
+        add("BroadcastTx", state(&wallet, h.mempool.get_transaction(&payment.hash()).is_some()));
+        wallet = restart(wallet);
+        add("CrashRestart", state(&wallet, true));
+        assert_eq!(wallet.read().unwrap().rebroadcast_unconfirmed().unwrap(), 1);
+        add("BroadcastTx", state(&wallet, true));
+        let b2 = mine(b1.hash(), 2, 1_750_000_300, 2, vec![payment]);
+        assert!(accept(&h, &wallet, &b2).await);
+        add("ConfirmSpent", state(&wallet, true));
+        wallet = restart(wallet);
+        add("CrashRestart", state(&wallet, true));
+
+        let recorded =
+            include_str!("../../specs/traces/WalletReservationJournal.lifecycle.jsonl");
+        assert_eq!(trace.join("\n"), recorded.trim_end());
+    }
+
+    /// The journal is on disk before a payment is sent. If the machine loses power while the
+    /// payment itself is not, its coins stay reserved and nothing can be sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sent_payment_is_on_disk_at_once() {
+        let h = Harness::new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RwLock::new(open(&h, dir.path()).unwrap()));
+        let address = wallet.read().unwrap().generate_new_address(None).unwrap();
+        let deposit = h.spend(&[1], vec![payment_to(&address, FUNDING / 2)]);
+        let b1 = mine(h.genesis.hash(), 1, 1_750_000_150, 1, vec![deposit]);
+        accept(&h, &wallet, &b1).await;
+        let payment = pay_from(&wallet.read().unwrap(), FUNDING / 10);
+        // Start right after a periodic flush, so that the next one cannot help.
+        wallet.read().unwrap().storage.read().unwrap().flush().unwrap();
+        wallet.read().unwrap().submit_transaction_to_mempool(payment.clone()).unwrap();
+
+        // What a power cut would leave behind.
+        let copy = tempfile::tempdir().unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(format!("{}/.", dir.path().display()))
+            .arg(copy.path())
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let mut storage = WalletStorage::open(copy.path()).unwrap();
+        storage.unlock(PASS).unwrap();
+        assert!(storage.load_transaction(&payment.hash()).is_ok());
     }
 
     /// Polling for templates must neither fill the wallet nor use up HD indexes.

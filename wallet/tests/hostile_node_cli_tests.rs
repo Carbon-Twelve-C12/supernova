@@ -39,6 +39,16 @@ struct MockNode {
     txid_reply: Option<String>,
     /// Redirects every request to this address.
     redirect_to: Option<String>,
+    /// Requests still answered before the node says "too many requests", once.
+    requests_left: Option<usize>,
+    /// Refuses every request with "too many requests".
+    always_busy: bool,
+    /// Keeps a transaction it is sent, but claims that it failed.
+    denies_broadcast: bool,
+    /// Coins it does not list, although they are unspent.
+    hidden: HashSet<[u8; 32]>,
+    /// Spaces sent before each answer.
+    padding: usize,
 }
 
 impl MockNode {
@@ -87,6 +97,7 @@ impl MockNode {
                     .funding
                     .iter()
                     .filter(|f| wanted.contains(&f.address.as_str()))
+                    .filter(|f| !self.hidden.contains(&f.tx.hash()))
                     .map(|f| {
                         json!({
                             "address": f.address,
@@ -133,6 +144,9 @@ impl MockNode {
                 }
                 let txid = hex::encode(tx.hash());
                 self.broadcast.push(tx);
+                if self.denies_broadcast {
+                    return Err("mempool is full".to_string());
+                }
                 Ok(json!(self.txid_reply.clone().unwrap_or(txid)))
             }
             other => Err(format!("unexpected method {other}")),
@@ -179,6 +193,22 @@ fn serve(node: &Arc<Mutex<MockNode>>) -> String {
                 );
                 continue;
             }
+            let busy = {
+                let mut node = node.lock().unwrap();
+                let used_up = node.requests_left == Some(0);
+                node.requests_left = node.requests_left.and_then(|n| n.checked_sub(1));
+                used_up || node.always_busy
+            };
+            if busy {
+                // What `RateLimiter` of the node answers.
+                let reply = r#"{"success":false,"error":"Rate limit exceeded","retry_after":1}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                continue;
+            }
             let request: Value = serde_json::from_slice(&body).unwrap();
             let reply = match node
                 .lock()
@@ -191,12 +221,22 @@ fn serve(node: &Arc<Mutex<MockNode>>) -> String {
                 }
             }
             .to_string();
+            let padding = node.lock().unwrap().padding;
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                reply.len(),
-                reply
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                padding + reply.len()
             );
+            let spaces = vec![b' '; 1 << 20];
+            let mut left = padding;
+            while left > 0 {
+                let part = left.min(spaces.len());
+                if stream.write_all(&spaces[..part]).is_err() {
+                    break;
+                }
+                left -= part;
+            }
+            let _ = stream.write_all(reply.as_bytes());
         }
     });
     url
@@ -683,4 +723,191 @@ fn help_does_not_print_secrets_from_the_environment() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("--passphrase"));
     assert!(!text.contains("hunter2"), "{text}");
+}
+
+/// Every coin costs a request to check. A node answers 100 requests a minute by default, so
+/// checking dust would leave none for the coins that matter.
+#[test]
+fn dust_does_not_use_up_the_requests_of_an_emergency_sweep() {
+    let s = setup(500);
+    let vault = ok(s.run(&["create-vault", "--delay-blocks", "10"]));
+    let vault = address_after(&vault, "Vault Address");
+    for _ in 0..150 {
+        s.node.lock().unwrap().fund(&vault, 546, 499);
+    }
+    s.node.lock().unwrap().fund(&vault, 100 * SNV, 498);
+
+    s.node.lock().unwrap().requests_left = Some(100);
+    let printed = ok(s.run(&["recovery-sweep", "--vault", &vault, "--to", &stranger()]));
+    assert!(printed.contains("Leaving 150 coin(s) behind"), "{printed}");
+    let node = s.node.lock().unwrap();
+    assert!(node.requests_left.is_some(), "the request limit was reached");
+    assert_eq!(node.value_of(&node.broadcast[0]), 100 * SNV);
+}
+
+/// More coins than requests in a minute: the wallet waits as long as the node asks it to.
+#[test]
+fn a_busy_node_delays_a_spend_but_does_not_fail_it() {
+    let s = setup(500);
+    let addr = address_after(&s.init_output, "Address 0");
+    for _ in 0..6 {
+        s.node.lock().unwrap().fund(&addr, SNV, 10);
+    }
+    s.node.lock().unwrap().requests_left = Some(4);
+    ok(s.run(&["send", "--to", &stranger(), "--amount", "5.5"]));
+    assert_eq!(s.node.lock().unwrap().broadcast.len(), 1);
+
+    s.node.lock().unwrap().always_busy = true;
+    let output = s.run(&["balance"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Rate limit exceeded"), "{error}");
+}
+
+#[test]
+fn an_oversized_answer_is_not_read_into_memory() {
+    let s = setup(500);
+    s.node.lock().unwrap().padding = 80 << 20;
+    let output = s.run(&["balance"]);
+    assert!(!output.status.success(), "read an answer of 80 MiB");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("too large"), "{error}");
+}
+
+/// The addresses of an answer reach the terminal and the balance.
+#[test]
+fn coins_of_addresses_that_were_not_asked_for_are_refused() {
+    let s = setup(500);
+    let addr = address_after(&s.init_output, "Address 0");
+    s.node.lock().unwrap().fund(&addr, SNV, 10);
+    let mut listed = listed_twice(&s.node.lock().unwrap().funding[0], String::new());
+    listed.as_array_mut().unwrap().truncate(1);
+    listed[0]["address"] = json!("\u{1b}[2Jrnova1fake");
+    s.node.lock().unwrap().listed = Some(listed);
+    for command in ["balance", "list-unspent"] {
+        let output = s.run(&[command]);
+        assert!(!output.status.success(), "{command}");
+        assert!(!output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b));
+    }
+}
+
+fn inputs(tx: &Transaction) -> HashSet<([u8; 32], u32)> {
+    tx.inputs()
+        .iter()
+        .map(|i| (i.prev_tx_hash(), i.prev_output_index()))
+        .collect()
+}
+
+/// A node can take a payment and call it failed. When the user tries again, only one of the
+/// two may confirm.
+#[test]
+fn a_retry_cannot_pay_twice() {
+    let s = setup(500);
+    let addr = address_after(&s.init_output, "Address 0");
+    s.node.lock().unwrap().fund(&addr, 20 * SNV, 10);
+    let pay = ["send", "--to", &stranger(), "--amount", "1"];
+
+    s.node.lock().unwrap().denies_broadcast = true;
+    let output = s.run(&pay);
+    assert!(!output.status.success());
+    let first = s.node.lock().unwrap().broadcast[0].clone();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(&hex::encode(first.hash())), "{error}");
+
+    // A larger coin would now be chosen instead.
+    s.node.lock().unwrap().fund(&addr, 50 * SNV, 11);
+    s.node.lock().unwrap().denies_broadcast = false;
+    ok(s.run(&pay));
+    let second = s.node.lock().unwrap().broadcast[1].clone();
+    assert!(
+        !inputs(&first).is_disjoint(&inputs(&second)),
+        "both payments can confirm"
+    );
+
+    // Once a payment went out, the next one is free to use any coin.
+    ok(s.run(&pay));
+    let third = s.node.lock().unwrap().broadcast[2].clone();
+    assert!(inputs(&first).is_disjoint(&inputs(&third)));
+}
+
+/// The coin of the first payment is gone, so that payment may have confirmed. Only the user
+/// can tell whether another one is wanted.
+#[test]
+fn paying_again_needs_consent_when_the_first_payment_may_have_confirmed() {
+    let s = setup(500);
+    let addr = address_after(&s.init_output, "Address 0");
+    s.node.lock().unwrap().fund(&addr, 20 * SNV, 10);
+    s.node.lock().unwrap().fund(&addr, 10 * SNV, 10);
+    let to = stranger();
+    let pay = ["send", "--to", &to, "--amount", "1"];
+
+    s.node.lock().unwrap().denies_broadcast = true;
+    assert!(!s.run(&pay).status.success());
+    let first = s.node.lock().unwrap().broadcast[0].clone();
+    s.node.lock().unwrap().hidden = inputs(&first).into_iter().map(|(txid, _)| txid).collect();
+    s.node.lock().unwrap().denies_broadcast = false;
+
+    for _ in 0..2 {
+        let output = s.run(&pay);
+        assert_eq!(s.node.lock().unwrap().broadcast.len(), 1, "paid twice");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(&hex::encode(first.hash())), "{error}");
+        assert!(error.contains("--pay-again"), "{error}");
+    }
+    ok(s.run(&["send", "--to", &to, "--amount", "1", "--pay-again"]));
+    assert_eq!(s.node.lock().unwrap().broadcast.len(), 2);
+    ok(s.run(&["send", "--to", &to, "--amount", "1"]));
+}
+
+/// Every payment uses up an index for its change, and only unspent coins can be seen.
+#[test]
+fn restore_finds_coins_behind_many_spent_addresses() {
+    let s = setup(500);
+    let phrase = s.init_output.lines().last().unwrap().trim().to_string();
+    let far = {
+        let mut keystore = wallet::quantum_wallet::Keystore::new();
+        keystore
+            .initialize_from_mnemonic(PASSPHRASE, &phrase, "")
+            .unwrap();
+        keystore
+            .derive_hd_address_for_hrp(30, wallet::quantum_wallet::KeyScheme::MlDsa87, None, "rnova")
+            .unwrap()
+            .to_string()
+    };
+    s.node.lock().unwrap().fund(&far, 10 * SNV, 10);
+
+    let restored = s.dir.with_file_name("restored");
+    let args = ["restore", "--mnemonic", &phrase, "--count", "2", "--scan"];
+    ok(cli(&restored, &s.url, &args));
+    let balance = ok(cli(&restored, &s.url, &["balance"]));
+    assert!(balance.contains("10.00000000"), "{balance}");
+    // New addresses continue after the last one in use.
+    let next = ok(cli(&restored, &s.url, &["new-address"]));
+    let index: u32 = next.rsplit('#').next().unwrap().trim().trim_end_matches(')').parse().unwrap();
+    assert!(index > 30, "{next}");
+}
+
+/// A payment that fails before it is signed must not use up a change address.
+#[test]
+fn a_failed_payment_does_not_use_up_an_index() {
+    let s = setup(500);
+    let addr = address_after(&s.init_output, "Address 0");
+    s.node.lock().unwrap().fund(&addr, SNV, 10);
+    for _ in 0..3 {
+        assert!(!s.run(&["send", "--to", &stranger(), "--amount", "5"]).status.success());
+    }
+    let next = ok(s.run(&["new-address"]));
+    assert!(next.contains("index #1)"), "{next}");
+}
+
+/// The copy would contain itself, and grow until the disk is full.
+#[test]
+fn backup_into_the_wallet_itself_is_refused() {
+    let s = setup(500);
+    let inside = s.dir.join("backup");
+    let output = s.run(&["backup", "--output", inside.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("inside the wallet directory"), "{error}");
+    assert!(!inside.exists());
 }

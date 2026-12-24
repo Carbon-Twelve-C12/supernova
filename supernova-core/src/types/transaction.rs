@@ -337,10 +337,15 @@ fn quantum_parameters(sig: &TransactionSignatureData) -> Option<QuantumParameter
     Some(QuantumParameters { scheme, security_level: sig.security_level })
 }
 
-/// Whether a signature has a length that its scheme can produce.
-fn has_valid_signature_length(sig: &TransactionSignatureData) -> bool {
+/// The only `security_level` that is relayed with `SlhDsaVault` signatures. The scheme has a
+/// single parameter set and consensus ignores the field, so without this rule anybody could
+/// change the wtxid of a transaction on its way.
+const SLH_DSA_VAULT_LEVEL: u8 = 5;
+
+/// Whether a signature has a length that its scheme can produce, and the expected level.
+fn has_standard_form(sig: &TransactionSignatureData) -> bool {
     if sig.scheme == SignatureSchemeType::SlhDsaVault {
-        return sig.data.len() == SLH_DSA_256S_SIG_LEN;
+        return sig.data.len() == SLH_DSA_256S_SIG_LEN && sig.security_level == SLH_DSA_VAULT_LEVEL;
     }
     let Some(Ok(expected)) = quantum_parameters(sig).map(|p| p.expected_signature_length()) else {
         return false;
@@ -814,12 +819,15 @@ impl Transaction {
         }
         self.check_no_signature_script()?;
         let mut uses_transaction_signature = false;
-        let mut lengths_ok = self.signature_data.as_ref().map_or(true, has_valid_signature_length);
+        let mut standard = self.signature_data.as_ref().map_or(true, has_standard_form);
         for (i, input) in self.inputs.iter().enumerate() {
             match Self::input_authorization(i, input, None)? {
                 InputAuthorization::TransactionLevel => uses_transaction_signature = true,
-                InputAuthorization::PerInput(sig) => lengths_ok &= has_valid_signature_length(&sig),
-                InputAuthorization::Vault(_) => {}
+                InputAuthorization::PerInput(sig) => standard &= has_standard_form(&sig),
+                InputAuthorization::Vault(witness) => {
+                    standard &= witness.signer_scheme != SignatureSchemeType::SlhDsaVault
+                        || witness.signer_security_level == SLH_DSA_VAULT_LEVEL;
+                }
                 InputAuthorization::ReservedSoftFork => {
                     return Err(TransactionError::InvalidSignature(
                         "reserved soft-fork witness version is non-standard in relay policy"
@@ -828,9 +836,9 @@ impl Transaction {
                 }
             }
         }
-        if !lengths_ok {
+        if !standard {
             return Err(TransactionError::InvalidSignature(
-                "signature has the wrong length for its scheme".to_string(),
+                "signature has the wrong length or security level for its scheme".to_string(),
             ));
         }
         match (uses_transaction_signature, self.signature_data.is_some()) {
@@ -1734,6 +1742,26 @@ mod tests {
         let mut tx = one_input_tx(2);
         sign_with(&key, &mut tx, &[claimed]);
         assert!(tx.verify_authorization(NET, |_, _| Some(real.clone())).is_err());
+    }
+
+    /// The security level says nothing for `SlhDsaVault`, so anybody could change it and with it
+    /// the wtxid of somebody else's transaction. Only one value is relayed.
+    #[test]
+    fn a_vault_signature_with_another_level_is_not_relayed() {
+        let signature = |security_level| TransactionSignatureData {
+            scheme: SignatureSchemeType::SlhDsaVault,
+            security_level,
+            data: vec![0; SLH_DSA_256S_SIG_LEN],
+            public_key: vec![0; 64],
+        };
+        for (level, relayed) in [(5, true), (0, false), (4, false), (255, false)] {
+            let mut tx = one_input_tx(2);
+            tx.signature_data = Some(signature(level));
+            assert_eq!(tx.check_authorization_format().is_ok(), relayed, "level {level}");
+            tx.signature_data = None;
+            tx.inputs[0].witness = vec![encode_input_sig_witness(&signature(level)).unwrap()];
+            assert_eq!(tx.check_authorization_format().is_ok(), relayed, "level {level}");
+        }
     }
 
     /// Unused signature data is not covered by the txid, so anybody could add it to somebody

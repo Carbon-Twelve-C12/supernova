@@ -3,7 +3,6 @@ pub mod config;
 pub mod mining;
 pub mod swap;
 pub mod transaction;
-pub mod wallet;
 
 use crate::config::OutputFormat;
 use anyhow::Result;

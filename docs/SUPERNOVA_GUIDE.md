@@ -454,6 +454,10 @@ Write the 24 words down on paper and keep them offline. Anyone who has them can 
 ./target/release/supernova-wallet --wallet-dir ~/restored-wallet restore --scan
 ```
 
+Your node lists only coins that are still unspent, and every payment uses up one address index for
+its change. The scan looks 1,000 unused indexes ahead for change. If coins are missing, restore into a
+fresh directory with a larger `--count`; `show-recovery-phrase` prints how many indexes a wallet uses.
+
 3. **Restore a v3 Recovery Vault**
 
 The 24 words are not enough for a vault. You also need the three numbers that `create-vault`
@@ -530,6 +534,13 @@ Pass `--fee-rate <base_units_per_vbyte>` to `send`, `spend-vault`, or `recovery-
 ```bash
 ./target/release/supernova-wallet send --to nova1... --amount 5.0 --fee-rate 1500
 ```
+
+### If a Payment Is Reported as Failed
+
+A node can take a payment although its answer is an error or never arrives. Repeat the same `send`
+command: the new payment spends the same coin, so only one of the two can confirm. If that coin is
+gone, `send` stops: the first payment was paid after all, or another payment used its coin. Look up
+the TxID it prints, and add `--pay-again` only if a new payment is still wanted.
 
 ## Lightning Network
 

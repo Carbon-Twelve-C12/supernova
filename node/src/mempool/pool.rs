@@ -162,11 +162,13 @@ impl TransactionPool {
             .map_err(|e| MempoolError::SerializationError(e.to_string()))?
             .len();
 
-        // CRITICAL SECURITY CHECK: Size, fee-floor, and per-peer rate limiting (W2-04).
+        // CRITICAL SECURITY CHECK: Size and fee-floor (W2-04). The per-peer limit follows at
+        // the end: the peer is usually only passing the transaction on, so somebody else's
+        // double spends, which cost nothing, must not use up what it needs for real payments.
         // Memory-cap eviction runs below after signature & double-spend checks so high-fee
         // transactions can displace low-fee PQ transactions even when 300 MiB is full.
         self.rate_limiter
-            .check_peer_and_size_limits(peer_id, tx_size, fee_rate)?;
+            .check_peer_and_size_limits(None, tx_size, fee_rate)?;
 
         // Check minimum fee rate (redundant but explicit)
         if fee_rate < self.config.min_fee_rate {
@@ -277,6 +279,8 @@ impl TransactionPool {
             &displaced_hashes,
             displaced_bytes,
         )?;
+        self.rate_limiter
+            .check_peer_and_size_limits(peer_id, tx_size, fee_rate)?;
 
         // Admission is guaranteed to succeed — commit displacement removals atomically.
         for victim in victims {
@@ -477,6 +481,7 @@ impl TransactionPool {
         // SECURITY (R3-53): Serialize with admission so the spent-output index stays
         // consistent while entries are pruned.
         let _guard = self.modification_lock.lock();
+        self.rate_limiter.cleanup_expired_limits();
         let now = SystemTime::now();
         let max_age = Duration::from_secs(self.config.max_age);
         let mut removed = 0;

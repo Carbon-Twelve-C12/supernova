@@ -69,25 +69,3 @@ spec:
       targetPort: 8333
       protocol: TCP
   # externalTrafficPolicy: Local  # For better performance and source IP preservation
----
-# NodePort Service for external RPC access (alternative to Ingress)
-apiVersion: v1
-kind: Service
-metadata:
-  name: supernova-rpc-external
-  namespace: supernova-testnet
-  labels:
-    app.kubernetes.io/name: supernova
-    app.kubernetes.io/component: rpc-external
-spec:
-  type: NodePort
-  selector:
-    app.kubernetes.io/name: supernova
-    app.kubernetes.io/component: node
-  ports:
-    - name: rpc
-      port: 8332
-      targetPort: 8332
-      nodePort: 30332  # Fixed NodePort for predictable access
-      protocol: TCP
-

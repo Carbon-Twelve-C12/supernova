@@ -649,6 +649,7 @@ impl NetworkManager {
                 transaction,
                 fee_rate,
                 from_peer,
+                ..
             } => {
                 debug!("Received new transaction from peer {:?}", from_peer);
 

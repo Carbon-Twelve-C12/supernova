@@ -38,7 +38,7 @@ services:
       - SUPERNOVA_ENVIRONMENTAL_TRACKING=true
     ports:
       - "8333:8333"
-      - "8332:8332"
+      - "127.0.0.1:8332:8332"
     volumes:
       - bootstrap1-data:/data/supernova
       - ./config/bootstrap1:/config:ro
@@ -88,7 +88,7 @@ services:
       - SUPERNOVA_ENVIRONMENTAL_TRACKING=true
     ports:
       - "8343:8333"
-      - "8342:8332"
+      - "127.0.0.1:8342:8332"
     volumes:
       - bootstrap2-data:/data/supernova
       - ./config/bootstrap2:/config:ro
@@ -182,7 +182,7 @@ services:
       - WEBSOCKET_ENABLED=true
       - PUBLIC_ACCESS=true
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     networks:
       - supernova-testnet
     depends_on:
@@ -223,7 +223,7 @@ services:
     secrets:
       - api_key
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     networks:
       - supernova-testnet
     depends_on:
@@ -261,7 +261,7 @@ services:
       - CAPTCHA_ENABLED=true
       - NODE_RPC_URL=http://bootstrap-node-1:8332
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     volumes:
       - faucet-data:/data/faucet
     networks:
@@ -334,7 +334,7 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     networks:
       - supernova-testnet
     restart: unless-stopped
@@ -369,7 +369,7 @@ services:
       - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
       - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     networks:
       - supernova-testnet
     depends_on:

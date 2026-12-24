@@ -6,7 +6,7 @@ This guide gives coding agents and developers the exact invariants, state-machin
 
 ## 1. Formal Verification & State Machines (`everystate`)
 
-Supernova maintains a machine-readable registry of **all 82 implicit and partially-explicit state machines** across the workspace in [`specs/registry.json`](specs/registry.json), backed by executable TLA+ specifications in [`specs/`](specs/) checked with [`everystate`](https://github.com/mattzcarey/everystate) (zero-Java, Rust-native TLA+ model checker).
+Supernova maintains a machine-readable registry of **all 87 implicit and partially-explicit state machines** across the workspace in [`specs/registry.json`](specs/registry.json), backed by executable TLA+ specifications in [`specs/`](specs/) checked with [`everystate`](https://github.com/mattzcarey/everystate) (zero-Java, Rust-native TLA+ model checker).
 
 ### Required Workflow When Modifying Any State Machine
 
@@ -21,10 +21,13 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
    everystate -json specs/<SpecName>.tla
    everystate -json -config specs/<SpecName>Broken.cfg specs/<SpecName>.tla
    ```
-4. **Verify real Rust execution traces against the TLA+ model** (`everystate conform`):
+4. **Check traces against the TLA+ model** (`everystate conform`):
    ```bash
    everystate conform -json -trace specs/traces/<SpecName>.<scenario>.jsonl specs/<SpecName>.tla
    ```
+   A trace says something about the code only if a Rust test compares it with what the code does.
+   That is so for `MostWorkReorg` (2 traces), `RecoveryVault` and `WalletReservationJournal`. The
+   other traces were written by hand and only show that the model allows the usual order of steps.
 5. **Follow the formal-verification skill** in [`specs/FORMAL_VERIFICATION_SKILL.md`](specs/FORMAL_VERIFICATION_SKILL.md) (mirror into `.claude/skills/formal-verification/SKILL.md` for local Claude/agent sessions) whenever hardening another cataloged state machine from `specs/registry.json`:
    - Pick the user-harming promise first.
    - Model indivisible steps and failure modes in `specs/<Name>.tla`, commenting exact Rust files & functions on every action.
@@ -35,6 +38,11 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
 ---
 
 ## 2. Formally Verified Specs Currently Active
+
+Not every spec is about code that a running node uses. The header of each spec says so, and so does
+`used_by_nodes` in [`specs/registry.json`](specs/registry.json). Library code only: `OracleSlashing`,
+`KeyRotation`, `AtomicSwapHTLC`, `MinerLifecycle`, `ConsensusForkChoice`, and parts of
+`GreenOracleRegistry`, `NodeShutdownAndMEV`, `NodeLifecyclePeerIdentity` and `NodeStorageIntegrity`.
 
 | Spec | Rust Modules Covered | Key Promises Checked |
 |---|---|---|
@@ -49,10 +57,10 @@ Supernova maintains a machine-readable registry of **all 82 implicit and partial
 | [`specs/NodeLifecyclePeerIdentity.tla`](specs/NodeLifecyclePeerIdentity.tla) | `node/src/metrics/collector.rs`, `node/src/network/{peer,identity_verification}.rs` | `NoMetricsStopDeadlock`, `BanStateConsistent`, `FailedChallengeConsumed`, `NoLockOrderInversion`, `CollectorStoppingExits` |
 | [`specs/NodeStorageIntegrity.tla`](specs/NodeStorageIntegrity.tla) | `node/src/storage/{utxo_cache,persistence,atomic_utxo_set}.rs` | `NoLostDirtyOnSaveError`, `GenesisImmutable`, `WalSurvivesLoad` |
 | [`specs/MostWorkReorg.tla`](specs/MostWorkReorg.tla) | `node/src/storage/persistence.rs` (the fork choice of running nodes) | `MostWorkWins`, `NeverSettlesOnLessWork`, `NoInvalidBlockActive`, `OneBranchActive` |
-| [`specs/ConsensusForkChoice.tla`](specs/ConsensusForkChoice.tla) | `supernova-core/src/consensus/{secure_fork_resolution,difficulty,timestamp_validation}.rs` | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` |
-| [`specs/MonetarySupplyConservation.tla`](specs/MonetarySupplyConservation.tla) | `supernova-core/src/types/{units,transaction}.rs`, `supernova-core/src/governance/treasury.rs`, `node/src/mining/coinbase.rs` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` |
-| [`specs/RecoveryVault.tla`](specs/RecoveryVault.tla) | `supernova-core/src/types/witness_program.rs` (`v3` Timelocked Recovery Vault) | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` |
-| [`specs/WalletReservationJournal.tla`](specs/WalletReservationJournal.tla) | `wallet/src/quantum_wallet/reservation_journal.rs` | `NoDoubleReservation`, `BroadcastRequiresPersistedUncertain`, `ConfirmedSpentIsTerminal`, `UncertainSurvivesCrash` |
+| [`specs/ConsensusForkChoice.tla`](specs/ConsensusForkChoice.tla) | `supernova-core/src/consensus/{secure_fork_resolution,difficulty,timestamp_validation}.rs` (not the rule of running nodes) | `HeaviestWorkWins`, `NoUnboundedReorg`, `DifficultyWithinBounds`, `TimestampsMonotonicMTP` |
+| [`specs/MonetarySupplyConservation.tla`](specs/MonetarySupplyConservation.tla) | `supernova-core/src/types/{units,transaction}.rs`, `supernova-core/src/governance/treasury.rs`, `node/src/mining/coinbase.rs`, `node/src/storage/persistence.rs` | `HardCapNeverExceeded`, `ZeroNonMinerIssuance`, `CoinbaseMaturityEnforced`, `NoUtxoDoubleSpend`, `ValueConservedInSpends` |
+| [`specs/RecoveryVault.tla`](specs/RecoveryVault.tla) | `supernova-core/src/types/witness_program.rs` (consensus rule for `v3` vaults; the delay counts from the deposit) | `HotNeverSpendsBeforeDelay`, `MutualExclusionTerminal`, `RecoveryKeyImmutable`, `TerminalImpliesRecorded` |
+| [`specs/WalletReservationJournal.tla`](specs/WalletReservationJournal.tla) | `wallet/src/quantum_wallet/reservation_journal.rs`, `node/src/wallet_manager.rs` | `NoDoubleReservation`, `BroadcastRequiresPersistedUncertain`, `ConfirmedSpentIsTerminal`, `UncertainSurvivesCrash` |
 
 ---
 

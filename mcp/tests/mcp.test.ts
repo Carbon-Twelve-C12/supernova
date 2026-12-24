@@ -267,6 +267,8 @@ describe('Security guards & config generators', () => {
     const fv = readFormalVerificationStatus(repoRoot);
     assert.equal(fv.found, true);
     assert.ok((fv.verifiedSpecs?.length ?? 0) >= 14);
+    assert.ok(fv.verifiedSpecs?.every((spec) => spec.name));
+    assert.ok((fv.verifiedSpecs?.filter((spec) => spec.brokenConfigs.length > 0).length ?? 0) >= 14);
   });
 });
 

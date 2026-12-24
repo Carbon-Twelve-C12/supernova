@@ -51,16 +51,9 @@ hex = "0.4"
 base64 = "0.21"
 getrandom = "0.2"
 sha2 = "0.10"
-ripemd = "0.1"
-bs58 = "0.5"
 
 # Table formatting
 prettytable-rs = "0.10"
-
-# Wallet functionality - Supernova specific
-bip39 = "2.0"
-bip32 = { version = "0.5", features = ["secp256k1"] }
-secp256k1 = "0.28"
 
 # Path handling
 home = "0.5"

@@ -86,9 +86,19 @@ pub enum IdentityVerificationStatus {
     VerificationFailed(String),
 }
 
+/// Names a gossip message that waits for a decision on whether to pass it on.
+#[derive(Debug, Clone)]
+pub struct GossipReceipt {
+    message_id: gossipsub::MessageId,
+    source: PeerId,
+}
+
 /// Network commands received from other components
 #[derive(Debug, Clone)]
 pub enum NetworkCommand {
+    /// Pass a received transaction on, or let it end here
+    JudgeTransaction { receipt: GossipReceipt, relay: bool },
+
     /// Start listening on a multiaddress
     StartListening(Multiaddr),
 
@@ -212,6 +222,9 @@ pub enum NetworkEvent {
         transaction: Transaction,
         fee_rate: u64,
         from_peer: Option<PeerId>,
+        /// Return this with [`NetworkCommand::JudgeTransaction`]. Without an answer the
+        /// transaction is not passed on.
+        receipt: Option<GossipReceipt>,
     },
 
     /// Received block headers
@@ -342,7 +355,9 @@ const MAX_BLOCKS_PER_MESSAGE: usize = 128;
 
 /// Bytes per minute sent over the shared `messages` topic, which reaches every peer,
 /// to nodes that predate per-peer inboxes.
-const LEGACY_DIRECTED_BYTES_PER_MINUTE: usize = 16 * 1024 * 1024;
+/// Enough for small answers. Blocks are not sent this way: one request without an inbox
+/// would make us upload the answer to everybody.
+const LEGACY_DIRECTED_BYTES_PER_MINUTE: usize = 256 * 1024;
 
 /// Messages, and bytes in them, on their way from the swarm thread to the event loop.
 const EVENT_QUEUE_LEN: usize = 512;
@@ -354,7 +369,23 @@ const MAX_HELD_MESSAGES: usize = 16;
 const MAX_HELD_BYTES: usize = 64 * 1024;
 
 fn inbox_topic_name(prefix: &str, peer: &PeerId) -> String {
-    format!("{}/inbox/{}", prefix, peer)
+    format!("{}{}", inbox_topic_prefix(prefix), peer)
+}
+
+fn inbox_topic_prefix(prefix: &str) -> String {
+    format!("{}/inbox/", prefix)
+}
+
+/// Whether `topic` is the inbox of somebody other than `subscriber`. Only an eavesdropper
+/// subscribes to that, and we would send it a copy of every answer to the owner.
+fn is_foreign_inbox(prefix: &str, topic: &str, subscriber: &PeerId) -> bool {
+    topic.starts_with(&inbox_topic_prefix(prefix)) && topic != inbox_topic_name(prefix, subscriber)
+}
+
+/// Whether to dial the bootstrap nodes again. Only peers we chose ourselves count: anybody
+/// can open enough connections to us to make it look as if we were well connected.
+fn needs_bootstrap(peers: &HashMap<PeerId, PeerInfo>, bootstrap_nodes: usize) -> bool {
+    peers.values().filter(|p| !p.is_inbound).count() < bootstrap_nodes.min(3)
 }
 
 /// Identity of a gossip message for the duplicate cache.
@@ -450,10 +481,11 @@ impl DirectedSender {
             if self.legacy_window.0.elapsed() > Duration::from_secs(60) {
                 self.legacy_window = (Instant::now(), 0);
             }
-            self.legacy_window.1 = self.legacy_window.1.saturating_add(data.len());
-            if self.legacy_window.1 > LEGACY_DIRECTED_BYTES_PER_MINUTE {
+            let used = self.legacy_window.1.saturating_add(data.len());
+            if used > LEGACY_DIRECTED_BYTES_PER_MINUTE {
                 return Err("shared-topic budget used up".to_string());
             }
+            self.legacy_window.1 = used;
             scoped_topic_hash(&self.topic_prefix, "messages")
         };
         gossip
@@ -1211,6 +1243,11 @@ impl P2PNetwork {
                 // leaves the cache it would be forwarded from.
                 .validate_messages()
                 .history_length(20)
+                // A slow peer may need a minute for one block response. What waits behind it
+                // must not expire meanwhile, but a peer that reads nothing must not make us
+                // keep thousands of messages.
+                .publish_queue_duration(Duration::from_secs(120))
+                .connection_handler_queue_len(1000)
                 .message_id_fn(gossip_message_id)
                 .build()
                 .map_err(|e| format!("Failed to build gossipsub config: {}", e))?;
@@ -1609,6 +1646,11 @@ impl P2PNetwork {
                                                     }
                                                     gossipsub::Event::Subscribed { peer_id, topic } => {
                                                         info!("✓ Peer {} SUBSCRIBED to topic: {}", peer_id, topic);
+                                                        if is_foreign_inbox(&directed.topic_prefix, topic.as_str(), &peer_id) {
+                                                            warn!("Disconnecting {}: it listens to another peer's inbox", peer_id);
+                                                            let _ = swarm.disconnect_peer_id(peer_id);
+                                                            continue;
+                                                        }
                                                         if topic == pq_topic_for_swarm {
                                                             swarm_events.subscribed(peer_id, SwarmEventWrapper::PqTopicSubscribed { peer_id });
                                                         }
@@ -1950,13 +1992,13 @@ impl P2PNetwork {
                     // Periodic bootstrap peer reconnection if outbound/mesh peer count drops
                     _ = bootstrap_reconnect_interval.tick() => {
                         if !bootstrap_nodes_for_loop.is_empty() {
-                            let current_peers = connected_peers.read().await.len();
-                            let desired_min = bootstrap_nodes_for_loop.len().min(3);
-                            if current_peers < desired_min {
+                            let missing = needs_bootstrap(
+                                &*connected_peers.read().await,
+                                bootstrap_nodes_for_loop.len(),
+                            );
+                            if missing {
                                 debug!(
-                                    "Connected peers ({}) below bootstrap floor ({}); redialing {} seed(s)",
-                                    current_peers,
-                                    desired_min,
+                                    "Too few outbound connections; redialing {} seed(s)",
                                     bootstrap_nodes_for_loop.len()
                                 );
                                 for addr in &bootstrap_nodes_for_loop {
@@ -2053,6 +2095,21 @@ impl P2PNetwork {
             }
         }
         match cmd {
+            NetworkCommand::JudgeTransaction { receipt, relay } => {
+                let acceptance = if relay {
+                    gossipsub::MessageAcceptance::Accept
+                } else {
+                    gossipsub::MessageAcceptance::Ignore
+                };
+                let _ = swarm_cmd_tx
+                    .send(SwarmCommand::ReportValidation {
+                        message_id: receipt.message_id,
+                        source: receipt.source,
+                        acceptance,
+                    })
+                    .await;
+            }
+
             NetworkCommand::ConnectToPeer(addr_str) => {
                 // Parse bootstrap peer (supports peer_id@ip:port format)
                 match Self::parse_bootstrap_peer(&addr_str) {
@@ -2419,7 +2476,8 @@ impl P2PNetwork {
     }
 
     /// Decide what to do with one gossip message: the message to act on, if any, and
-    /// whether gossipsub may pass it on.
+    /// whether gossipsub may pass it on. For a transaction to act on, the chain decides that
+    /// later, see [`NetworkCommand::JudgeTransaction`].
     ///
     /// Only blocks and transactions travel more than one hop, and only once decoded and
     /// (for blocks) checked for proof of work. Everything else concerns a direct
@@ -2436,14 +2494,13 @@ impl P2PNetwork {
         use crate::network::message::{bincode_deserialize_bounded, MessageSizeLimits};
         use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
 
-        let (key, author_connected) = {
+        let key = {
             let mut peers = connected_peers.write().await;
-            let author_connected = peers.contains_key(&author);
             match peers.get_mut(&via) {
                 Some(info) => {
                     info.metadata.transactions_received += 1;
                     info.last_seen = Instant::now();
-                    (Self::limiter_key(info), author_connected)
+                    Self::limiter_key(info)
                 }
                 // Refused or already dropped. Without an entry there is nothing to
                 // charge, and nobody is served for free.
@@ -2555,11 +2612,12 @@ impl P2PNetwork {
                 let allowed = charge(rate_limiter.check_message(key, msg_type));
                 (allowed.then_some(message), Ignore)
             }
-            // Anyone can sign with fresh keys, so an author we are not connected to must
-            // not be able to create state here or make us answer.
+            // Neighbours speak for themselves. The signature only shows that the author once
+            // wrote this. Anybody who got a copy could send it again later, to make an honest
+            // peer look outdated or to have us answer requests it never repeated.
             _ => {
-                let allowed = charge(rate_limiter.check_relayed(key, MessageType::General));
-                ((allowed && author_connected).then_some(message), Ignore)
+                charge(rate_limiter.check_relayed(key, MessageType::General));
+                (None, Ignore)
             }
         }
     }
@@ -2776,12 +2834,15 @@ impl P2PNetwork {
                     &data,
                 )
                 .await;
-                // Answer before dispatching, so relaying never waits for our own processing.
-                let _ = swarm_cmd_tx.try_send(SwarmCommand::ReportValidation {
-                    message_id,
-                    source: peer_id,
-                    acceptance,
-                });
+                let receipt = GossipReceipt { message_id, source: peer_id };
+                if !matches!(admitted, Some(Message::Transaction { .. })) {
+                    // Answer before dispatching, so relaying never waits for our own processing.
+                    let _ = swarm_cmd_tx.try_send(SwarmCommand::ReportValidation {
+                        message_id: receipt.message_id.clone(),
+                        source: peer_id,
+                        acceptance,
+                    });
+                }
                 let banned = connected_peers
                     .read()
                     .await
@@ -2815,6 +2876,7 @@ impl P2PNetwork {
                                         transaction: tx,
                                         fee_rate: 1000, // Recomputed from UTXO set downstream
                                         from_peer: Some(peer_id),
+                                        receipt: Some(receipt),
                                     }).await;
                                 }
                                 Err(e) => {
@@ -4751,7 +4813,8 @@ mod tests {
             "directed message for another peer must be ignored"
         );
 
-        // 2. Envelope addressed to `local_peer` MUST be decoded and delivered with origin peer.
+        // 2. Envelope addressed to `local_peer` MUST be decoded and delivered with origin peer,
+        // but only when it comes from that peer itself: a relayed one may be a replay.
         let local_data = bincode::serialize(&(
             local_peer.to_string(),
             Message::GetHeaders {
@@ -4760,24 +4823,27 @@ mod tests {
             },
         ))
         .unwrap();
-        P2PNetwork::handle_wrapped_swarm_event(
-            SwarmEventWrapper::Message {
-                message_id: gossipsub::MessageId::from(vec![2]),
-                peer_id: relay,
-                source_peer: Some(sender_peer),
-                topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
-                data: local_data,
-            },
-            &event_tx,
-            &stats,
-            &connected_peers,
-            &bandwidth_tracker,
-            &swarm_cmd_tx,
-            50,
-            &rate_limiter,
-            &pq_ctx,
-        )
-        .await;
+        for via in [relay, sender_peer] {
+            assert!(event_rx.try_recv().is_err(), "relayed copy must be ignored");
+            P2PNetwork::handle_wrapped_swarm_event(
+                SwarmEventWrapper::Message {
+                    message_id: gossipsub::MessageId::from(via.to_bytes()),
+                    peer_id: via,
+                    source_peer: Some(sender_peer),
+                    topic: scoped_topic_name(&pq_ctx.topic_prefix, "messages"),
+                    data: local_data.clone(),
+                },
+                &event_tx,
+                &stats,
+                &connected_peers,
+                &bandwidth_tracker,
+                &swarm_cmd_tx,
+                50,
+                &rate_limiter,
+                &pq_ctx,
+            )
+            .await;
+        }
 
         match event_rx.try_recv().expect("expected decoded GetHeaders event") {
             NetworkEvent::MessageReceived {
@@ -5550,9 +5616,9 @@ mod hostile_peer_regressions {
         assert!(rig.disconnected().is_empty());
     }
 
-    /// We cannot tell a bad signature without the UTXO set, so it is passed on.
+    /// Whether a transaction is worth passing on takes the UTXO set, so the chain decides.
     #[tokio::test]
-    async fn well_formed_transaction_is_dispatched_and_passed_on() {
+    async fn well_formed_transaction_is_dispatched_and_passed_on_once_the_chain_agrees() {
         let mut rig = Rig::new();
         let (relay, author) = (PeerId::random(), PeerId::random());
         rig.connect(relay, "9.9.9.9", true).await;
@@ -5565,14 +5631,61 @@ mod hostile_peer_regressions {
         );
         rig.message(relay, author, "transactions", transaction(tx.clone()))
             .await;
+        assert!(rig.verdicts().is_empty(), "passed on without asking the chain");
+        let receipt = match &rig.drain_events()[..] {
+            [NetworkEvent::NewTransaction { transaction, receipt: Some(receipt), .. }]
+                if transaction.hash() == tx.hash() =>
+            {
+                receipt.clone()
+            }
+            other => panic!("not dispatched: {other:?}"),
+        };
+        for relay in [true, false] {
+            let receipt = receipt.clone();
+            rig.command(NetworkCommand::JudgeTransaction { receipt, relay }).await;
+        }
         assert!(matches!(
             rig.verdicts()[..],
-            [gossipsub::MessageAcceptance::Accept]
+            [gossipsub::MessageAcceptance::Accept, gossipsub::MessageAcceptance::Ignore]
         ));
+    }
+
+    /// A signed message stays valid for ever, and whoever got a copy can send it again.
+    #[tokio::test]
+    async fn a_neighbour_cannot_replay_what_another_one_said() {
+        let mut rig = Rig::new();
+        let (attacker, honest) = (PeerId::random(), PeerId::random());
+        rig.connect(attacker, "8.8.8.8", true).await;
+        rig.connect(honest, "9.9.9.9", true).await;
+        rig.drain_events();
+        let old_request = Message::GetBlocksByHash { block_hashes: vec![[1; 32]] };
+        let empty_answer = Message::Headers { headers: vec![], total_difficulty: 1 };
+        rig.message(attacker, honest, "status", status(1)).await;
+        for old in [old_request, empty_answer] {
+            let data = bincode::serialize(&old).unwrap();
+            rig.message(attacker, honest, "headers", data).await;
+        }
+        let events = rig.drain_events();
+        assert!(events.is_empty(), "taken for the honest peer's: {events:?}");
+        rig.message(honest, honest, "status", status(2)).await;
         assert!(matches!(
-            &rig.drain_events()[..],
-            [NetworkEvent::NewTransaction { transaction, .. }] if transaction.hash() == tx.hash()
+            rig.drain_events()[..],
+            [NetworkEvent::PeerStatus { height: 2, .. }]
         ));
+    }
+
+    /// Whoever fills the slots for inbound peers must not stop us from calling the seeds.
+    #[tokio::test]
+    async fn inbound_peers_do_not_replace_the_seeds() {
+        let rig = Rig::new();
+        for i in 1..=20 {
+            rig.connect(PeerId::random(), &format!("{i}.1.1.1"), true).await;
+        }
+        assert!(needs_bootstrap(&*rig.peers.read().await, 3));
+        for i in 1..=3 {
+            rig.connect(PeerId::random(), &format!("5{i}.1.1.1"), false).await;
+        }
+        assert!(!needs_bootstrap(&*rig.peers.read().await, 3));
     }
 
     #[test]
@@ -5732,6 +5845,135 @@ mod hostile_peer_regressions {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let received = c.net.stats.read().await.messages_received - before;
         assert_eq!(received, 1, "C must receive the block and nothing else");
+    }
+
+    /// A transaction travels on only after the node said so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_line_relays_only_approved_transactions() {
+        let mut b = LiveNode::start(None).await;
+        let a = LiveNode::start(Some(&b)).await;
+        let mut c = LiveNode::start(Some(&b)).await;
+        for _ in 0..2 {
+            let up = |e: &NetworkEvent| matches!(e, NetworkEvent::PeerConnected(_));
+            assert!(b.until(Duration::from_secs(10), up).await);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let raw = a.net.swarm_cmd_tx.read().await.clone().unwrap();
+        for (n, relay) in [(1, false), (2, true)] {
+            let tx = Transaction::new(
+                2,
+                vec![TransactionInput::new([n; 32], 0, vec![], u32::MAX)],
+                vec![TransactionOutput::new(1, vec![0x11; 34])],
+                0,
+            );
+            let topic = scoped_topic_hash(&a.net.topic_prefix(), "transactions");
+            raw.send(SwarmCommand::Publish(topic, transaction(tx.clone()))).await.unwrap();
+            let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(NetworkEvent::NewTransaction { receipt, .. }) =
+                        b.events.recv().await
+                    {
+                        return receipt.unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            b.commands
+                .send(NetworkCommand::JudgeTransaction { receipt, relay })
+                .await
+                .unwrap();
+            let arrived = c
+                .until(Duration::from_secs(4), |e| {
+                    matches!(e, NetworkEvent::NewTransaction { transaction, .. }
+                        if transaction.hash() == tx.hash())
+                })
+                .await;
+            assert_eq!(arrived, relay);
+        }
+    }
+
+    /// A bare gossipsub peer that subscribes to whatever it likes.
+    fn bare_swarm() -> libp2p::Swarm<Gossipsub> {
+        use libp2p::{noise, tcp, yamux};
+        libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|key| {
+                let config = gossipsub::ConfigBuilder::default()
+                    .message_id_fn(gossip_message_id)
+                    .build()
+                    .unwrap();
+                let author = gossipsub::MessageAuthenticity::Signed(key.clone());
+                Gossipsub::new(author, config).unwrap()
+            })
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+            .build()
+    }
+
+    /// Everything we send to a peer would also go to whoever listens to its inbox.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_eavesdropper_is_disconnected() {
+        let node = LiveNode::start(None).await;
+        let prefix = node.net.topic_prefix();
+        for (own, stays) in [(true, true), (false, false)] {
+            let mut peer = bare_swarm();
+            let owner = if own { *peer.local_peer_id() } else { PeerId::random() };
+            let inbox = gossipsub::IdentTopic::new(inbox_topic_name(&prefix, &owner));
+            peer.behaviour_mut().subscribe(&inbox).unwrap();
+            peer.dial(format!("/ip4/127.0.0.1/tcp/{}", node.port).parse::<Multiaddr>().unwrap())
+                .unwrap();
+            let closed = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    if let SwarmEvent::ConnectionClosed { .. } = peer.select_next_some().await {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(closed.is_err(), stays, "own inbox: {own}");
+        }
+    }
+
+    /// What goes over the shared topic is uploaded to every peer.
+    #[tokio::test]
+    async fn blocks_are_not_sent_over_the_shared_topic() {
+        let (mut a, mut b) = (bare_swarm(), bare_swarm());
+        let target = *b.local_peer_id();
+        let shared = gossipsub::IdentTopic::new(scoped_topic_name(PREFIX, "messages"));
+        b.behaviour_mut().subscribe(&shared).unwrap();
+        b.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+        let mut directed = DirectedSender::new(PREFIX.to_string());
+        let exchange = async {
+            loop {
+                tokio::select! {
+                    event = a.select_next_some() => {
+                        if let SwarmEvent::Behaviour(gossipsub::Event::Subscribed { .. }) = event {
+                            let gossip = a.behaviour_mut();
+                            // Below gossipsub's own size limit.
+                            let blocks = directed.send(gossip, target, vec![1; 60_000]);
+                            let sent = (0..100u8)
+                                .filter(|n| directed.send(gossip, target, vec![*n; 60_000]).is_ok())
+                                .count();
+                            let small = directed.send(gossip, target, vec![2; 100]);
+                            return (blocks, sent, small);
+                        }
+                    },
+                    event = b.select_next_some() => {
+                        if let SwarmEvent::NewListenAddr { address, .. } = event {
+                            a.dial(address).unwrap();
+                        }
+                    },
+                }
+            }
+        };
+        let (first, more, small) =
+            tokio::time::timeout(Duration::from_secs(10), exchange).await.unwrap();
+        assert_eq!(first, Ok(()));
+        assert!(more <= 4, "{more} large answers went to everybody");
+        assert_eq!(small, Ok(()), "refused data used up the budget");
     }
 
     /// The answer to a request can get lost, so the same request must work again at

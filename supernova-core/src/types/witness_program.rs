@@ -457,6 +457,7 @@ impl OutputDescriptor {
             }
             WitnessVersion::V2SlhDsa256sVault => {
                 if scheme != SignatureSchemeType::SlhDsaVault
+                    || security_level != 5
                     || public_key.len() != SLH_DSA_256S_PK_LEN
                 {
                     return Err(WitnessProgramError::SchemeMismatch {
@@ -557,7 +558,7 @@ impl OutputDescriptor {
         // 2. Validate path-specific timelock & cryptographic signature.
         match witness.path {
             VaultSpendPath::RecoverySweep => {
-                // Recovery sweep works at ANY height (0 delay), overriding hot unvaults.
+                // Recovery sweep works at ANY height (0 delay).
                 verify_vault_witness_signature_only(sighash, witness)
             }
             VaultSpendPath::HotTimelockedSpend {
@@ -614,12 +615,14 @@ pub fn verify_vault_witness_signature_only(
         VaultSpendPath::RecoverySweep => {
             let digest = vault_recovery_sighash(sighash);
             let ok = match witness.signer_scheme {
-                SignatureSchemeType::SlhDsaVault => SlhDsaVaultKeyPair::verify(
-                    &witness.recovery_pubkey,
-                    &digest,
-                    &witness.signature,
-                )
-                .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?,
+                SignatureSchemeType::SlhDsaVault if witness.signer_security_level == 5 => {
+                    SlhDsaVaultKeyPair::verify(
+                        &witness.recovery_pubkey,
+                        &digest,
+                        &witness.signature,
+                    )
+                    .map_err(|_| WitnessProgramError::VaultSignatureInvalid)?
+                }
                 SignatureSchemeType::Dilithium if witness.signer_security_level == 5 => {
                     verify_quantum_signature(
                         &witness.recovery_pubkey,
@@ -751,8 +754,7 @@ impl VaultSpendWitness {
     }
 }
 
-/// Explicit lifecycle state of a `v3` Timelocked Recovery Vault
-/// (formally verified in `specs/RecoveryVault.tla`).
+/// Lifecycle state of a [`RecoveryVaultController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryVaultState {
     /// Funds sit locked under the `v3` vault descriptor.
@@ -765,8 +767,11 @@ pub enum RecoveryVaultState {
     Recovered,
 }
 
-/// Formally verified `v3` Timelocked Recovery Vault lifecycle controller
-/// (`specs/RecoveryVault.tla`).
+/// Lifecycle controller for a vault whose delay starts when the hot key begins to withdraw.
+///
+/// Consensus works differently: the delay of a `v3` output counts from the block that confirmed
+/// the deposit, and there is no unvaulting step on the chain. `specs/RecoveryVault.tla` models
+/// the consensus rule ([`OutputDescriptor::verify_v3_vault_spend_authoritative`]), not this type.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryVaultController {
     state: RecoveryVaultState,
@@ -917,6 +922,14 @@ mod tests {
         assert!(d1
             .verify_spend_binding(SignatureSchemeType::Dilithium, 5, &kp87.public_key().bytes)
             .is_ok());
+        // `SlhDsaVault` must carry fixed security_level == 5 in consensus as well as relay
+        // policy, preventing third-party wtxid malleability.
+        assert!(d2
+            .verify_spend_binding(SignatureSchemeType::SlhDsaVault, 4, &vault.public_key)
+            .is_err());
+        assert!(d2
+            .verify_spend_binding(SignatureSchemeType::SlhDsaVault, 0, &vault.public_key)
+            .is_err());
         assert!(d2
             .verify_spend_binding(SignatureSchemeType::SlhDsaVault, 5, &vault.public_key)
             .is_ok());
@@ -1057,6 +1070,15 @@ mod tests {
         assert!(rec_tx.check_authorization_format().is_ok());
         assert!(rec_tx.verify_authorization_at_height(Regtest, confirm_height, lookup).is_ok());
 
+        // `SlhDsaVault` must carry fixed security_level == 5 at both relay and consensus levels
+        // so nobody can relabel the security level to mutate the wtxid.
+        let mut relabelled = rec_tx.clone();
+        let mut witness = rec_witness.clone();
+        witness.signer_security_level = 4;
+        relabelled.inputs_mut()[0].set_witness(vec![witness.encode().unwrap()]);
+        assert!(relabelled.check_authorization_format().is_err());
+        assert!(relabelled.verify_authorization_at_height(Regtest, confirm_height, lookup).is_err());
+
         // 3. Key-substitution attack (attacker swaps recovery_pubkey) MUST fail CommitmentMismatch
         let bad_sig = attacker_kp.sign(&rec_sighash).unwrap();
         let bad_witness = VaultSpendWitness {
@@ -1072,7 +1094,7 @@ mod tests {
             Err(WitnessProgramError::CommitmentMismatch)
         ));
 
-        // 4. Controller state machine matches specs/RecoveryVault.tla
+        // 4. Off-chain controller
         let commitment = vault_desc.recovery_vault_commitment_bytes().unwrap();
         let mut ctrl = RecoveryVaultController::new(144, commitment).unwrap();
         assert_eq!(ctrl.state(), RecoveryVaultState::Vaulted);
@@ -1087,5 +1109,77 @@ mod tests {
         assert_eq!(ctrl.state(), RecoveryVaultState::Recovered);
         // Terminal mutual exclusion: cannot withdraw after Recovered
         assert!(ctrl.complete_withdraw(2000).is_err());
+    }
+
+    /// Checks the consensus rule against the trace that conforms to `specs/RecoveryVault.tla`.
+    #[test]
+    fn vault_spends_take_the_steps_of_the_formal_model() {
+        let hot = MLDSAPrivateKey::from_seed(&[0xA1u8; 32], MLDSASecurityLevel::Level3);
+        let recovery = SlhDsaVaultKeyPair::from_seed(&[0xB2u8; 32]);
+        let thief = SlhDsaVaultKeyPair::from_seed(&[0xC3u8; 32]);
+        let vault = OutputDescriptor::p2pq_recovery_vault(
+            2,
+            &hot.public_key().bytes,
+            &recovery.public_key,
+        )
+        .unwrap();
+        let sighash = [7u8; 32];
+        let withdraw = |claimed: u64, height: u64, confirmed: u64| {
+            let witness = VaultSpendWitness {
+                path: VaultSpendPath::HotTimelockedSpend { utxo_confirm_height: claimed },
+                hot_pubkey: hot.public_key().bytes.clone(),
+                recovery_pubkey: recovery.public_key.clone(),
+                signer_scheme: SignatureSchemeType::Dilithium,
+                signer_security_level: 3,
+                signature: hot.sign(&vault_hot_sighash(&sighash)).unwrap().bytes,
+            };
+            vault
+                .verify_v3_vault_spend_authoritative(&sighash, &witness, height, Some(confirmed))
+                .is_ok()
+        };
+        let sweep = |key: &SlhDsaVaultKeyPair, height: u64, confirmed: u64| {
+            let witness = VaultSpendWitness {
+                path: VaultSpendPath::RecoverySweep,
+                hot_pubkey: hot.public_key().bytes.clone(),
+                recovery_pubkey: key.public_key.clone(),
+                signer_scheme: SignatureSchemeType::SlhDsaVault,
+                signer_security_level: 5,
+                signature: key.sign(&vault_recovery_sighash(&sighash)).unwrap(),
+            };
+            vault
+                .verify_v3_vault_spend_authoritative(&sighash, &witness, height, Some(confirmed))
+                .is_ok()
+        };
+        let state = |name: &str, height: u64, confirmed: u64, premature: bool, foreign: bool| {
+            format!(
+                "\"state\":{{\"vaultState\":\"{name}\",\"height\":{height},\
+                 \"confirmHeight\":{confirmed},\"withdrawn\":{},\"recovered\":{},\
+                 \"prematureHotWithdraw\":{premature},\"recoveryKeyMutated\":{foreign}}}}}",
+                name == "Withdrawn",
+                name == "Recovered",
+            )
+        };
+
+        let mut trace = vec![format!("{{{}", state("Unconfirmed", 1, 0, false, false))];
+        let mut add = |action: &str, state: String| {
+            trace.push(format!("{{\"action\":\"{action}\",{state}"));
+        };
+        // The deposit confirms at height 1. The hot key tries in every later block.
+        let mut height = 2;
+        add("Confirm", state("Vaulted", height, 1, false, false));
+        let forged = (0..=6).any(|claimed| claimed != 1 && withdraw(claimed, height, 1));
+        while !withdraw(1, height, 1) {
+            height += 1;
+            add("AdvanceBlock", state("Vaulted", height, 1, false, false));
+        }
+        add("HotWithdraw", state("Withdrawn", height, 1, height < 3 || forged, false));
+        // The same deposit again after a reorg, but now the owner sweeps it at once.
+        add("Reorg", state("Unconfirmed", 1, 0, false, false));
+        add("Confirm", state("Vaulted", 2, 1, false, false));
+        assert!(sweep(&recovery, 2, 1));
+        add("RecoverySweep", state("Recovered", 2, 1, false, sweep(&thief, 2, 1)));
+
+        let recorded = include_str!("../../../specs/traces/RecoveryVault.withdraw_and_sweep.jsonl");
+        assert_eq!(trace.join("\n"), recorded.trim_end());
     }
 }

@@ -2534,7 +2534,15 @@ fn send_to_address_internal(
             data: None,
         })?;
 
-    // Generate change address
+    // Select coins
+    builder.select_coins(&utxos)
+        .map_err(|e| JsonRpcError {
+            code: -6,
+            message: format!("Coin selection failed: {}", e),
+            data: None,
+        })?;
+
+    // Generate change address, now that nothing but signing can fail
     let change_address = wallet
         .generate_new_address_for_hrp(Some("change".to_string()), network_hrp(node))
         .map_err(|e| JsonRpcError {
@@ -2551,14 +2559,6 @@ fn send_to_address_internal(
         })?;
 
     builder.set_change_address(change_addr);
-
-    // Select coins
-    builder.select_coins(&utxos)
-        .map_err(|e| JsonRpcError {
-            code: -6,
-            message: format!("Coin selection failed: {}", e),
-            data: None,
-        })?;
 
     // Build and sign transaction
     let transaction = builder.build_and_sign()
@@ -2639,6 +2639,22 @@ async fn create_cold_vault(
     }))
 }
 
+/// Timelock of a new vault: the default if none is given, but never in place of a bad one.
+fn vault_delay(given: Option<&Value>) -> Result<u32, JsonRpcError> {
+    match given {
+        None | Some(Value::Null) => Ok(576),
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| JsonRpcError {
+                code: ErrorCode::InvalidParams as i32,
+                message: format!("delay_blocks must be a whole number from 1 to {}", u32::MAX),
+                data: None,
+            }),
+    }
+}
+
 /// Create a `v3` Timelocked Recovery Vault (`ML-DSA-87` hot key + 0-delay `SLH-DSA-256s` recovery key).
 async fn create_recovery_vault(
     params: Value,
@@ -2646,33 +2662,17 @@ async fn create_recovery_vault(
 ) -> Result<Value, JsonRpcError> {
     let (delay_blocks, label) = match params {
         Value::Array(ref arr) => {
-            let delay = arr
-                .first()
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(576);
+            let delay = vault_delay(arr.first())?;
             let lbl = arr.get(1).and_then(|v| v.as_str()).map(String::from);
             (delay, lbl)
         }
         Value::Object(ref obj) => {
-            let delay = obj
-                .get("delay_blocks")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(576);
+            let delay = vault_delay(obj.get("delay_blocks"))?;
             let lbl = obj.get("label").and_then(|v| v.as_str()).map(String::from);
             (delay, lbl)
         }
         _ => (576, None),
     };
-
-    if delay_blocks == 0 {
-        return Err(JsonRpcError {
-            code: ErrorCode::InvalidParams as i32,
-            message: "delay_blocks must be >= 1".to_string(),
-            data: None,
-        });
-    }
 
     let hrp = network_hrp(&node);
     let wallet_manager = require_wallet_manager(&node)?;
@@ -3581,6 +3581,19 @@ mod submit_block_security_tests {
         .await
         .map(|r| r.accepted)
         .unwrap_or(false)
+    }
+
+    /// A delay that cannot be read must not become the default one. The owner would rely on
+    /// more time to stop a thief than the vault gives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreadable_vault_delays_are_refused() {
+        let facade = regtest_facade().await;
+        for delay in [json!("52560"), json!(1u64 << 32), json!(-1), json!(5.5), json!(0)] {
+            for params in [json!([delay]), json!({ "delay_blocks": delay })] {
+                let error = create_recovery_vault(params, facade.clone()).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::InvalidParams as i32, "{delay}: {}", error.message);
+            }
+        }
     }
 
     /// The header `height` is excluded from the block hash, so the

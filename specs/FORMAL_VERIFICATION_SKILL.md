@@ -7,7 +7,7 @@ description: "Model-check Supernova state machines with TLA+ and everystate (no 
 
 A unit test checks the cases someone thought to write. `everystate` checks **every reachable order of steps** in a bounded TLA+ model of the design, and `everystate conform` checks whether a JSONL trace emitted by the real Rust code is a legal behaviour of that model.
 
-See [`specs/registry.json`](../../../specs/registry.json) for all **82 cataloged state machines** across Supernova, and [`docs/adr/0010-explicit-state-machines-and-formal-verification.md`](../../../docs/adr/0010-explicit-state-machines-and-formal-verification.md) for the architectural policy.
+See [`specs/registry.json`](../../../specs/registry.json) for all **87 cataloged state machines** across Supernova, and [`docs/adr/0010-explicit-state-machines-and-formal-verification.md`](../../../docs/adr/0010-explicit-state-machines-and-formal-verification.md) for the architectural policy.
 
 ## Commands
 

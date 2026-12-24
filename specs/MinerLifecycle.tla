@@ -14,6 +14,11 @@
 \*   1. NoPauseStopDeadlock: Stopping while paused ALWAYS lets the worker exit (no hang!).
 \*   2. CleanRestart:        Restarting after stop clears stop_signal and runs workers.
 \*   3. SingleActiveSession: Double-starting never spawns overlapping worker sessions.
+\*
+\* Used by running nodes: no.
+\* The miner program has its own loop in miner/src/main.rs and does not use the coordinator.
+\* NoPauseStopDeadlock is checked as StoppingEventuallyExits, CleanRestart as
+\* NoStaleStopOnMining.
 
 EXTENDS Naturals
 

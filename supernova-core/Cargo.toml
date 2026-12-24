@@ -39,7 +39,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.3"
 lru = "0.11"
-prometheus = "0.13"
+prometheus = { version = "0.13", default-features = false }
 lazy_static = "1.4"
 sysinfo = "0.29"
 merlin = "3.0"
@@ -151,3 +151,7 @@ path = "tests/lightning_backup_integration_tests.rs"
 [[test]]
 name = "proptests"
 path = "tests/proptests.rs"
+
+[[test]]
+name = "known_answer_tests"
+path = "tests/known_answer_tests.rs"

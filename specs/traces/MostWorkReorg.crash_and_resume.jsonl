@@ -1,11 +1,12 @@
-{"state":{"stored":0,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
-{"action":"ReceiveBlock","state":{"stored":1,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
-{"action":"ReceiveBlock","state":{"stored":2,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
-{"action":"ReceiveBlock","state":{"stored":3,"bad":0,"knownBad":false,"tipA":2,"tipB":0,"unfinished":false,"up":true}}
-{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":1,"tipB":0,"unfinished":true,"up":true}}
-{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":true}}
-{"action":"Crash","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":false}}
-{"action":"Restart","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":0,"unfinished":true,"up":true}}
-{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":1,"unfinished":true,"up":true}}
-{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":2,"unfinished":true,"up":true}}
-{"action":"Step","state":{"stored":3,"bad":0,"knownBad":false,"tipA":0,"tipB":3,"unfinished":false,"up":true}}
+{"state":{"stored":[2, 0, 0],"bad":[0, 0, 0],"on":[2, 0, 0],"journal":{"to":0,"toH":0,"from":0,"fromH":0},"up":true}}
+{"action":"ReceiveBlock","state":{"stored":[2, 1, 0],"bad":[0, 0, 0],"on":[2, 0, 0],"journal":{"to":0,"toH":0,"from":0,"fromH":0},"up":true}}
+{"action":"ReceiveBlock","state":{"stored":[2, 2, 0],"bad":[0, 0, 0],"on":[2, 0, 0],"journal":{"to":0,"toH":0,"from":0,"fromH":0},"up":true}}
+{"action":"ReceiveBlock","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[2, 0, 0],"journal":{"to":0,"toH":0,"from":0,"fromH":0},"up":true}}
+{"action":"Undo","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[1, 0, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Undo","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 0, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Crash","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 0, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":false}}
+{"action":"Restart","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 0, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Resume","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 0, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Connect","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 1, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Connect","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 2, 0],"journal":{"to":2,"toH":3,"from":1,"fromH":2},"up":true}}
+{"action":"Connect","state":{"stored":[2, 3, 0],"bad":[0, 0, 0],"on":[0, 3, 0],"journal":{"to":0,"toH":0,"from":0,"fromH":0},"up":true}}

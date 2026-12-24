@@ -11,6 +11,9 @@
 \*   1. NoLostDirtyOnSaveError: A failed db.save() NEVER clears dirty entries before disk commit.
 \*   2. GenesisImmutable:       Once genesis is committed (even at height 0), it can never be overwritten.
 \*   3. WalSurvivesLoad:        Crash-recovery load() preserves WAL entries on top of the base snapshot.
+\*
+\* Used by running nodes: only the genesis part (SM-NODE-10). UtxoCache and AtomicUtxoSet are library code:
+\* the live UTXO set is a sled tree that changes in the same transaction as the tip.
 
 EXTENDS Naturals
 

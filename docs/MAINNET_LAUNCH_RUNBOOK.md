@@ -12,7 +12,7 @@ This runbook captures the end-to-end operational sequence for launching **Supern
 
 Confirm every gate passes before locking the mainnet genesis block:
 
-- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`47/47` checks across 15 TLA+ models, 17 broken mutations, 15 conformance traces).
+- [ ] **Formal Verification:** `./scripts/verify-specs.sh --json` exits `0` (`58/58` checks across 15 TLA+ models, 27 broken mutations, 16 conformance traces).
 - [ ] **End-to-End Verification Gate:** Fresh-node height-0 IBD sync, multi-address PQ consolidation, `v2`/`v3` vault flows, and `./deployments/exchange-kit/verify-exchange-integration.sh` all pass end-to-end.
 - [ ] **CI Green:** `Test Suite`, `Cargo Clippy Analysis`, `Docker Image CI`, `Supply Chain Security`, and `Trivy Dockerfile Misconfig Scan` are green on `main`.
 - [ ] **Fair-Launch Consensus Constants:**

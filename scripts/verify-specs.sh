@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify all Supernova TLA+ formal specifications, broken-mutation proofs,
-# and Rust execution traces using everystate (https://github.com/mattzcarey/everystate).
+# and conformance traces using everystate (https://github.com/mattzcarey/everystate).
 #
 # Usage:
 #   ./scripts/verify-specs.sh          # Human-readable summary
@@ -62,9 +62,19 @@ MUTATIONS=(
   "ConsensusForkChoice:ConsensusForkChoiceBroken.cfg:12"
   "MostWorkReorg:MostWorkReorgBroken.cfg:12"
   "MostWorkReorg:MostWorkReorgNoReturn.cfg:12"
+  "MostWorkReorg:MostWorkReorgNoCheck.cfg:12"
+  "MostWorkReorg:MostWorkReorgMixed.cfg:12"
   "MonetarySupplyConservation:MonetarySupplyConservationBroken.cfg:12"
+  "MonetarySupplyConservation:MonetarySupplyConservationUncapped.cfg:12"
+  "MonetarySupplyConservation:MonetarySupplyConservationImmature.cfg:12"
+  "MonetarySupplyConservation:MonetarySupplyConservationDoubleSpend.cfg:12"
+  "MonetarySupplyConservation:MonetarySupplyConservationInflated.cfg:12"
   "RecoveryVault:RecoveryVaultBroken.cfg:12"
+  "RecoveryVault:RecoveryVaultForgedHeight.cfg:12"
+  "RecoveryVault:RecoveryVaultKeySwap.cfg:12"
   "WalletReservationJournal:WalletReservationJournalBroken.cfg:12"
+  "WalletReservationJournal:WalletReservationJournalFailedWrite.cfg:12"
+  "WalletReservationJournal:WalletReservationJournalUnconfirm.cfg:12"
 )
 
 FAILURES=0
@@ -110,7 +120,8 @@ for entry in "${MUTATIONS[@]}"; do
   fi
 done
 
-# 3. Verify all recorded Rust execution traces conform to their TLA+ specifications
+# 3. Verify that all traces conform to their TLA+ specifications (AGENTS.md says which ones a
+#    Rust test compares with the code)
 if [[ -d "$TRACES_DIR" ]]; then
   shopt -s nullglob
   for trace in "$TRACES_DIR"/*.jsonl; do

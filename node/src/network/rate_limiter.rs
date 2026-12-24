@@ -500,8 +500,13 @@ impl NetworkRateLimiter {
             }
         }
 
-        // Check global message limit
-        self.check_global_message_limit()?;
+        // Check global message limit. Peers that stay within their own limits can use all of
+        // it up together, which must not silence those that hardly send anything.
+        if let Err(e) = self.check_global_message_limit() {
+            if !self.is_below_fair_share(ip) {
+                return Err(e);
+            }
+        }
 
         // Check IP rate limit (base check)
         self.check_ip_limit(ip)?;
@@ -590,6 +595,22 @@ impl NetworkRateLimiter {
         limit.record_message_type_request(msg_type, window);
         
         Ok(())
+    }
+
+    /// Whether `ip` sent less than an equal part of the global limit in the last minute.
+    fn is_below_fair_share(&self, ip: IpAddr) -> bool {
+        let window = Duration::from_secs(60);
+        let Ok(limits) = self.ip_limits.read() else {
+            return false;
+        };
+        let used = limits.get(&ip).map_or(0, |l| l.request_count(window));
+        let others = limits
+            .iter()
+            .filter(|(other, l)| {
+                **other != ip && l.requests.last().is_some_and(|t| t.elapsed() <= window)
+            })
+            .count();
+        used < self.config.global_message_limit / (others + 1)
     }
 
     /// SECURITY FIX [P1-010 / W2-05]: Sliding-window global message limit
@@ -1070,6 +1091,27 @@ mod tests {
             limiter.check_message(ip, MessageType::General),
             Err(RateLimitError::GlobalRateLimitExceeded)
         ));
+    }
+
+    /// A few busy addresses, each within its own limit, must not silence everybody else.
+    #[tokio::test]
+    async fn busy_peers_cannot_use_up_the_share_of_quiet_ones() {
+        let limiter = NetworkRateLimiter::new(RateLimitConfig::default());
+        for i in 0..20u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(20 + i, 1, 1, 1));
+            for _ in 0..900 {
+                let _ = limiter.check_message(ip, MessageType::General);
+            }
+        }
+        let busy = IpAddr::V4(Ipv4Addr::new(20, 1, 1, 1));
+        assert!(matches!(
+            limiter.check_message(busy, MessageType::General),
+            Err(RateLimitError::GlobalRateLimitExceeded)
+        ));
+        let honest = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+        for _ in 0..100 {
+            assert!(limiter.check_message(honest, MessageType::BlockRequest).is_ok());
+        }
     }
 
     /// SECURITY FIX [P1-010]: Test exponential backoff

@@ -4,7 +4,6 @@
 mod commands;
 mod config;
 mod rpc;
-mod wallet;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -151,37 +150,6 @@ enum BlockchainCommands {
     Mempool,
     /// Show environmental metrics
     Environmental,
-}
-
-#[derive(Subcommand)]
-enum WalletCommands {
-    /// Create a new wallet
-    Create {
-        /// Wallet name
-        name: Option<String>,
-    },
-    /// Import wallet from mnemonic
-    Import {
-        /// Wallet name
-        name: Option<String>,
-    },
-    /// List all wallets
-    List,
-    /// Check balance
-    Balance {
-        /// Address to check
-        address: Option<String>,
-    },
-    /// Generate new address
-    NewAddress {
-        /// Wallet name
-        wallet: Option<String>,
-    },
-    /// Export private keys (dangerous!)
-    Export {
-        /// Wallet name
-        wallet: String,
-    },
 }
 
 #[derive(Subcommand)]

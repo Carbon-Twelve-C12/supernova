@@ -15,6 +15,9 @@
 \*   3. FailedChallengeConsumed: Failed verify_challenge removes active challenge (no brute-force replay).
 \*   4. NoLockOrderInversion:    get_stats() follows canonical lock order (challenges -> status).
 \*   5. CollectorStoppingExits:  Every collector stop eventually reaches Stopped (liveness).
+\*
+\* Used by running nodes: IdentityVerificationSystem yes; MetricsCollector and the PeerManager in peer.rs no
+\* (bans in running nodes are in p2p.rs).
 
 EXTENDS Naturals
 

@@ -135,7 +135,6 @@ ufw allow 22/tcp comment 'SSH'
 ufw allow 80/tcp comment 'HTTP'
 ufw allow 443/tcp comment 'HTTPS'
 ufw allow 8333/tcp comment 'Supernova P2P'
-ufw allow 8332/tcp comment 'Supernova RPC'
 ufw allow 9735/tcp comment 'Lightning Network'
 ufw --force enable
 
@@ -182,6 +181,9 @@ echo -e "${BLUE}═════════════════════�
 
 # Configure Nginx
 echo -e "${YELLOW}Configuring Nginx...${NC}"
+# The endpoints that visitors may use are listed once, in the standard configuration.
+sed -n '/^map .*public_node_api_subdomains/,/^}/p' deployment/nginx/nginx_testnet_config.conf \
+    > /etc/nginx/conf.d/supernova-public-api.conf
 cat > /etc/nginx/sites-available/supernova << EOF
 # Rate limiting
 limit_req_zone \$binary_remote_addr zone=api:10m rate=10r/s;
@@ -247,6 +249,9 @@ server {
 
     location / {
         limit_req zone=api burst=20 nodelay;
+        if (\$public_node_api_subdomains = 0) {
+            return 403;
+        }
         proxy_pass http://api;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;

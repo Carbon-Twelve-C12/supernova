@@ -21,6 +21,9 @@
 \*   2. NoUnboundedReorg:       Reorgs deeper than checkpoint finality depth are rejected.
 \*   3. DifficultyWithinBounds: Difficulty adjustment stays clamped in [1, 4].
 \*   4. TimestampsMonotonicMTP: Accepted block timestamps strictly exceed Median-Time-Past.
+\*
+\* Used by running nodes: no.
+\* See the note above. NoUnboundedReorg in particular does not hold for running nodes.
 
 EXTENDS Naturals
 

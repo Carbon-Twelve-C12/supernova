@@ -225,8 +225,11 @@ mod tests {
             assert_eq!(cap.active_versions, vec![0, 1, 2, 3]);
             assert_eq!(cap.disabled_versions, vec![4]);
         }
-        // Print canonical JSON when run with `--nocapture` for pinning specs/conformance_vectors.json
+        // To renew the file, write what this prints with `--nocapture`.
         let json = serde_json::to_string_pretty(&v1).expect("serialize vectors");
         println!("CONFORMANCE_VECTORS_JSON_BEGIN\n{json}\nCONFORMANCE_VECTORS_JSON_END");
+        // Other implementations test themselves against the file, so it has to match the code.
+        let published = include_str!("../../specs/conformance_vectors.json");
+        assert_eq!(json, published.trim_end());
     }
 }

@@ -111,6 +111,9 @@ pub struct EnvironmentalMetrics {
     pub carbon_credits_earned: f64,
 }
 
+/// A block holds up to 16 MiB, which hex doubles. Nothing a node answers is larger.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 impl RpcClient {
     pub fn new(url: String, timeout: u64) -> Result<Self> {
         Self::new_with_auth(url, timeout, std::env::var("SUPERNOVA_API_KEY").ok())
@@ -149,7 +152,7 @@ impl RpcClient {
             }
         }
 
-        let response = req_builder
+        let mut response = req_builder
             .send()
             .await
             .context("Failed to send RPC request")?;
@@ -174,10 +177,19 @@ impl RpcClient {
             );
         }
 
-        let rpc_response: RpcResponse<T> = response
-            .json()
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .context("Failed to parse RPC response")?;
+            .context("Failed to read RPC response")?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                anyhow::bail!("The RPC response is too large");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let rpc_response: RpcResponse<T> =
+            serde_json::from_slice(&body).context("Failed to parse RPC response")?;
 
         if let Some(error) = rpc_response.error {
             anyhow::bail!("RPC error {}: {}", error.code, error.message);
@@ -336,5 +348,19 @@ mod tests {
             error.contains("redirect") && error.contains(&target),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_not_read_into_memory() {
+        let body = r#"{"jsonrpc":"2.0","result":7,"error":null,"id":1}"#;
+        let padding = " ".repeat(80 << 20);
+        let (url, _) = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{padding}{body}",
+            padding.len() + body.len()
+        ))
+        .await;
+        let client = RpcClient::new_with_auth(url, 10, None).unwrap();
+        let error = client.call::<u64>("getblockcount", json!([])).await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 }

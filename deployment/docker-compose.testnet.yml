@@ -38,8 +38,8 @@ services:
       - RUST_LOG=info,supernova=debug
     ports:
       - "8333:8333"   # P2P
-      - "8332:8332"   # RPC
-      - "9100:9100"   # Metrics
+      - "127.0.0.1:8332:8332"   # RPC
+      - "127.0.0.1:9100:9100"   # Metrics
     volumes:
       - node1-data:/data/supernova
       - ./config:/config:ro
@@ -91,8 +91,8 @@ services:
       - RUST_LOG=info,supernova=debug
     ports:
       - "8343:8333"   # P2P
-      - "8342:8332"   # RPC
-      - "9101:9100"   # Metrics
+      - "127.0.0.1:8342:8332"   # RPC
+      - "127.0.0.1:9101:9100"   # Metrics
     volumes:
       - node2-data:/data/supernova
       - ./config:/config:ro
@@ -147,8 +147,8 @@ services:
       - RUST_LOG=info,supernova=debug
     ports:
       - "8353:8333"   # P2P
-      - "8352:8332"   # RPC
-      - "9102:9100"   # Metrics
+      - "127.0.0.1:8352:8332"   # RPC
+      - "127.0.0.1:9102:9100"   # Metrics
     volumes:
       - node3-data:/data/supernova
       - ./config:/config:ro

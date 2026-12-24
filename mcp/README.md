@@ -19,7 +19,7 @@ A **non-custodial** [Model Context Protocol (MCP `2026-07-28`)](https://modelcon
 - **Zero Private Key Access:** `supernova-mcp` never reads, stores, accepts, or transmits private keys, mnemonics, or wallet passphrases.
 - **Strictly Read-Only RPC Allow-List:** Only non-mutating JSON-RPC methods (`getblockchaininfo`, `getblock`, `getrawtransaction`, `getmempoolinfo`, `getmininginfo`, `getnetworkinfo`, `getpeerinfo`, etc.) can ever be sent to `supernova-node`.
 - **SSRF & Redirect Protection:** Rejects non-HTTP(S) URLs, blocks cloud metadata IPs (`169.254.169.254`), uses `redirect: "error"` so bearer tokens never leak across 3xx redirects, and enforces bounded response sizes.
-- **Agent-Safe Custody Pattern:** For future autonomous payment workflows, Supernova's native **`v3` Timelocked Recovery Vault** lets an AI agent hold only a timelocked `ML-DSA` hot key while the human owner keeps the 0-delay offline `SLH-DSA-SHAKE-256s` recovery key.
+- **Agent-Safe Custody Pattern:** For future autonomous payment workflows, Supernova's native **`v3` Timelocked Recovery Vault** lets an AI agent hold only a timelocked `ML-DSA` hot key while the human owner keeps the 0-delay offline `SLH-DSA-SHAKE-256s` recovery key. The delay counts from the deposit: once a deposit is older than the delay, the hot key can spend it at once.
 
 ---
 
@@ -83,7 +83,7 @@ Endpoints:
 | `check_miner_readiness` | Inspect local CPU/RAM/OS and local node RPC readiness for mining |
 | `generate_node_config` | Generate a validated `node.toml` (Hybrid PQ P2P, optional SegWit witness pruning, localhost RPC) |
 | `generate_miner_config` | Generate a validated non-custodial `miner.toml` + CLI command for a Bech32m payout address |
-| `get_formal_verification_status` | Read `specs/registry.json` coverage (85 state machines, 13 TLA+ specs, 40 checks) |
+| `get_formal_verification_status` | Read `specs/registry.json` coverage (87 state machines, 15 TLA+ specs, 58 checks) |
 
 ## Available Resources (3)
 

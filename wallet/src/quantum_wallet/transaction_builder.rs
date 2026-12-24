@@ -109,6 +109,9 @@ pub struct TransactionBuilder {
     
     /// Change address
     change_address: Option<Address>,
+
+    /// Coin that every selection includes
+    required_coin: Option<([u8; 32], u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +186,7 @@ impl TransactionBuilder {
             network,
             keystore,
             change_address: None,
+            required_coin: None,
         }
     }
     
@@ -210,6 +214,16 @@ impl TransactionBuilder {
         self.change_address = Some(address);
     }
     
+    /// Spend this coin whatever else is chosen. Two transactions that spend the same coin
+    /// cannot both confirm.
+    pub fn require_coin(&mut self, txid: [u8; 32], vout: u32) {
+        self.required_coin = Some((txid, vout));
+    }
+
+    fn is_required(&self, coin: &Coin<'_>) -> bool {
+        self.required_coin == Some((coin.utxo.txid, coin.utxo.vout))
+    }
+
     /// Select coins to cover outputs plus fees.
     ///
     /// Coins of a single address are preferred, because one signature then covers every
@@ -262,8 +276,21 @@ impl TransactionBuilder {
             std::cmp::Reverse(group.iter().fold(0u64, |acc, c| acc.saturating_add(c.utxo.value)))
         });
 
+        if let Some((txid, vout)) = self.required_coin {
+            if !groups.iter().flatten().any(|c| self.is_required(c)) {
+                return Err(TransactionError::ValidationError(format!(
+                    "The coin {}:{} must be spent, but cannot be spent now",
+                    hex::encode(txid),
+                    vout
+                )));
+            }
+        }
+
         let mut selection = Err(TransactionError::NoUtxos);
         for group in &groups {
+            if self.required_coin.is_some() && !group.iter().any(|c| self.is_required(c)) {
+                continue;
+            }
             selection = Self::better(selection, self.cover(group.clone(), output_total, false));
             if selection.is_ok() {
                 break;
@@ -327,6 +354,8 @@ impl TransactionBuilder {
             }
         }
 
+        coins.sort_by_key(|c| !self.is_required(c));
+
         let num_outputs = self.outputs.len() + 1;
         let mut selected = Vec::new();
         let mut size = InputSize {
@@ -337,7 +366,7 @@ impl TransactionBuilder {
         let mut needed = output_total;
         for coin in coins {
             let own_cost = size.vbytes_to_add(&coin).saturating_mul(self.config.fee_rate);
-            if coin.utxo.value <= own_cost {
+            if coin.utxo.value <= own_cost && !self.is_required(&coin) {
                 continue;
             }
             size.add(&coin.utxo.address, coin.scheme);

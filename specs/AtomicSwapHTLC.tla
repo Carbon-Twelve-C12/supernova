@@ -13,6 +13,12 @@
 \*   1. MutualExclusionOutcome: A swap is NEVER both Claimed and Refunded.
 \*   2. HtlcSyncedWithSwap:     SwapSession terminal state always matches SupernovaHTLC state.
 \*   3. ExpiredCanAlwaysRefund: An Expired HTLC can always transition to Refunded (no dead-end).
+\*
+\* Used by running nodes: no.
+\* The atomic swap module is library code that no node or wallet command calls.
+\* ExpiredIsRefundable restates a constant. The model claims and refunds funded HTLCs only.
+\* The monitor also claims in other states and ignores the refusal of update_state(), so for those
+\* HtlcSyncedWithSwap says nothing.
 
 EXTENDS Naturals
 

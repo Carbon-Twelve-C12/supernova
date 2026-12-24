@@ -594,10 +594,11 @@ nano ~/.supernova/config/node.toml
 
 ### 4. Create a Wallet
 
-Create a wallet for your node:
+Initialize an encrypted post-quantum HD wallet (24-word BIP39 phrase):
 
 ```bash
-supernova-cli wallet create
+supernova-wallet --network mainnet init
+supernova-wallet --network mainnet address
 ```
 
 ## Upgrading

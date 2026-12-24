@@ -162,6 +162,8 @@ struct PeerSync {
     failed_at: Option<Instant>,
     /// Blocks to ask for at once. Shrinks for peers with a slow connection.
     batch: usize,
+    /// Place in the queue for the next sync. Lower means waiting for longer.
+    turn: u64,
 }
 
 impl Default for PeerSync {
@@ -172,6 +174,7 @@ impl Default for PeerSync {
             failures: 0,
             failed_at: None,
             batch: MAX_BLOCKS,
+            turn: 0,
         }
     }
 }
@@ -228,21 +231,34 @@ pub(crate) struct SyncTracker {
     session: Option<Session>,
     last_good: Option<PeerId>,
     requests: u32,
+    last_turn: u64,
 }
 
 impl SyncTracker {
     /// `peer` described its own chain.
     pub fn set_status(&mut self, peer: PeerId, height: u64, work: u64) {
-        let entry = self.peers.entry(peer).or_default();
+        let entry = self.entry(peer);
         (entry.height, entry.work) = (height, work);
     }
 
     /// `peer` sent a block whose parent we lack. That says its chain is at least this long,
     /// but nothing about how much longer it is.
     pub fn saw_block(&mut self, peer: PeerId, height: u64, work: u64) {
-        let entry = self.peers.entry(peer).or_default();
+        let entry = self.entry(peer);
         entry.height = entry.height.max(height);
         entry.work = entry.work.max(work);
+    }
+
+    /// What we know about `peer`. A new one goes to the end of the queue.
+    fn entry(&mut self, peer: PeerId) -> &mut PeerSync {
+        let last_turn = &mut self.last_turn;
+        self.peers.entry(peer).or_insert_with(|| {
+            *last_turn = last_turn.saturating_add(1);
+            PeerSync {
+                turn: *last_turn,
+                ..PeerSync::default()
+            }
+        })
     }
 
     pub fn remove(&mut self, peer: &PeerId) {
@@ -317,7 +333,10 @@ impl SyncTracker {
             return None;
         }
         let peer = self.choose(chain, now)?;
-        let theirs = self.peers.get(&peer)?.height;
+        self.last_turn = self.last_turn.saturating_add(1);
+        let entry = self.peers.get_mut(&peer)?;
+        entry.turn = self.last_turn;
+        let theirs = entry.height;
         // The first block we lack if their chain extends ours. If it does not, the answer
         // will not connect, and we look further back.
         let from = chain.height().saturating_add(1).min(theirs).max(1);
@@ -444,7 +463,7 @@ impl SyncTracker {
             tracing::warn!("Sync: {} sent bad blocks, or too few", peer);
             return self.fail_and_restart(peer, chain, now);
         }
-        let entry = self.peers.entry(peer).or_default();
+        let entry = self.entry(peer);
         entry.failures = 0;
         entry.failed_at = None;
         entry.batch = entry.batch.saturating_mul(2).min(MAX_BLOCKS);
@@ -539,14 +558,16 @@ impl SyncTracker {
         self.start(chain, now)
     }
 
-    /// Best peer that claims a better chain: the one that last delivered, else the one with
-    /// the highest claim. Peers that failed are set aside for a growing period. If only
-    /// such peers are left, they take turns, so that a small network never locks itself out.
+    /// Next peer that claims a better chain: the one that last delivered, else the one that
+    /// has waited longest. The size of a claim is free to invent and must not matter, nor
+    /// may a peer gain anything by reconnecting, which makes us forget its failures. Peers
+    /// that failed are set aside for a growing period. If only such peers are left, they
+    /// take turns, so that a small network never locks itself out.
     fn choose(&self, chain: &impl ChainView, now: Instant) -> Option<PeerId> {
         let ahead = || self.peers.iter().filter(|(_, p)| p.is_ahead(chain));
         ahead()
             .filter(|(_, p)| !p.is_cooling(now))
-            .max_by_key(|(id, p)| (self.last_good == Some(**id), p.work, p.height))
+            .max_by_key(|(id, p)| (self.last_good == Some(**id), Reverse(p.turn)))
             .or_else(|| {
                 ahead()
                     .filter(|(_, p)| p.has_waited(BASE_COOLDOWN, now))
@@ -583,26 +604,68 @@ fn checked_batch(headers: &[BlockHeader], chain: &impl ChainView) -> Option<Vec<
 /// verify, but it stops tiny requests from tying up our disk and uplink.
 const SERVE_BYTES_PER_MINUTE: usize = 64 * 1024 * 1024;
 
+/// Block data that may be on its way to a peer. What a peer does not read stays in our
+/// memory until it disconnects, so it gets no more until it confirms what it was sent.
+const MAX_UNCONFIRMED_BYTES: usize = 2 * MAX_RESPONSE_BYTES;
+
 /// Per-peer allowance for answering block requests.
 #[derive(Default)]
 pub(crate) struct ServeBudget {
-    used: HashMap<PeerId, (Instant, usize)>,
+    used: HashMap<PeerId, Served>,
+}
+
+struct Served {
+    /// Start of the current minute and bytes sent in it.
+    window: (Instant, usize),
+    /// Answers the peer has not confirmed yet, oldest first: the number it has to send
+    /// back, and the size.
+    unconfirmed: VecDeque<(u64, usize)>,
+}
+
+impl Served {
+    fn unconfirmed_bytes(&self) -> usize {
+        self.unconfirmed
+            .iter()
+            .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
 }
 
 impl ServeBudget {
     /// Whether `peer` still has allowance. Ask before reading anything from disk.
     pub fn allows(&mut self, peer: PeerId, now: Instant) -> bool {
-        let entry = self.used.entry(peer).or_insert((now, 0));
-        if now.duration_since(entry.0) >= Duration::from_secs(60) {
-            *entry = (now, 0);
+        let entry = self.used.entry(peer).or_insert_with(|| Served {
+            window: (now, 0),
+            unconfirmed: VecDeque::new(),
+        });
+        if now.duration_since(entry.window.0) >= Duration::from_secs(60) {
+            entry.window = (now, 0);
         }
-        entry.1 < SERVE_BYTES_PER_MINUTE
+        entry.window.1 < SERVE_BYTES_PER_MINUTE && entry.unconfirmed_bytes() < MAX_UNCONFIRMED_BYTES
     }
 
-    pub fn charge(&mut self, peer: PeerId, bytes: usize) {
+    /// Count an answer. Send the returned number as a ping right after it: messages arrive
+    /// in order, so the pong shows that the peer has read the answer.
+    pub fn charge(&mut self, peer: PeerId, bytes: usize) -> u64 {
+        let nonce = rand::random();
         if let Some(entry) = self.used.get_mut(&peer) {
-            entry.1 = entry.1.saturating_add(bytes);
+            entry.window.1 = entry.window.1.saturating_add(bytes);
+            entry.unconfirmed.push_back((nonce, bytes));
         }
+        nonce
+    }
+
+    /// `peer` has read everything up to the answer with this number.
+    pub fn confirm(&mut self, peer: &PeerId, nonce: u64) {
+        if let Some(entry) = self.used.get_mut(peer) {
+            if let Some(i) = entry.unconfirmed.iter().position(|(n, _)| *n == nonce) {
+                entry.unconfirmed.drain(..=i);
+            }
+        }
+    }
+
+    /// The number that confirms everything sent to `peer`, to ask again if a ping was lost.
+    pub fn last_unconfirmed(&self, peer: &PeerId) -> Option<u64> {
+        self.used.get(peer)?.unconfirmed.back().map(|(n, _)| *n)
     }
 
     pub fn remove(&mut self, peer: &PeerId) {
@@ -1138,7 +1201,8 @@ mod tests {
             .filter(|_| {
                 let ok = budget.allows(greedy, now);
                 if ok {
-                    budget.charge(greedy, response);
+                    let nonce = budget.charge(greedy, response);
+                    budget.confirm(&greedy, nonce);
                 }
                 ok
             })
@@ -1146,5 +1210,65 @@ mod tests {
         assert_eq!(served, SERVE_BYTES_PER_MINUTE.div_ceil(response));
         assert!(budget.allows(other, now));
         assert!(budget.allows(greedy, now + Duration::from_secs(60)));
+    }
+
+    /// Whatever a peer does not read waits in our memory.
+    #[test]
+    fn a_peer_that_reads_nothing_gets_no_more_blocks() {
+        let peer = PeerId::random();
+        let mut budget = ServeBudget::default();
+        let start = Instant::now();
+        let mut sent = 0;
+        for second in 0..3_600 {
+            if budget.allows(peer, start + Duration::from_secs(second)) {
+                budget.charge(peer, MAX_RESPONSE_BYTES);
+                sent += MAX_RESPONSE_BYTES;
+            }
+        }
+        assert!(sent <= 3 * MAX_RESPONSE_BYTES, "{} MiB are waiting", sent >> 20);
+    }
+
+    #[test]
+    fn confirmed_answers_make_room_for_more() {
+        let peer = PeerId::random();
+        let mut budget = ServeBudget::default();
+        let now = Instant::now();
+        assert!(budget.allows(peer, now));
+        let first = budget.charge(peer, MAX_RESPONSE_BYTES);
+        let second = budget.charge(peer, MAX_RESPONSE_BYTES);
+        assert!(!budget.allows(peer, now));
+        budget.confirm(&peer, first.wrapping_add(second) ^ 1);
+        assert!(!budget.allows(peer, now), "accepted an invented number");
+        budget.confirm(&peer, first);
+        assert!(budget.allows(peer, now));
+        assert_eq!(budget.last_unconfirmed(&peer), Some(second));
+        budget.confirm(&peer, second);
+        assert_eq!(budget.last_unconfirmed(&peer), None);
+    }
+
+    /// A peer that disconnects in time to avoid being set aside, and comes back at once with
+    /// the best claim, must not keep the node from syncing with an honest one.
+    #[test]
+    fn reconnecting_does_not_buy_another_turn() {
+        let mine = grow(&[], 2, EASY, 0);
+        let better = grow(&mine, 20, EASY, 1);
+        let ours = Ours::new(&mine);
+        let mut sync = SyncTracker::default();
+        let (mut liar, honest) = (PeerId::random(), PeerId::random());
+        sync.set_status(liar, u64::MAX, u64::MAX);
+        sync.set_status(honest, 21, total(&better).as_u64());
+        let mut now = Instant::now();
+        let mut step = sync.tick(&ours, now);
+        for _ in 0..100 {
+            if asked(&step) == Some(honest) {
+                return;
+            }
+            now += Duration::from_secs(5);
+            sync.remove(&liar);
+            liar = PeerId::random();
+            sync.set_status(liar, u64::MAX, u64::MAX);
+            step = sync.start(&ours, now);
+        }
+        panic!("the honest peer was never asked");
     }
 }

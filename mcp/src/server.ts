@@ -925,8 +925,7 @@ export function createSupernovaMcpServer(options: ServerOptions = {}): McpServer
               id: z.string(),
               name: z.string(),
               specFile: z.string(),
-              brokenConfig: z.string(),
-              traceFile: z.string().optional(),
+              brokenConfigs: z.array(z.string()),
               invariants: z.array(z.string()),
             })
           )

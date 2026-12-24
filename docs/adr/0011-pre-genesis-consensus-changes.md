@@ -68,6 +68,9 @@ Outputs are versioned witness programs (`v0`–`v3`, or reserved `v4`–`v15`), 
 the signature scheme and security level: `v0` ML-DSA-65, `v1` ML-DSA-87, `v2` SLH-DSA cold
 vault, `v3` deposit-relative timelocked recovery vault. Bare 32-byte scripts cannot be spent.
 
+The delay of a `v3` output counts from the block that confirmed it. Nothing on the chain announces
+a hot spend, so once the output is `delay_blocks` old, the hot key alone can spend it at once.
+
 ### 6. Mandatory coinbase block height (BIP-34)
 
 Every non-genesis block (`height >= 1`) MUST commit to its exact consensus block height at the
@@ -86,6 +89,20 @@ size) without requiring legacy `transaction.signature_data` while preserving emp
 `signature_script` (txid non-malleability) and rejecting unused `signature_data`. Mempool,
 template, and wallet relay policies (`spends_reserved_soft_fork` / `check_authorization_format`)
 continue to reject `v4`–`v15` until activated by a future soft fork.
+
+### 8. Fixed security level for `SLH-DSA` vault signatures
+
+Consensus requires `security_level == 5` on all `SlhDsaVault` spends (`v2` cold vaults and `v3`
+`RecoverySweep` witnesses) in `OutputDescriptor::verify_spend_binding` and
+`verify_vault_witness_signature_only`, closing third-party `wtxid` relabelling at consensus as well
+as relay policy.
+
+### 9. BIP-54 period-end timestamp floor
+
+For the last block of every non-regtest difficulty retarget period (`height % interval == interval - 1`,
+with `interval >= 2`), consensus requires `block.timestamp() >= period_first_block.timestamp()`,
+paired with the existing BIP-94 period-start grace rule (`TIME_WARP_GRACE_SECS`) to neutralize both
+halves of retarget time-warp manipulation.
 
 ### Testnet
 

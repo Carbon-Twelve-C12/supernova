@@ -14,6 +14,9 @@
 \*   2. UnbondingImmutable:     Once unbonding begins, unbonding_at is NEVER overwritten or cleared.
 \*   3. UnbondingNeverEligible: An unbonding oracle is NEVER eligible for committee selection.
 \*   4. EpochBoundAttestation:  An attestation with mismatched committee_epoch NEVER verifies.
+\*
+\* Used by running nodes: only GreenAttestation::verify(); the bond and slash registry is library code.
+\* UnbondingNeverEligible is not checked.
 
 EXTENDS Naturals
 
