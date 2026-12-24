@@ -5,6 +5,10 @@
 
 set -e  # Exit on any error
 
+# docker-compose refuses to run without it.
+: "${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD to the admin password Grafana should use}"
+export GRAFANA_PASSWORD
+
 # Color codes for better output
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -145,7 +149,7 @@ echo
 echo -e "${GREEN}SuperNova testnet has been deployed successfully!${NC}"
 echo "You can access the following services:"
 echo "  - Faucet Web UI: http://localhost:8080"
-echo "  - Grafana Dashboard: http://localhost:3000 (admin/supernova)"
+echo "  - Grafana Dashboard: http://localhost:3000 (user admin, password from GRAFANA_PASSWORD)"
 echo "  - Prometheus: http://localhost:9090"
 echo
 echo "To view logs: docker-compose logs -f"

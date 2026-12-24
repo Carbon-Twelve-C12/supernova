@@ -53,7 +53,14 @@ spec:
             memory: 512Mi
         env:
         - name: GF_SECURITY_ADMIN_PASSWORD
-          value: {{ .Values.grafana.adminPassword | quote }}
+          {{- if .Values.grafana.existingSecret }}
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.grafana.existingSecret }}
+              key: password
+          {{- else }}
+          value: {{ required "Set grafana.existingSecret (or grafana.adminPassword)" .Values.grafana.adminPassword | quote }}
+          {{- end }}
         - name: GF_USERS_ALLOW_SIGN_UP
           value: "false"
         - name: GF_INSTALL_PLUGINS

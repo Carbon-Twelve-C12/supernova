@@ -123,7 +123,7 @@ Once the testnet is running, you can access the following services:
 - **Faucet Web Interface**: http://localhost:8080
   - **Note**: Web interfaces have been moved to [supernova-web](https://github.com/Carbon-Twelve-C12/supernova-web) repository
 - **Prometheus**: http://localhost:9090
-- **Grafana**: http://localhost:3000 (username: admin, password: set via GRAFANA_ADMIN_PASSWORD env var)
+- **Grafana**: http://localhost:3000 (username: admin, password: set via GRAFANA_PASSWORD env var)
 - **Node RPC**:
   - Seed Node 1: http://localhost:9332
   - Seed Node 2: http://localhost:9335
@@ -213,15 +213,9 @@ To run a public-facing testnet:
 
 ### Backup and Recovery
 
-Regular backups are configured by default:
-- Blockchain data is backed up daily
-- Checkpoints are created hourly
-- Backups are stored in the `supernova-backups` volume
-
-To manually create a backup:
-```bash
-docker-compose exec supernova-backup
-```
+With `enable_automated_backups = true` each node copies its wallet and network identity to its
+`backup_dir`. The blockchain is not included. See
+[Backup and Restore](../../docs/operations/BACKUP_RESTORE.md).
 
 ### Restarting Nodes
 

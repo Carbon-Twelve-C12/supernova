@@ -59,7 +59,7 @@ cat << 'HTML' > /tmp/api_index.html
     <ul>
         <li><a href="/blockchain/info">/blockchain/info</a> - Get blockchain information</li>
         <li><a href="/node/status">/node/status</a> - Get node status</li>
-        <li><a href="/network/peers">/network/peers</a> - List connected peers</li>
+        <li><a href="/network/connection_count">/network/connection_count</a> - Number of connected peers</li>
     </ul>
     <p>All endpoints are prefixed with <code>/api/v1</code> in the actual implementation.</p>
 </body>

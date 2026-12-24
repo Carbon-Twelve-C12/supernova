@@ -2,6 +2,8 @@
 **/*.rs.bk
 # Keep Cargo.lock committed for deterministic, reproducible binary & Docker builds
 .env
+# Live configuration files, which hold API keys
+*.local.toml
 .cursor
 
 # Security - NEVER commit these

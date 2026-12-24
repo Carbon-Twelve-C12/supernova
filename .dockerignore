@@ -10,8 +10,11 @@ node_modules/
 # Environment & credentials
 .env
 .env.*
-*.pem
-*.key
+**/.env
+**/.env.*
+**/*.local.toml
+**/*.pem
+**/*.key
 *.p12
 *.kdbx
 *.wallet

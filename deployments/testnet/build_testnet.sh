@@ -5,6 +5,10 @@
 
 set -e
 
+# docker-compose refuses to run without it.
+: "${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD to the admin password Grafana should use}"
+export GRAFANA_PASSWORD
+
 echo "=================================================="
 echo "SUPERNOVA TESTNET BUILD & DEPLOYMENT"
 echo "=================================================="
@@ -163,7 +167,7 @@ echo ""
 echo "Access points:"
 echo "  - RPC Endpoint: http://localhost:8332"
 echo "  - P2P Port: 8333"
-echo "  - Grafana Dashboard: http://localhost:3000 (admin/supernova)"
+echo "  - Grafana Dashboard: http://localhost:3000 (user admin, password from GRAFANA_PASSWORD)"
 echo "  - Prometheus: http://localhost:9090"
 echo ""
 echo "Useful commands:"
