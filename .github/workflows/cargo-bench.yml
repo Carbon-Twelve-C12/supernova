@@ -31,7 +31,7 @@ jobs:
     name: Run Benchmarks
     runs-on: ubuntu-latest
     outputs:
-      has-results: ${{ steps.check_benchmarks.outputs.benchmarks_exist }}
+      has-results: ${{ steps.run_benchmarks.outputs.has_results }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -51,19 +51,28 @@ jobs:
       - name: Check for benchmarks
         id: check_benchmarks
         run: |
-          if cargo bench --no-run 2>/dev/null; then
+          if cargo bench -p supernova-node --bench utxo_benchmarks --bench propagation --no-run 2>/dev/null; then
             echo "benchmarks_exist=true" >> $GITHUB_OUTPUT
           else
             echo "benchmarks_exist=false" >> $GITHUB_OUTPUT
-            echo "No benchmarks found in the project"
+            echo "No Criterion benchmarks found in the project"
           fi
 
       - name: Run benchmarks
+        id: run_benchmarks
         if: steps.check_benchmarks.outputs.benchmarks_exist == 'true'
-        run: cargo bench -- --output-format bencher | tee benchmark-results.txt
+        run: |
+          set -o pipefail
+          cargo bench -p supernova-node --bench utxo_benchmarks --bench propagation -- --output-format bencher | tee benchmark-results.txt
+          if [ -s benchmark-results.txt ] && grep -q "bench:" benchmark-results.txt; then
+            echo "has_results=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_results=false" >> $GITHUB_OUTPUT
+            echo "Benchmark output did not contain bencher lines; skipping store job"
+          fi
       
       - name: Archive benchmark results
-        if: steps.check_benchmarks.outputs.benchmarks_exist == 'true'
+        if: steps.run_benchmarks.outputs.has_results == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: benchmark-results

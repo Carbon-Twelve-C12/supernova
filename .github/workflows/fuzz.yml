@@ -58,8 +58,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('fuzz/Cargo.lock', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-fuzz-v2-${{ hashFiles('fuzz/Cargo.lock', '**/Cargo.lock') }}
 
       - name: Install AFL++ runtime
         run: |
