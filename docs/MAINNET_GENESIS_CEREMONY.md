@@ -39,33 +39,35 @@ Verify key mainnet limits already hardened in `config/mainnet.toml`:
 
 ---
 
-## 3. Executing the Genesis Ceremony (Launch Day, `T-0`)
+## 3. Executing the Zero-Advantage Genesis Ceremony (`T-72h` Before Mining Opens)
 
-1. **Run the Automated Bitcoin-Anchored Genesis Script:**
+Per `ADR-0012`, Block 0 is locked and signed `v1.0.0` binaries are published **72 hours before Block 1 mining activates** (`MAINNET_MINING_ACTIVATION_TIMESTAMP = MAINNET_GENESIS_TIMESTAMP + 259_200`), so independent miners and pools worldwide sync to Block 0 ahead of time and start hashing simultaneously at `T-0`:
+
+1. **Run the Automated Bitcoin-Anchored Genesis Script (`T-72h`):**
    ```bash
    chmod +x scripts/genesis-ceremony.sh
-   ./scripts/genesis-ceremony.sh --fetch-btc-anchor --headline "<SAME_DAY_PUBLIC_HEADLINE>"
+   ./scripts/genesis-ceremony.sh --fetch-btc-anchor --activation-delay-hours 72 --headline "<SAME_DAY_PUBLIC_HEADLINE>"
    # (Add --docker if building inside supernova-dev:rust1.90 on macOS)
    ```
 2. **Lock Constants in [`node/src/blockchain/genesis.rs`](../node/src/blockchain/genesis.rs):**
-   - Paste the exact printed `MAINNET_GENESIS_TIMESTAMP`, `MAINNET_GENESIS_DIFFICULTY_BITS`, `MAINNET_GENESIS_COINBASE_MESSAGE`, `MAINNET_GENESIS_NONCE`, `MAINNET_GENESIS_MERKLE_ROOT`, and `MAINNET_GENESIS_HASH`.
-   - Confirm `MAINNET_GENESIS_REWARD` pays to an empty output script (`vec![]`, unspendable Bitcoin-style genesis coinbase = **0% premine**).
+   - Paste the exact printed `MAINNET_GENESIS_TIMESTAMP`, `MAINNET_MINING_ACTIVATION_TIMESTAMP`, `MAINNET_GENESIS_DIFFICULTY_BITS` (`0x1d0fffff`), `MAINNET_GENESIS_COINBASE_MESSAGE`, `MAINNET_GENESIS_NONCE`, `MAINNET_GENESIS_MERKLE_ROOT`, and `MAINNET_GENESIS_HASH`.
+   - Confirm `MAINNET_GENESIS_REWARD == 0` and empty output script (`vec![]`, unspendable = **0% premine**).
 3. **Final Verification Gate:**
    ```bash
    ./scripts/verify-specs.sh
-   cargo test --workspace
-   cargo clippy -p supernova-core -p supernova-node --lib --bins -- \
+   cargo test --workspace --locked
+   cargo clippy --locked -p supernova-core -p supernova-node --lib --bins -- \
      -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic \
      -D clippy::unreachable -D clippy::todo -D clippy::unimplemented
    ```
-4. **Cut Reproducible Release & Launch:**
-   - Tag `v1.0.0`, build deterministic release binaries (`supernova-node`, `supernova-miner`, `supernova-wallet`), publish `SHA256SUMS.txt` on GitHub Releases.
-   - Start seed nodes (without private mining ahead of announcement), publish the genesis hash & release link simultaneously across all public channels, and let the global network mine Block 1 on equal footing.
+4. **Cut Signed Reproducible Release (`T-72h`) & Open Mining (`T-0`):**
+   - Create a signed tag `v1.0.0`, publish deterministic release binaries (`supernova-node`, `supernova-miner`, `supernova-wallet`), `SHA256SUMS.txt`, and the locked `MAINNET_GENESIS_HASH` **72 hours before `MAINNET_MINING_ACTIVATION_TIMESTAMP`**.
+   - Start seed nodes (with zero mining enabled) so independent miners and pools connect and verify Block 0 during the 72-hour window. At `T-0`, Block 1 mining activates simultaneously for every participant worldwide.
 
 ---
 
 ## 4. Post-Launch Distribution Sequence (Days 1–90)
 
-1. **Day 1:** Submit live mainnet to **MiningPoolStats**; activate native **1-Click BTC → SNV HTLC Atomic Swap Router**; publish `@supernova/mcp-server` to MCP directories.
+1. **Day 1:** Submit live mainnet to **MiningPoolStats**; publish `@supernova/mcp-server` to MCP directories; verify independent community pools and explorer indexing.
 2. **Weeks 2–6 (Once Hashrate & Pools Stabilize):** Submit spot listing application (`SNV/USDT`, `SNV/BTC`) to **SafeTrade** (`support.safetrade.com`) attaching [`docs/EXCHANGE_AND_SOLVER_INTEGRATION.md`](./EXCHANGE_AND_SOLVER_INTEGRATION.md) + live explorer/pool proof; follow immediately with **CoinGecko**, **CoinMarketCap**, and **CoinPaprika** indexing.
-3. **Weeks 4–12:** Apply to **NEAR Intents** (`partners.near-intents.org`) for Solver-Fulfilled 1-Click cross-chain swaps (BTC/ETH/SOL/USDC → SNV) and evaluate wrapped/bridged EVM liquidity (e.g., Base) once organic spot liquidity matures.
+3. **Weeks 4–12:** Apply to **NEAR Intents** (`partners.near-intents.org`) for Solver-Fulfilled cross-chain swaps (BTC/ETH/SOL/USDC → SNV) while advancing audited `v1.1+` protocol upgrades (hybrid ML-KEM P2P stream encryption, Lightning channels, and native HTLC swaps).

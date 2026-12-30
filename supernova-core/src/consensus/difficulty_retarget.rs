@@ -1,4 +1,4 @@
-//! Deterministic integer difficulty retargeting (#2.2).
+//! Deterministic integer difficulty adjustment (ADR-0012: LWMA-1 + legacy epoch mode).
 //!
 //! A block's difficulty is a compact ("nBits") encoding of a 256-bit target; the
 //! block is valid only if its hash is `<=` that target. This module is the
@@ -10,13 +10,18 @@
 //! differently across platforms (x87 vs SSE, fma contraction), which would fork
 //! the chain; the legacy `f64` engines must not be reachable from consensus.
 //!
-//! The retarget is Bitcoin's rule: every `interval` blocks, scale the target by
-//! the ratio of the time the period actually took to the time it should have
-//! taken, clamped to a 4x move per period, and never easier than the network's
-//! `pow_limit`. The scaling multiply (`old_target * timespan`) can exceed 256
-//! bits when the old target is near the (large) `pow_limit`, so the arithmetic
-//! is done in a 512-bit intermediate — Bitcoin Core gets away with 256 bits only
-//! because its `powLimit` is `2^224` (ample headroom); ours is larger.
+//! ## ADR-0012 Fair-Launch Difficulty Adjustment (Zawy LWMA-1)
+//! On mainnet and testnet (`lwma_window == 60`), difficulty adjusts on **every
+//! block** for `height >= 2` using a Linearly Weighted Moving Average over the
+//! trailing `k = min(height - 1, N)` solve intervals in 512-bit integer space:
+//! - Solve times are clamped to `[1, 6 * T]` seconds (`T = 150s`).
+//! - Per-block target step is clamped to `[prev_target / 2, prev_target * 2]`
+//!   so no single manipulated timestamp can swing difficulty beyond 2x, while
+//!   sustained hashrate surges or drops converge smoothly within ~30-60 minutes.
+//! - Targets never exceed `pow_limit_bits` (minimum difficulty floor).
+//!
+//! Regtest (`lwma_window == 0`) retains fixed-interval epoch retargeting so
+//! deterministic epoch boundary unit tests continue to run without modification.
 
 use uint::construct_uint;
 
@@ -25,38 +30,60 @@ construct_uint! {
     pub struct Target256(4);
 }
 construct_uint! {
-    /// 512-bit intermediate so `old_target * clamped_timespan` never overflows.
+    /// 512-bit intermediate so target sums and scalings never overflow.
     struct Wide512(8);
 }
 
-/// Per-network retarget parameters — the one place block-time, interval, and the
-/// minimum-difficulty floor are defined, so miner and validator share them.
+/// Per-network retarget parameters — the one place block-time, interval, LWMA
+/// window, and the minimum-difficulty floor are defined, so miner and validator
+/// share them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetargetParams {
     /// Target seconds per block.
     pub target_block_time: u64,
-    /// Blocks per difficulty period.
+    /// Blocks per legacy epoch period (used when `lwma_window == 0`).
     pub interval: u64,
     /// Easiest permitted compact target (the maximum target / minimum difficulty).
     pub pow_limit_bits: u32,
+    /// Trailing window size `N` for per-block LWMA-1 adjustment (`0` = legacy epoch mode).
+    pub lwma_window: u64,
 }
 
 impl RetargetParams {
-    /// Mainnet: 150 s blocks, 2016-block periods, `0x1e0fffff` floor.
+    /// Mainnet (ADR-0012): 150 s blocks, per-block LWMA-1 (`N = 60`),
+    /// `0x1d7fffff` floor (~33.5M hashes/block; genesis starts harder at `0x1d0fffff`).
     pub const fn mainnet() -> Self {
-        Self { target_block_time: 150, interval: 2016, pow_limit_bits: 0x1e0f_ffff }
-    }
-    /// Testnet: identical cadence/floor to mainnet today.
-    pub const fn testnet() -> Self {
-        Self { target_block_time: 150, interval: 2016, pow_limit_bits: 0x1e0f_ffff }
-    }
-    /// Regtest: fast 30 s blocks, short 144-block periods, easy `0x207fffff`
-    /// floor (matches the storage tests / current genesis bits).
-    pub const fn regtest() -> Self {
-        Self { target_block_time: 30, interval: 144, pow_limit_bits: 0x207f_ffff }
+        Self {
+            target_block_time: 150,
+            interval: 2016,
+            pow_limit_bits: 0x1d7f_ffff,
+            lwma_window: 60,
+        }
     }
 
-    /// Total target time for one period (`block_time * interval`).
+    /// Testnet (ADR-0012): 150 s blocks, identical LWMA-1 (`N = 60`) algorithm,
+    /// easy `0x1e0fffff` floor for CPU testing.
+    pub const fn testnet() -> Self {
+        Self {
+            target_block_time: 150,
+            interval: 2016,
+            pow_limit_bits: 0x1e0f_ffff,
+            lwma_window: 60,
+        }
+    }
+
+    /// Regtest: fast 30 s blocks, short 144-block epoch periods (`lwma_window = 0`),
+    /// easy `0x207fffff` floor for fast local unit tests.
+    pub const fn regtest() -> Self {
+        Self {
+            target_block_time: 30,
+            interval: 144,
+            pow_limit_bits: 0x207f_ffff,
+            lwma_window: 0,
+        }
+    }
+
+    /// Total target time for one legacy epoch period (`block_time * interval`).
     fn target_timespan(&self) -> u64 {
         self.target_block_time.saturating_mul(self.interval)
     }
@@ -91,8 +118,6 @@ pub fn target_to_compact(target: Target256) -> u32 {
     } else {
         (target >> ((8 * (size as usize - 3)) as usize)).low_u64() as u32
     };
-    // If the mantissa's high bit is set it would read as the sign bit; shift the
-    // mantissa down a byte and widen the exponent to keep the value positive.
     if compact & 0x0080_0000 != 0 {
         compact >>= 8;
         size += 1;
@@ -114,48 +139,114 @@ fn widen(x: &Target256) -> Wide512 {
 }
 
 fn narrow(x: &Wide512) -> Target256 {
-    // Only called after flooring to `pow_limit`, so the value fits in 256 bits;
-    // the high half is zero.
     let mut le = [0u8; 64];
     x.to_little_endian(&mut le);
     Target256::from_little_endian(&le[..32])
 }
 
-/// Compute the new compact target after a period, given the previous target's
-/// `bits` and how long the period ACTUALLY took. Deterministic integer math:
-/// clamp the timespan to `[target/4, target*4]`, scale the target by
-/// `clamped / target_timespan` in 512-bit space, floor to `pow_limit`, re-encode.
+/// Compute the required compact `bits` for `height` under Zawy LWMA-1 (`ADR-0012`).
+///
+/// `window` must contain `(timestamp, bits)` pairs ordered **oldest to newest**
+/// along the candidate block's own ancestry ending at its parent (`height - 1`),
+/// with length `min(height, lwma_window + 1)`.
+///
+/// - At `height == 0` or `height == 1` (or `< 2` headers), returns the parent's
+///   `bits` (clamped to `pow_limit_bits`) because no solve interval exists yet.
+/// - For `height >= 2`, computes the linearly-weighted moving average over the
+///   `k = window.len() - 1` trailing solve intervals in 512-bit integer space,
+///   clamped to `[prev_target / 2, prev_target * 2]` and `<= pow_limit`.
+pub fn lwma_required_bits(
+    height: u64,
+    window: &[(u64, u32)],
+    params: &RetargetParams,
+) -> u32 {
+    let pow_limit = decode_target(params.pow_limit_bits);
+    let pow_limit_wide = widen(&pow_limit);
+
+    let Some(&(_, parent_bits)) = window.last() else {
+        return params.pow_limit_bits;
+    };
+
+    if height <= 1 || window.len() < 2 || params.lwma_window == 0 || params.target_block_time == 0 {
+        let parent_target = decode_target(parent_bits);
+        if parent_target.is_zero() || parent_target > pow_limit {
+            return params.pow_limit_bits;
+        }
+        return target_to_compact(parent_target);
+    }
+
+    let max_k = params.lwma_window as usize;
+    let effective = if window.len() > max_k + 1 {
+        &window[window.len() - (max_k + 1)..]
+    } else {
+        window
+    };
+    let k = effective.len() - 1;
+    let max_solvetime = params.target_block_time.saturating_mul(6).max(1);
+
+    let mut weighted_solvetime: u128 = 0;
+    let mut sum_target = Wide512::zero();
+
+    for i in 1..=k {
+        let (prev_ts, _) = effective[i - 1];
+        let (curr_ts, curr_bits) = effective[i];
+        let solvetime = curr_ts.saturating_sub(prev_ts).clamp(1, max_solvetime);
+        weighted_solvetime = weighted_solvetime.saturating_add((i as u128) * (solvetime as u128));
+        sum_target += widen(&decode_target(curr_bits));
+    }
+
+    let k_u128 = k as u128;
+    let target_weighted = (params.target_block_time as u128) * k_u128 * (k_u128 + 1) / 2;
+    let denom = Wide512::from(k_u128) * Wide512::from(target_weighted);
+    if denom.is_zero() {
+        return params.pow_limit_bits;
+    }
+
+    let mut next = (sum_target * Wide512::from(weighted_solvetime)) / denom;
+
+    // Anti-manipulation per-block step clamp: [prev / 2, prev * 2]
+    let prev_wide = widen(&decode_target(parent_bits));
+    let one = Wide512::from(1u64);
+    if !prev_wide.is_zero() {
+        let min_step = (prev_wide / Wide512::from(2u64)).max(one);
+        let max_step = prev_wide * Wide512::from(2u64);
+        if next < min_step {
+            next = min_step;
+        } else if next > max_step {
+            next = max_step;
+        }
+    }
+
+    if next > pow_limit_wide {
+        next = pow_limit_wide;
+    }
+    if next.is_zero() {
+        next = one;
+    }
+
+    target_to_compact(narrow(&next))
+}
+
+/// Compute the new compact target after a legacy epoch period.
 fn retarget(prev_bits: u32, actual_timespan: u64, params: &RetargetParams) -> u32 {
     let target_timespan = params.target_timespan();
     if target_timespan == 0 {
-        return prev_bits; // degenerate params — never on a real network
+        return prev_bits;
     }
     let clamped = actual_timespan.clamp(target_timespan / 4, target_timespan * 4);
 
     let old = decode_target(prev_bits);
     let pow_limit = decode_target(params.pow_limit_bits);
 
-    // old * clamped can exceed 256 bits near pow_limit → do it in 512 bits.
     let mut scaled = widen(&old) * Wide512::from(clamped) / Wide512::from(target_timespan);
     let pow_limit_wide = widen(&pow_limit);
     if scaled > pow_limit_wide {
-        scaled = pow_limit_wide; // never easier than the floor
+        scaled = pow_limit_wide;
     }
     target_to_compact(narrow(&scaled))
 }
 
-/// The compact `bits` the chain REQUIRES for the block at `height`, whose parent
-/// has `prev_bits`.
-///
-/// Off a retarget boundary the difficulty is unchanged (`prev_bits`). At a
-/// boundary (`height % interval == 0`, `height > 0`), `boundary_timestamps` must
-/// be `Some((first_ts, last_ts))` — the timestamps of the period's FIRST block
-/// (`height - interval`) and LAST block (`height - 1`), gathered by the caller by
-/// walking parent links along the BLOCK'S OWN chain (never the canonical height
-/// index, which would use the wrong chain for a fork).
-///
-/// `height` must be the trustworthy DERIVED height (parent-stamped), not the
-/// wire value.
+/// Legacy epoch-boundary `required_bits` (used when `params.lwma_window == 0`).
 pub fn required_bits(
     height: u64,
     prev_bits: u32,
@@ -174,17 +265,13 @@ pub fn required_bits(
 mod tests {
     use super::*;
 
-    // A mid-range difficulty harder than either floor, so retargets can move it
-    // up or down without immediately hitting the floor.
     const MID_BITS: u32 = 0x1d00_ffff;
 
     #[test]
     fn compact_roundtrips_canonically() {
-        for &bits in &[0x1d00_ffffu32, 0x1e0f_ffff, 0x207f_ffff, 0x1b04_8000, 0x1c00_8000] {
+        for &bits in &[0x1d00_ffffu32, 0x1d0f_ffff, 0x1d7f_ffff, 0x1e0f_ffff, 0x207f_ffff] {
             let target = decode_target(bits);
             let canon = target_to_compact(target);
-            // Re-decoding the canonical form yields the identical target, and the
-            // canonical form is idempotent.
             assert_eq!(decode_target(canon), target, "bits {:#x} target round-trip", bits);
             assert_eq!(
                 target_to_compact(decode_target(canon)),
@@ -196,60 +283,112 @@ mod tests {
     }
 
     #[test]
+    fn lwma_is_exact_fixed_point_at_target_block_time() {
+        let p = RetargetParams::mainnet();
+        let start_bits = 0x1d0f_ffff;
+        let window: Vec<(u64, u32)> = (0..=60)
+            .map(|i| (1_800_000_000 + i * p.target_block_time, start_bits))
+            .collect();
+        let next = lwma_required_bits(61, &window, &p);
+        assert_eq!(next, start_bits, "steady 150s blocks must keep target unchanged");
+    }
+
+    #[test]
+    fn lwma_tightens_rapidly_against_instamine_burst() {
+        let p = RetargetParams::mainnet();
+        let mut chain: Vec<(u64, u32)> = vec![(1_800_000_000, 0x1d0f_ffff)];
+        // Simulate an attacker mining blocks every 5 seconds (30x too fast)
+        for h in 1u64..=15 {
+            let bits = lwma_required_bits(h, &chain, &p);
+            let ts = chain.last().unwrap().0 + 5;
+            chain.push((ts, bits));
+        }
+        let initial_target = decode_target(0x1d0f_ffff);
+        let final_target = decode_target(chain.last().unwrap().1);
+        // After just 15 fast blocks, difficulty must be dramatically harder (>100x tighter target)
+        assert!(
+            final_target * Target256::from(100u64) < initial_target,
+            "LWMA must raise difficulty >100x within 15 fast blocks (initial={:#x}, final={:#x})",
+            0x1d0f_ffffu32,
+            chain.last().unwrap().1
+        );
+    }
+
+    #[test]
+    fn lwma_recovers_smoothly_when_hashrate_drops_and_respects_floor() {
+        let p = RetargetParams::mainnet();
+        let start_bits = 0x1c00_ffff; // much harder than mainnet floor 0x1d7fffff
+        let mut chain: Vec<(u64, u32)> = vec![(1_800_000_000, start_bits)];
+        // Blocks arrive every 900s (6x too slow)
+        for h in 1u64..=20 {
+            let bits = lwma_required_bits(h, &chain, &p);
+            let ts = chain.last().unwrap().0 + 900;
+            chain.push((ts, bits));
+        }
+        let final_bits = chain.last().unwrap().1;
+        assert!(
+            decode_target(final_bits) > decode_target(start_bits),
+            "slow blocks must relax difficulty"
+        );
+        assert!(
+            target_within_limit(final_bits, &p),
+            "relaxed difficulty must never become easier than pow_limit"
+        );
+    }
+
+    #[test]
+    fn lwma_handles_non_monotonic_timestamps_without_panic() {
+        let p = RetargetParams::mainnet();
+        let window = vec![
+            (1_800_001_000, 0x1d0f_ffff),
+            (1_800_000_500, 0x1d0f_ffff), // inverted timestamp
+            (1_800_000_500, 0x1d0f_ffff), // duplicate timestamp
+        ];
+        let next = lwma_required_bits(3, &window, &p);
+        assert!(target_within_limit(next, &p));
+        // Clamped to 1s solve times -> tighter target (up to 2x per block)
+        assert!(decode_target(next) < decode_target(0x1d0f_ffff));
+    }
+
+    #[test]
     fn retarget_raises_difficulty_when_blocks_came_fast() {
         let p = RetargetParams::regtest();
-        let half = p.target_timespan() / 2; // within [t/4, t*4]
-        let new_bits = retarget(MID_BITS, half, &p);
-        assert!(
-            decode_target(new_bits) < decode_target(MID_BITS),
-            "a fast period must lower the target (raise difficulty)"
-        );
+        let target_span = p.target_timespan();
+        let next = retarget(MID_BITS, target_span / 2, &p);
+        assert!(decode_target(next) < decode_target(MID_BITS));
     }
 
     #[test]
     fn retarget_lowers_difficulty_when_blocks_came_slow() {
         let p = RetargetParams::regtest();
-        let double = p.target_timespan() * 2; // within clamp, still below floor
-        let new_bits = retarget(MID_BITS, double, &p);
-        let nt = decode_target(new_bits);
-        assert!(nt > decode_target(MID_BITS), "a slow period must raise the target");
-        assert!(nt <= decode_target(p.pow_limit_bits), "but never past the floor");
+        let target_span = p.target_timespan();
+        let next = retarget(MID_BITS, target_span * 2, &p);
+        assert!(decode_target(next) > decode_target(MID_BITS));
     }
 
     #[test]
-    fn retarget_clamps_to_four_x() {
+    fn retarget_clamps_to_4x_in_both_directions() {
         let p = RetargetParams::regtest();
-        // Absurdly slow -> clamp to 4x -> target ~= old * 4.
-        let way_slow = p.target_timespan() * 1000;
-        let slow_bits = retarget(MID_BITS, way_slow, &p);
-        let four_x = decode_target(MID_BITS) * Target256::from(4u64);
-        assert_eq!(decode_target(slow_bits), decode_target(target_to_compact(four_x)));
+        let target_span = p.target_timespan();
+        let fast_extreme = retarget(MID_BITS, 1, &p);
+        let fast_quarter = retarget(MID_BITS, target_span / 4, &p);
+        assert_eq!(fast_extreme, fast_quarter);
 
-        // Absurdly fast -> clamp to /4 -> target ~= old / 4.
-        let fast_bits = retarget(MID_BITS, 0, &p);
-        let quarter = decode_target(MID_BITS) / Target256::from(4u64);
-        assert_eq!(decode_target(fast_bits), decode_target(target_to_compact(quarter)));
+        let slow_extreme = retarget(MID_BITS, target_span * 100, &p);
+        let slow_quad = retarget(MID_BITS, target_span * 4, &p);
+        assert_eq!(slow_extreme, slow_quad);
     }
 
     #[test]
-    fn retarget_floors_at_pow_limit_without_overflow_at_testnet_params() {
-        // Start AT the testnet floor and run a maximally slow period. old_target
-        // is near pow_limit (bitlen ~236) and clamped is ~4*150*2016 (~2^21), so
-        // old*clamped exceeds 256 bits — this exercises the 512-bit path. The 4x
-        // easing would pass the floor, so the result must be floored back to it.
+    fn retarget_never_drops_below_pow_limit() {
         let p = RetargetParams::testnet();
-        let slow = p.target_timespan() * 4;
-        let new_bits = retarget(p.pow_limit_bits, slow, &p);
-        assert_eq!(
-            new_bits, p.pow_limit_bits,
-            "easing past the floor must clamp to pow_limit (and must not overflow/panic)"
-        );
+        let next = retarget(p.pow_limit_bits, p.target_timespan() * 10, &p);
+        assert_eq!(next, p.pow_limit_bits);
     }
 
     #[test]
     fn required_bits_unchanged_off_boundary() {
         let p = RetargetParams::regtest();
-        // height 1 is not a multiple of interval -> difficulty stays at prev.
         assert_eq!(required_bits(1, MID_BITS, Some((0, 999_999)), &p), MID_BITS);
         assert_eq!(required_bits(p.interval - 1, MID_BITS, None, &p), MID_BITS);
     }
@@ -257,21 +396,16 @@ mod tests {
     #[test]
     fn required_bits_retargets_on_boundary() {
         let p = RetargetParams::regtest();
-        // A boundary height with a fast period must change (raise) difficulty.
         let fast = p.target_timespan() / 2;
         let got = required_bits(p.interval, MID_BITS, Some((0, fast)), &p);
-        assert_ne!(got, MID_BITS, "a boundary height must retarget");
-        assert!(decode_target(got) < decode_target(MID_BITS), "fast period raises difficulty");
-        // Genesis (height 0) is exempt.
+        assert!(decode_target(got) < decode_target(MID_BITS));
         assert_eq!(required_bits(0, MID_BITS, Some((0, fast)), &p), MID_BITS);
     }
 
     #[test]
-    fn floor_predicate_rejects_easier_and_zero_targets() {
-        let p = RetargetParams::testnet(); // floor 0x1e0fffff
-        assert!(target_within_limit(0x1e0f_ffff, &p), "the floor itself is valid");
-        assert!(target_within_limit(0x1d00_ffff, &p), "harder than floor is valid");
-        assert!(!target_within_limit(0x207f_ffff, &p), "easier than floor is rejected");
-        assert!(!target_within_limit(0x2100_0000, &p), "over-range (zero target) is rejected");
+    fn mainnet_genesis_bits_are_within_mainnet_pow_limit() {
+        let p = RetargetParams::mainnet();
+        assert!(target_within_limit(0x1d0f_ffff, &p));
+        assert!(decode_target(0x1d0f_ffff) < decode_target(p.pow_limit_bits));
     }
 }

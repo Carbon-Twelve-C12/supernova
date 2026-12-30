@@ -23,15 +23,24 @@
 
 use supernova_core::types::{Block, BlockHeader, Transaction, TransactionInput, TransactionOutput};
 
+/// Default pre-published binary window between locking Block 0 and opening Block 1 mining (72 hours).
+pub const MAINNET_ACTIVATION_DELAY_SECS: u64 = 72 * 3600;
+
 /// Mainnet Genesis Block Constants (immutable once locked at launch ceremony)
 ///
 /// Pre-ceremony sentinels (`NONCE = 0`, `HASH = [0u8; 32]`) intentionally fail
 /// closed in [`create_mainnet_genesis_block`] until the mainnet launch ceremony
-/// locks the real timestamp, headline message, nonce, merkle root, and hash.
+/// locks the real timestamp, activation timestamp, headline message, nonce,
+/// merkle root, and hash.
 pub const MAINNET_GENESIS_TIMESTAMP: u64 = 0;
-pub const MAINNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1e0fffff; // Matches RetargetParams::mainnet().pow_limit_bits
+/// Consensus floor for Block 1's timestamp (`MAINNET_GENESIS_TIMESTAMP + 72h`).
+/// Allows signed `v1.0.0` binaries and Block 0 to be published 72 hours before
+/// mining opens so independent miners start simultaneously (ADR-0012).
+pub const MAINNET_MINING_ACTIVATION_TIMESTAMP: u64 = 0;
+/// Starting mainnet difficulty (~268M SHA3-512 hashes/block; harder than `0x1d7fffff` floor).
+pub const MAINNET_GENESIS_DIFFICULTY_BITS: u32 = 0x1d0fffff;
 pub const MAINNET_GENESIS_VERSION: u32 = 1;
-pub const MAINNET_GENESIS_REWARD: u64 = 50_000_000_00; // 50 SNV in base units (unspendable genesis output)
+pub const MAINNET_GENESIS_REWARD: u64 = 0; // Unspendable 0 SNV genesis output (0% premine)
 pub const MAINNET_GENESIS_COINBASE_MESSAGE: &[u8] =
     b"Supernova Mainnet Fair Launch - Pending Genesis Ceremony";
 pub const MAINNET_GENESIS_NONCE: u32 = 0;
@@ -41,6 +50,10 @@ pub const MAINNET_GENESIS_HASH: [u8; 32] = [0u8; 32];
 /// Returns `true` once the mainnet genesis ceremony constants have been locked.
 pub fn is_mainnet_genesis_configured() -> bool {
     MAINNET_GENESIS_TIMESTAMP != 0
+        && MAINNET_MINING_ACTIVATION_TIMESTAMP != 0
+        && MAINNET_MINING_ACTIVATION_TIMESTAMP
+            .checked_sub(MAINNET_GENESIS_TIMESTAMP)
+            .is_some()
         && MAINNET_GENESIS_NONCE != 0
         && MAINNET_GENESIS_MERKLE_ROOT != [0u8; 32]
         && MAINNET_GENESIS_HASH != [0u8; 32]
@@ -58,7 +71,10 @@ pub fn mine_genesis_block(
     reward: u64,
 ) -> Result<(Block, u32, [u8; 32], [u8; 32]), String> {
     let coinbase_input = TransactionInput::new_coinbase(coinbase_message.to_vec());
-    let genesis_output = TransactionOutput::new(reward, vec![]);
+    // 0-value genesis output uses canonical unspendable OP_RETURN (`0x6a`) so it satisfies
+    // `Transaction::validate_basic()`; non-zero legacy testnet genesis keeps empty script.
+    let genesis_script = if reward == 0 { vec![0x6a] } else { vec![] };
+    let genesis_output = TransactionOutput::new(reward, genesis_script);
     let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
 
     let placeholder_header = BlockHeader::new(
@@ -111,7 +127,8 @@ pub fn create_mainnet_genesis_block() -> Result<Block, String> {
     }
 
     let coinbase_input = TransactionInput::new_coinbase(MAINNET_GENESIS_COINBASE_MESSAGE.to_vec());
-    let genesis_output = TransactionOutput::new(MAINNET_GENESIS_REWARD, vec![]);
+    let genesis_script = if MAINNET_GENESIS_REWARD == 0 { vec![0x6a] } else { vec![] };
+    let genesis_output = TransactionOutput::new(MAINNET_GENESIS_REWARD, genesis_script);
     let coinbase_tx = Transaction::new(2, vec![coinbase_input], vec![genesis_output], 0);
 
     let genesis_header = BlockHeader::new(
@@ -437,7 +454,8 @@ mod tests {
         assert_eq!(block.header.prev_block_hash, [0u8; 32]);
         assert_eq!(block.transactions().len(), 1);
         assert!(block.transactions()[0].is_coinbase());
-        assert!(block.transactions()[0].outputs()[0].pub_key_script.is_empty());
+        assert_eq!(block.transactions()[0].outputs()[0].pub_key_script, vec![0x6a]);
+        assert_eq!(block.transactions()[0].outputs()[0].value(), 0);
     }
 }
 

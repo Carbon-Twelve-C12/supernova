@@ -15,8 +15,9 @@
 #   ./scripts/genesis-ceremony.sh --fetch-btc-anchor
 #
 # Optional flags:
-#   --bits 0x1e0fffff     Override initial mainnet genesis difficulty bits
-#   --headline "..."      Append an optional same-day public news headline
+#   --bits 0x1d0fffff          Override initial mainnet genesis difficulty bits
+#   --activation-delay-hours N Hours between Block 0 lock and Block 1 activation (default: 72)
+#   --headline "..."           Append an optional same-day public news headline
 #   --skip-specs          Skip local everystate check (e.g. on Linux build hosts)
 #   --docker              Run cargo inside cached supernova-dev:rust1.90 Docker image
 
@@ -25,7 +26,8 @@ set -euo pipefail
 BTC_HEIGHT=""
 BTC_HASH=""
 TIMESTAMP=""
-BITS="0x1e0fffff"
+BITS="0x1d0fffff"
+ACTIVATION_DELAY_HOURS="72"
 HEADLINE=""
 FETCH_BTC=0
 SKIP_SPECS=0
@@ -47,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bits)
       BITS="${2:?Missing value for --bits}"
+      shift 2
+      ;;
+    --activation-delay-hours)
+      ACTIVATION_DELAY_HOURS="${2:?Missing value for --activation-delay-hours}"
       shift 2
       ;;
     --headline)
@@ -157,12 +163,14 @@ if [[ "$USE_DOCKER" -eq 1 ]]; then
     cargo run --release --package supernova-node --bin mine_genesis -- \
       --network mainnet \
       --timestamp "$TIMESTAMP" \
+      --activation-delay-hours "$ACTIVATION_DELAY_HOURS" \
       --bits "$BITS" \
       --message "$MESSAGE"
 else
   cargo run --release --package supernova-node --bin mine_genesis -- \
     --network mainnet \
     --timestamp "$TIMESTAMP" \
+    --activation-delay-hours "$ACTIVATION_DELAY_HOURS" \
     --bits "$BITS" \
     --message "$MESSAGE"
 fi

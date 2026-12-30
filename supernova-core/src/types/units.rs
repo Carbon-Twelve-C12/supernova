@@ -32,28 +32,32 @@ pub const ATTONOVAS_PER_NOVA: u128 = 1_000_000_000_000_000_000; // 10^18
 /// 1 NOVA = 10^8 novas (following Bitcoin's model: 1 BTC = 10^8 satoshis)
 pub const NOVAS_PER_NOVA: u64 = 100_000_000; // 10^8
 
-/// Authoritative block subsidy, in the smallest on-chain unit (nova units,
-/// 10^-8 NOVA). This is the single source of truth for the consensus coinbase
-/// cap (audit Critical #3): a block's coinbase output may not exceed
-/// `block_subsidy(height) + total transaction fees`.
+/// Canonical initial block subsidy (`50 SNV` in base units).
+pub const INITIAL_BLOCK_REWARD: u64 = 50 * NOVAS_PER_NOVA;
+
+/// Blocks per halving epoch (~2.0 years at 150 s target block time).
+pub const HALVING_INTERVAL: u64 = 420_000;
+
+/// Authoritative block subsidy, in the smallest on-chain unit (base units,
+/// 10^-8 SNV). This is the single source of truth for the consensus coinbase
+/// cap: a block's coinbase output may not exceed `block_subsidy(height) + fees`.
 ///
-/// Initial subsidy = 50 NOVA; halves every 420,000 blocks; reaches 0 after 64
-/// halvings. Total issuance converges to 42,000,000 NOVA (50 x 420,000 x 2),
-/// the canonical NOVA supply. The 420,000-block interval and 50-NOVA (5e9
-/// nova-unit) start match the schedule the node's own coinbase builder emits
-/// (`node/src/mining/coinbase.rs`), so honest blocks satisfy this cap exactly.
+/// - Height `0` (genesis): `0 SNV` (unspendable `OP_RETURN` genesis output; 0% premine).
+/// - Heights `>= 1`: `50 SNV` initial subsidy halving every `420,000` blocks
+///   (`50 SNV >> (height / 420_000)`), reaching `0` after 64 halvings.
 ///
-/// This is the authoritative consensus value; every other subsidy implementation
-/// in the codebase is reconciled onto this same 50-NOVA / 420,000-block curve.
+/// Total supply is strictly bounded by the `42,000,000 SNV` hard cap. Zero
+/// floating point arithmetic is used.
 pub fn block_subsidy(height: u64) -> u64 {
-    const HALVING_INTERVAL: u64 = 420_000;
     const MAX_HALVINGS: u64 = 64;
+    if height == 0 {
+        return 0;
+    }
     let halvings = height / HALVING_INTERVAL;
     if halvings >= MAX_HALVINGS {
         return 0;
     }
-    // 50 * 10^8 = 5_000_000_000 fits comfortably in u64; `>>` cannot overflow.
-    (50u64 * NOVAS_PER_NOVA) >> halvings
+    INITIAL_BLOCK_REWARD >> halvings
 }
 
 /// Currency units for Supernova

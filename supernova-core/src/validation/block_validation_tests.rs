@@ -18,10 +18,10 @@ mod tests {
     /// `outputs[0]` is the miner reward; when `TREASURY_ALLOCATION_PERCENT > 0`,
     /// `outputs[1]` carries the treasury P2WSH output (under fair-launch 0% tax,
     /// 100% of the reward goes to the miner in a single output).
-    fn coinbase_outputs_with_treasury() -> Vec<TransactionOutput> {
-        const TOTAL: u64 = 5_000_000_000; // matches `Transaction::new_coinbase`
-        let treasury = TOTAL * TREASURY_ALLOCATION_PERCENT / 100;
-        let miner = TOTAL - treasury;
+    fn coinbase_outputs_with_treasury(height: u64) -> Vec<TransactionOutput> {
+        let total: u64 = crate::types::block_subsidy(height);
+        let treasury = total * TREASURY_ALLOCATION_PERCENT / 100;
+        let miner = total - treasury;
         let mut outputs = vec![TransactionOutput::new(
             miner,
             vec![0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac],
@@ -37,19 +37,19 @@ mod tests {
 
     /// Build a coinbase transaction whose outputs satisfy the consensus
     /// treasury rule for the regtest network used by `create_test_context`.
-    fn make_test_coinbase() -> Transaction {
+    fn make_test_coinbase(height: u64) -> Transaction {
         let mut tx = Transaction::new_coinbase();
         // Replace the default single-output coinbase with one that pays
         // both miner and treasury so block validation doesn't trip on
         // `InvalidTreasuryOutput`.
         let inputs: Vec<TransactionInput> = tx.inputs().to_vec();
-        tx = Transaction::new(tx.version(), inputs, coinbase_outputs_with_treasury(), 0);
+        tx = Transaction::new(tx.version(), inputs, coinbase_outputs_with_treasury(height), 0);
         tx
     }
 
     /// Create a test block with specified parameters
     fn create_test_block(height: u64, prev_hash: [u8; 32], timestamp: u64, version: u32) -> Block {
-        let coinbase = make_test_coinbase();
+        let coinbase = make_test_coinbase(height);
 
         let mut header = BlockHeader::new(
             version, prev_hash, [0; 32], // Merkle root will be calculated

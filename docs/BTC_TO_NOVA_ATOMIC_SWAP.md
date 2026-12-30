@@ -1,5 +1,7 @@
 # Trustless 1-Click Bitcoin-to-Supernova (`BTC → SNV`) Migration Protocol
 
+> **Release Scope Notice (`v1.1+` Roadmap):** This document describes a **post-genesis (`v1.1+` / `v4` soft fork) design** backed by library prototypes in `supernova-core/src/atomic_swap/`. Native L1 SHA-256 HTLC spend opcodes and the Liquidity Router are **not active in Mainnet `v1.0`** (`v1.0` supports `v0`–`v3` signature and recovery-vault outputs only).
+
 > **Design Principle:** Existing Bitcoin holders must be able to move value from Bitcoin L1 into post-quantum Supernova addresses (**ML-DSA-65**, **ML-DSA-87**, or **`v2` SLH-DSA-SHAKE-256s Hash-Only Cold Vaults**) in a single wallet flow—with **zero custodians, zero centralized exchanges, zero multisig bridge risk, and zero dilution of Supernova's 42,000,000 SNV fair-launch PoW hard cap**.
 
 ---

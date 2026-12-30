@@ -397,7 +397,7 @@ export SUPERNOVA_API_KEY=<your-node-api-key>
 
 ### Pool Mining (Stratum V2)
 
-Dedicated Stratum V2 pool software (`supernova-pool` + `--pool` worker mode) is scheduled for **`v1.0.1`** immediately following the January 3, 2027 fair-launch genesis so launch-day mining remains open and permissionless via solo nodes.
+Dedicated Stratum pool software (`supernova-pool` + `--pool` worker mode) is under active testing alongside solo `getblocktemplate` mining ahead of Mainnet Genesis so launch-day mining is open and permissionless for both solo and pool miners.
 
 ### Environmental Reporting
 

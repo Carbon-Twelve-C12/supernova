@@ -170,6 +170,11 @@ impl Node {
         // Consensus parameters of the configured network, including the network that
         // signatures commit to.
         let chain_params = match NetworkProfile::from_chain_id(&config.node.chain_id) {
+            Some(NetworkProfile::Mainnet) => ChainParams {
+                mining_activation_timestamp:
+                    crate::blockchain::genesis::MAINNET_MINING_ACTIVATION_TIMESTAMP,
+                ..ChainParams::mainnet()
+            },
             Some(network) => ChainParams::for_network(network),
             // A private chain: testnet rules, but its signatures must not be valid on a
             // public network.
@@ -1911,10 +1916,15 @@ mod p0_ibd_tests {
             } else {
                 height.to_le_bytes().to_vec()
             };
+            let cb_reward = if height == 0 {
+                supernova_core::types::block_subsidy(1)
+            } else {
+                supernova_core::types::block_subsidy(height)
+            };
             let cb = Transaction::new(
                 2,
                 vec![TransactionInput::new_coinbase(cb_script)],
-                vec![TransactionOutput::new(5_000_000_000, vec![0x11; 34])],
+                vec![TransactionOutput::new(cb_reward, vec![0x11; 34])],
                 0,
             );
             let mut b = Block::new(BlockHeader::new(1, prev, [0u8; 32], ts, bits, 0), vec![cb]);
@@ -2275,7 +2285,12 @@ pub(crate) mod mempool_chain_regressions {
         let mut cb_script = supernova_core::types::coinbase::encode_height(height);
         cb_script.extend_from_slice(&tag.to_le_bytes());
         let mut input = TransactionInput::new_coinbase(cb_script);
-        let mut outputs = vec![TransactionOutput::new(5_000_000_000, vec![0x11; 34])];
+        let cb_reward = if height == 0 {
+            supernova_core::types::block_subsidy(1)
+        } else {
+            supernova_core::types::block_subsidy(height)
+        };
+        let mut outputs = vec![TransactionOutput::new(cb_reward, vec![0x11; 34])];
         if !txs.is_empty() {
             input.set_witness(vec![vec![0u8; 32]]);
             let bare = Transaction::new(2, vec![input.clone()], outputs.clone(), 0);
@@ -2445,7 +2460,7 @@ pub(crate) mod mempool_chain_regressions {
             .unwrap()
             .as_secs();
         // Not the regtest floor, so the strict mainnet/testnet time rules apply.
-        let params = RetargetParams { target_block_time: 30, interval: 2, pow_limit_bits: 0x207f_fffe };
+        let params = RetargetParams { target_block_time: 30, interval: 2, pow_limit_bits: 0x207f_fffe, lwma_window: 0 };
         let at = |prev, height, time| {
             let mut block = mine(prev, height, time, height, vec![]);
             block.header = BlockHeader::new_with_height(

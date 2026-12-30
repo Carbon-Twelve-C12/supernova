@@ -12,9 +12,10 @@
 //! ```
 
 use node::blockchain::genesis::{
-    mine_genesis_block, MAINNET_GENESIS_DIFFICULTY_BITS, MAINNET_GENESIS_REWARD,
-    MAINNET_GENESIS_VERSION, TESTNET_GENESIS_COINBASE_MESSAGE, TESTNET_GENESIS_DIFFICULTY_BITS,
-    TESTNET_GENESIS_REWARD, TESTNET_GENESIS_TIMESTAMP, TESTNET_GENESIS_VERSION,
+    mine_genesis_block, MAINNET_ACTIVATION_DELAY_SECS, MAINNET_GENESIS_DIFFICULTY_BITS,
+    MAINNET_GENESIS_REWARD, MAINNET_GENESIS_VERSION, TESTNET_GENESIS_COINBASE_MESSAGE,
+    TESTNET_GENESIS_DIFFICULTY_BITS, TESTNET_GENESIS_REWARD, TESTNET_GENESIS_TIMESTAMP,
+    TESTNET_GENESIS_VERSION,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,7 @@ fn main() {
 
     let mut network = String::from("testnet");
     let mut timestamp_override: Option<u64> = None;
+    let mut activation_delay_override: Option<u64> = None;
     let mut bits_override: Option<u32> = None;
     let mut message_override: Option<String> = None;
 
@@ -73,6 +75,22 @@ fn main() {
                     Ok(ts) => timestamp_override = Some(ts),
                     Err(e) => {
                         eprintln!("Error: invalid --timestamp '{}': {}", raw, e);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--activation-delay-hours" => {
+                let raw = match args.next() {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("Error: --activation-delay-hours requires an integer hour count");
+                        std::process::exit(2);
+                    }
+                };
+                match raw.parse::<u64>() {
+                    Ok(h) => activation_delay_override = Some(h.saturating_mul(3600)),
+                    Err(e) => {
+                        eprintln!("Error: invalid --activation-delay-hours '{}': {}", raw, e);
                         std::process::exit(2);
                     }
                 }
@@ -166,6 +184,15 @@ fn main() {
         Ok((_block, nonce, merkle_root, hash)) => {
             println!("✓ Genesis block mined and validated!\n");
             println!("pub const {}_GENESIS_TIMESTAMP: u64 = {};", prefix, timestamp);
+            if prefix == "MAINNET" {
+                let delay = activation_delay_override.unwrap_or(MAINNET_ACTIVATION_DELAY_SECS);
+                let activation_ts = timestamp.saturating_add(delay);
+                println!(
+                    "pub const MAINNET_MINING_ACTIVATION_TIMESTAMP: u64 = {}; // +{}h pre-published binary window",
+                    activation_ts,
+                    delay / 3600
+                );
+            }
             println!(
                 "pub const {}_GENESIS_DIFFICULTY_BITS: u32 = 0x{:08x};",
                 prefix, difficulty_bits

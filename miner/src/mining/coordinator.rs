@@ -408,7 +408,7 @@ mod tests {
         // Clone miner for the spawned task
         let mining_miner = miner.clone();
         let mining_handle = tokio::spawn(async move {
-            mining_miner.start_mining(1, [0u8; 32], 0).await.unwrap();
+            mining_miner.start_mining(1, [0u8; 32], 1).await.unwrap();
         });
 
         tokio::select! {

@@ -20,10 +20,14 @@ const TESTNET_MINIMUM_CHAIN_WORK: u128 = 0;
 pub struct ChainParams {
     /// Network that every signature commits to.
     pub network: NetworkProfile,
-    /// Block interval, retarget period and easiest permitted difficulty.
+    /// Block interval, LWMA window, and easiest permitted difficulty.
     pub retarget: RetargetParams,
     /// Least total work of a chain worth downloading during the initial sync.
     pub minimum_chain_work: Work,
+    /// ADR-0012 fair-launch activation floor for Block 1 (`0` = no extra delay).
+    /// When non-zero, Block 1 MUST have `header.timestamp >= mining_activation_timestamp`,
+    /// allowing signed binaries and Block 0 to be distributed 72 hours before mining opens.
+    pub mining_activation_timestamp: u64,
 }
 
 impl ChainParams {
@@ -32,6 +36,7 @@ impl ChainParams {
             network: NetworkProfile::Mainnet,
             retarget: RetargetParams::mainnet(),
             minimum_chain_work: Work::from(MAINNET_MINIMUM_CHAIN_WORK),
+            mining_activation_timestamp: 0,
         }
     }
 
@@ -40,6 +45,7 @@ impl ChainParams {
             network: NetworkProfile::Testnet,
             retarget: RetargetParams::testnet(),
             minimum_chain_work: Work::from(TESTNET_MINIMUM_CHAIN_WORK),
+            mining_activation_timestamp: 0,
         }
     }
 
@@ -48,6 +54,7 @@ impl ChainParams {
             network: NetworkProfile::Regtest,
             retarget: RetargetParams::regtest(),
             minimum_chain_work: Work::zero(),
+            mining_activation_timestamp: 0,
         }
     }
 

@@ -20,14 +20,11 @@ pub enum CoinbaseError {
     TreasuryError(String),
 }
 
-/// Block reward schedule for Supernova
-/// Similar to Bitcoin's halving schedule
-const INITIAL_BLOCK_REWARD: u64 = 50_00000000; // 50 NOVA (in attonovas)
-const HALVING_INTERVAL: u64 = 420_000; // Blocks between halvings (50 NOVA start -> 42M total)
-
-/// Mandatory coinbase treasury allocation percentage.
-/// Fair-launch policy: 0% mandatory protocol tax (100% of block rewards go to miners).
-const TREASURY_PERCENTAGE: f64 = 0.0;
+/// Calculate block reward using the single authoritative consensus schedule
+/// (`supernova_core::types::block_subsidy`, ADR-0012 slow-start + halving).
+fn calculate_block_reward(block_height: u64) -> u64 {
+    supernova_core::types::block_subsidy(block_height)
+}
 
 /// Build coinbase transaction for a new block
 ///
@@ -52,8 +49,8 @@ pub fn build_coinbase_transaction(
     let total_reward = base_reward.checked_add(total_fees)
         .ok_or(CoinbaseError::InvalidReward(base_reward))?;
     
-    // Calculate treasury allocation
-    let treasury_amount = (total_reward as f64 * TREASURY_PERCENTAGE) as u64;
+    // Fair-launch 0% mandatory coinbase tax: 100% of block reward + fees go to miner.
+    let treasury_amount = 0u64;
     let miner_amount = total_reward.saturating_sub(treasury_amount);
     
     // Create coinbase input with BIP-34 block height and BIP-141 32-byte witness nonce
@@ -92,19 +89,6 @@ pub fn build_coinbase_transaction(
     );
     
     Ok(transaction)
-}
-
-/// Calculate block reward based on height (with halving)
-fn calculate_block_reward(block_height: u64) -> u64 {
-    let halvings = block_height / HALVING_INTERVAL;
-    
-    // Maximum 64 halvings (after which reward is 0)
-    if halvings >= 64 {
-        return 0;
-    }
-    
-    // Right shift is equivalent to dividing by 2^halvings
-    INITIAL_BLOCK_REWARD >> halvings
 }
 
 /// Create coinbase script with canonical BIP-34 block height and network tag.
@@ -189,8 +173,9 @@ mod tests {
 
     #[test]
     fn test_initial_block_reward() {
-        let reward = calculate_block_reward(0);
-        assert_eq!(reward, 50_00000000); // 50 NOVA
+        assert_eq!(calculate_block_reward(0), 0); // Unspendable genesis
+        assert_eq!(calculate_block_reward(1), 50_00000000); // 50 SNV from Block 1
+        assert_eq!(calculate_block_reward(419_999), 50_00000000);
     }
     
     #[test]
@@ -240,7 +225,7 @@ mod tests {
 
         // Fair-launch 0% mandatory coinbase tax: 100% of block reward + fees go to miner.
         assert_eq!(coinbase.outputs().len(), 1);
-        let total = 50_00000000 + 1_00000000; // 51 NOVA total
+        let total = calculate_block_reward(100) + 1_00000000;
         assert_eq!(coinbase.outputs()[0].value(), total);
     }
     

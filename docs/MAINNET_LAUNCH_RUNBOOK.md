@@ -1,6 +1,6 @@
 # Supernova Mainnet Launch Runbook (`v1.0.0`)
 
-This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation allocation, 0% mandatory coinbase tax, `42,000,000 SNV` cap, `50 SNV` initial subsidy, `420,000`-block halving) across all three repositories:
+This runbook captures the end-to-end operational sequence for launching **Supernova Mainnet** as a **fair, decentralized Proof-of-Work network** (0% premine, 0% VC/foundation/team allocation, 0% mandatory coinbase tax, `42,000,000 SNV` hard cap, `50 SNV` initial subsidy halving every `420,000` blocks, ADR-0012 per-block LWMA-1 difficulty, and `72`-hour pre-published binary activation window) across all three repositories:
 
 1. `supernova` (Rust L1 node, miner, wallet, CLI)
 2. `supernova-indexer` (PostgreSQL + Express network indexer)
@@ -26,33 +26,27 @@ Confirm every gate passes before locking the mainnet genesis block:
 
 ---
 
-## Phase 2: Fair-Launch Mainnet Genesis Ceremony
+## Phase 2: Fair-Launch Mainnet Genesis Ceremony (T-72 Hours Before Block 1 Activation)
 
-Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until the genesis constants are locked. Perform this step on launch day so the coinbase headline proves no pre-mining occurred:
+Mainnet nodes intentionally fail closed (`create_mainnet_genesis_block()`) until the genesis constants are locked. Perform this step **72 hours before Block 1 opens** (`ADR-0012`) so signed binaries and the Bitcoin-anchored Block 0 hash are distributed in advance and no miner gets a build head start:
 
-1. Choose a verifiable day-of public news headline and launch UNIX timestamp (`date -u +%s`).
-2. Run the ceremony miner:
-   ```bash
-   cargo run --release --package supernova-node --bin mine_genesis -- \
-     --network mainnet \
-     --timestamp <UNIX_LAUNCH_TIMESTAMP> \
-     --message "<YYYY-MM-DD> - <PUBLIC_HEADLINE>"
-   ```
-3. Paste the printed constants into `node/src/blockchain/genesis.rs`:
+1. Run `./scripts/genesis-ceremony.sh --fetch-btc-anchor --activation-delay-hours 72 --headline "<PUBLIC_HEADLINE>"` (or pass explicit `--btc-height`, `--btc-hash`, and `--timestamp`).
+2. Paste the printed constants into `node/src/blockchain/genesis.rs`:
    - `MAINNET_GENESIS_TIMESTAMP`
-   - `MAINNET_GENESIS_DIFFICULTY_BITS`
+   - `MAINNET_MINING_ACTIVATION_TIMESTAMP` (`+72h`)
+   - `MAINNET_GENESIS_DIFFICULTY_BITS` (`0x1d0fffff`)
    - `MAINNET_GENESIS_COINBASE_MESSAGE`
    - `MAINNET_GENESIS_NONCE`
    - `MAINNET_GENESIS_MERKLE_ROOT`
    - `MAINNET_GENESIS_HASH`
-4. Verify full workspace test pass (including `test_mainnet_chain_ids_use_hardcoded_mainnet_genesis` and `test_for_network_isolates_mainnet_and_testnet`), and commit. Then create the **signed** tag, with the key that passed the dry run:
+3. Verify full workspace test pass (including `test_mainnet_chain_ids_use_hardcoded_mainnet_genesis`, `validate_block_rejects_block1_before_mining_activation_timestamp`, and `validate_block_enforces_lwma_per_block_difficulty`), and commit. Then create the **signed** tag, with the key that passed the dry run:
    ```bash
    git tag -s v1.0.0 -m "Supernova v1.0.0"
    git tag -v v1.0.0          # must report a good signature
    git push origin v1.0.0
    ```
    Check that GitHub shows the tag as "Verified" and that `release.yml` and `docker-image.yml` pass. If the signature check fails, follow [the table of reasons](RELEASE_PROCESS.md#dry-run).
-5. Publish the signed `v1.0.0` release checksums and `MAINNET_GENESIS_HASH` publicly **before** mining block 1.
+4. Publish the signed `v1.0.0` release checksums, `MAINNET_GENESIS_HASH`, and `MAINNET_MINING_ACTIVATION_TIMESTAMP` publicly **72 hours before** Block 1 mining opens.
 
 ---
 

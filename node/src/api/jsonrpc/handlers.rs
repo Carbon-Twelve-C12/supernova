@@ -3307,7 +3307,10 @@ mod submit_block_security_tests {
         let coinbase = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(cb_script)],
-            vec![TransactionOutput::new(5_000_000_000, vec![0x11; 34])],
+            vec![TransactionOutput::new(
+                supernova_core::types::block_subsidy(next_height),
+                vec![0x11; 34],
+            )],
             0,
         );
         let mut block = Block::new(
@@ -3650,7 +3653,10 @@ mod submit_block_security_tests {
         mutated.transactions[0] = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(b"mutated".to_vec())],
-            vec![TransactionOutput::new(5_000_000_000, vec![0x22; 34])],
+            vec![TransactionOutput::new(
+                supernova_core::types::block_subsidy(1),
+                vec![0x22; 34],
+            )],
             0,
         );
         assert_eq!(mutated.hash(), honest.hash(), "same header, same hash");

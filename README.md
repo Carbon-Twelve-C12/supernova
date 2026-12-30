@@ -9,7 +9,7 @@
   <a href="https://discord.gg/4pyVBSGuk"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2" alt="Discord" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
   <br/>
-  <strong>Live 3-Node EU Public Testnet · Target Mainnet Genesis: January 3, 2027</strong>
+  <strong>Live 3-Node EU Public Testnet · Fair-Launch Mainnet: Q1 2027 (72h Pre-Published Binary Window)</strong>
 </div>
 
 ---
@@ -22,9 +22,10 @@ Supernova (`SNV`) is a fair-launch, open-source Layer-1 Proof-of-Work blockchain
 |---|---|
 | **Ticker** | `SNV` (`tSNV` on testnet) |
 | **Hard Supply Cap** | `42,000,000 SNV` (`1 SNV = 100,000,000` atomic units) |
-| **Initial Block Subsidy** | `50 SNV` per block |
-| **Halving Interval** | Every `420,000` blocks (~2 years at `150s` target block time) |
-| **Difficulty Retarget** | Deterministic 512-bit integer arithmetic every `2,016` blocks (4× clamp, BIP-113 MTP, BIP-54 & BIP-94 time-warp guards) |
+| **Initial Block Subsidy** | `50 SNV` per block from Block 1 (`0 SNV` unspendable genesis output) |
+| **Halving Interval** | Every `420,000` blocks (~2 years at `150s` target block time; `42,000,000 SNV` hard cap) |
+| **Difficulty Adjustment** | Per-block integer **LWMA-1** (`N = 60` blocks, deterministic 512-bit integer arithmetic, BIP-113 MTP, zero floating point) |
+| **Genesis Activation** | Signed `v1.0.0` binaries & Bitcoin-anchored Block 0 published `72 hours` before consensus-enforced Block 1 mining activation |
 | **Coinbase Maturity** | `100` blocks |
 | **Premine / VC / Foundation / Tax** | **0% premine, 0% investor allocation, 0% foundation reserve, 0% mandatory protocol coinbase tax** — 100% of block rewards go directly to miners |
 | **Stewardship** | Open-source, no foundation or corporate entity; consensus rules are enforced strictly by independent full nodes |
@@ -62,7 +63,7 @@ Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protoc
 
 | Component | Release | Scope |
 |---|---|---|
-| **L1 Consensus & SHA3-512 PoW** | `v1.0` | 512-bit integer difficulty retargeting, 256-bit `Work`, `O(1)` persisted chain-work, atomic multi-tree sled reorgs |
+| **L1 Consensus & SHA3-512 PoW** | `v1.0` | Per-block 512-bit integer LWMA-1 difficulty, 72h genesis activation window, 256-bit `Work`, atomic multi-tree sled reorgs |
 | **Post-Quantum Signatures & `v0`–`v3` Vaults** | `v1.0` | Finalized NIST FIPS 204 (ML-DSA-65/87) & FIPS 205 (SLH-DSA-256s), SegWit v2 witnesses, fail-closed `v3` Recovery Vaults with atomic 0-delay RBF sweep |
 | **P2P Networking & Header-First IBD** | `v1.0` | libp2p Noise XX transport with PQ-authenticated peer handshake, multi-batch header/block sync, and per-peer DoS rate limiting |
 | **Wallet, CLI & Solo Mining** | `v1.0` | Deterministic 24-word BIP39 PQ HD `wallet` (Argon2id + AES-256-GCM), multi-address consolidation, Bearer-authenticated `supernova-cli`, native SHA3-512 `supernova-miner` |

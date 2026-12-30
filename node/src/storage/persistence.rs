@@ -552,29 +552,41 @@ impl ChainState {
             return Ok(0);
         };
         let mtp = self.median_time_past(&tip)?;
-        if self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
-            return Ok(mtp);
-        }
         let next_height = self.current_height.saturating_add(1);
+        let activation_floor = if next_height == 1 {
+            self.params.mining_activation_timestamp
+        } else {
+            0
+        };
+        if self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits {
+            return Ok(mtp.max(activation_floor));
+        }
         let interval = self.params.retarget.interval;
-        let is_boundary = interval > 0 && next_height % interval == 0;
+        let is_boundary =
+            self.params.retarget.lwma_window == 0 && interval > 0 && next_height % interval == 0;
         let boundary_min = if is_boundary {
             tip.timestamp().saturating_sub(TIME_WARP_GRACE_SECS)
         } else {
             0
         };
-        let period_end_min = if interval >= 2 && next_height % interval == interval - 1 {
+        let period_end_min = if self.params.retarget.lwma_window == 0
+            && interval >= 2
+            && next_height % interval == interval - 1
+        {
             self.period_start_timestamp(&tip, interval)?
         } else {
             0
         };
-        Ok(mtp.saturating_add(1).max(boundary_min).max(period_end_min))
+        Ok(mtp
+            .saturating_add(1)
+            .max(boundary_min)
+            .max(period_end_min)
+            .max(activation_floor))
     }
 
     /// The required `bits` for the block at `current_height + 1`, derived from the
-    /// tip (its parent) — off a retarget boundary this is the tip's bits; at a
-    /// boundary it is the retargeted value. Shared with `validate_block` via
-    /// `difficulty_retarget::required_bits` so miner and validator cannot diverge.
+    /// tip (its parent). Shared with `validate_block` via `difficulty_retarget` so
+    /// miner and validator cannot diverge.
     fn next_required_bits(&self) -> Result<u32, StorageError> {
         let params = self.params.retarget;
         // No tip yet -> the next block is genesis-level, mined at the floor.
@@ -585,6 +597,14 @@ impl ChainState {
             StorageError::DatabaseError("tip block missing for difficulty target".to_string())
         })?;
         let next_height = self.current_height + 1;
+        if params.lwma_window > 0 {
+            let window = self.lwma_window_headers(&tip, params.lwma_window)?;
+            return Ok(difficulty_retarget::lwma_required_bits(
+                next_height,
+                &window,
+                &params,
+            ));
+        }
         let boundary_timestamps =
             if next_height > 0 && params.interval > 0 && next_height % params.interval == 0 {
                 Some(self.period_boundary_timestamps(&tip, params.interval)?)
@@ -856,23 +876,25 @@ impl ChainState {
             ))
         })?;
 
-        // `block.height()` is the trustworthy derived/stamped height. At a
-        // retarget boundary, sample the period's first/last timestamps along the
-        // block's own ancestry; otherwise difficulty is unchanged from the parent.
+        // `block.height()` is the trustworthy derived/stamped height.
         let height = block.height();
-        let boundary_timestamps =
-            if height > 0 && params.interval > 0 && height % params.interval == 0 {
-                Some(self.period_boundary_timestamps(&parent, params.interval)?)
-            } else {
-                None
-            };
-
-        let required = difficulty_retarget::required_bits(
-            height,
-            parent.header().bits(),
-            boundary_timestamps,
-            &params,
-        );
+        let required = if params.lwma_window > 0 {
+            let window = self.lwma_window_headers(&parent, params.lwma_window)?;
+            difficulty_retarget::lwma_required_bits(height, &window, &params)
+        } else {
+            let boundary_timestamps =
+                if height > 0 && params.interval > 0 && height % params.interval == 0 {
+                    Some(self.period_boundary_timestamps(&parent, params.interval)?)
+                } else {
+                    None
+                };
+            difficulty_retarget::required_bits(
+                height,
+                parent.header().bits(),
+                boundary_timestamps,
+                &params,
+            )
+        };
         if block.header().bits() != required {
             tracing::warn!(
                 "Block {} has bits {:#x} but the chain requires {:#x} at height {}",
@@ -885,6 +907,34 @@ impl ChainState {
         }
 
         Ok(true)
+    }
+
+    /// Gather up to `window + 1` trailing `(timestamp, bits)` pairs ordered
+    /// oldest-to-newest along `parent`'s own ancestry (`prev_block_hash`) for
+    /// per-block LWMA-1 difficulty calculation (ADR-0012).
+    fn lwma_window_headers(
+        &self,
+        parent: &Block,
+        window: u64,
+    ) -> Result<Vec<(u64, u32)>, StorageError> {
+        let needed = (window as usize).saturating_add(1);
+        let mut rev = Vec::with_capacity(needed);
+        let mut cursor = parent.clone();
+        for _ in 0..needed {
+            rev.push((cursor.header().timestamp(), cursor.header().bits()));
+            let prev_hash = *cursor.prev_block_hash();
+            if prev_hash == [0u8; 32] {
+                break;
+            }
+            cursor = self.db.get_block(&prev_hash)?.ok_or_else(|| {
+                StorageError::DatabaseError(format!(
+                    "lwma difficulty: ancestor {} is missing",
+                    hex::encode(&prev_hash[..8])
+                ))
+            })?;
+        }
+        rev.reverse();
+        Ok(rev)
     }
 
     /// Gather the `(first_ts, last_ts)` timestamps of the difficulty period that
@@ -1087,6 +1137,34 @@ impl ChainState {
         let is_regtest =
             self.params.retarget.pow_limit_bits == RetargetParams::regtest().pow_limit_bits;
         if ts_prev_hash != [0u8; 32] {
+            // ADR-0012: Pre-published binary activation gate. When configured,
+            // Block 1 cannot carry a timestamp earlier than `mining_activation_timestamp`,
+            // eliminating any head start during the 72-hour binary distribution window.
+            if block.height() == 1
+                && self.params.mining_activation_timestamp > 0
+                && block.timestamp() < self.params.mining_activation_timestamp
+            {
+                tracing::warn!(
+                    "Block 1 {} timestamp {} precedes mining activation timestamp {}",
+                    hex::encode(&block_hash[..8]),
+                    block.timestamp(),
+                    self.params.mining_activation_timestamp
+                );
+                self.invalid_block_tracker
+                    .mark_invalid(
+                        block_hash,
+                        InvalidationReason::InvalidStructure(
+                            "Block 1 precedes mining activation timestamp".to_string(),
+                        ),
+                        Some(ts_prev_hash),
+                        Some(block.height()),
+                    )
+                    .map_err(|e| {
+                        StorageError::DatabaseError(format!("Failed to mark block invalid: {}", e))
+                    })?;
+                return Ok(false);
+            }
+
             if let Some(ts_parent) = self.db.get_block(&ts_prev_hash)? {
                 let mtp = self.median_time_past(&ts_parent)?;
                 // Strict BIP-113 MTP monotonicity (`timestamp > mtp`) on mainnet/testnet
@@ -1114,10 +1192,9 @@ impl ChainState {
                     return Ok(false);
                 }
 
-                // BIP-94 / Consensus Cleanup time-warp defense: the first block of a
-                // retarget window (`height % interval == 0`) may not backdate more than
-                // 600s behind its immediate parent, neutralizing epoch-boundary time-warp.
+                // BIP-94 / Consensus Cleanup time-warp defense (legacy epoch mode).
                 if !is_regtest
+                    && self.params.retarget.lwma_window == 0
                     && block.height() > 0
                     && self.params.retarget.interval > 0
                     && block.height() % self.params.retarget.interval == 0
@@ -1142,10 +1219,9 @@ impl ChainState {
                     return Ok(false);
                 }
 
-                // BIP-54 second retarget time rule: the last block of a difficulty period
-                // (`height % interval == interval - 1`) may not carry a timestamp earlier
-                // than the first block of that same period.
+                // BIP-54 second retarget time rule (legacy epoch mode).
                 if !is_regtest
+                    && self.params.retarget.lwma_window == 0
                     && self.params.retarget.interval >= 2
                     && block.height() % self.params.retarget.interval
                         == self.params.retarget.interval - 1
@@ -2872,7 +2948,7 @@ mod tests {
                 supernova_core::types::coinbase::encode_height(height),
             )],
             vec![TransactionOutput::new(
-                50 * 100_000_000,
+                block_subsidy(height).max(1),
                 supernova_core::types::witness_program::OutputDescriptor::p2pq_mldsa65(
                     &[0x11u8; 1952],
                 )
@@ -2951,19 +3027,54 @@ mod tests {
         let db = Arc::new(BlockchainDB::new(temp_dir.path())?);
         let chain_state = regtest_chain_state(db)?;
 
-        // new_with_params blocks are at height 0, where block_subsidy == 50 NOVA
-        // == 5_000_000_000 smallest units. (No fees: coinbase-only blocks.)
+        // Height 1 starts at the slow-start floor (1 SNV); height 5,760 reaches 50 SNV.
         let bits = 0x207f_ffff;
-        let exact = Block::new_with_params(1, [0u8; 32], vec![coinbase_paying(5_000_000_000)], bits);
+        let mut exact_h1 = Block::new_with_params(
+            1,
+            [0u8; 32],
+            vec![coinbase_paying(block_subsidy(1))],
+            bits,
+        );
+        exact_h1.header.height = 1;
         assert!(
-            chain_state.check_block_value(&exact)?,
-            "a coinbase paying exactly the subsidy must be accepted"
+            chain_state.check_block_value(&exact_h1)?,
+            "a coinbase paying exactly the slow-start subsidy at height 1 must be accepted"
         );
 
-        let over = Block::new_with_params(1, [0u8; 32], vec![coinbase_paying(5_000_000_001)], bits);
+        let mut over_h1 = Block::new_with_params(
+            1,
+            [0u8; 32],
+            vec![coinbase_paying(block_subsidy(1) + 1)],
+            bits,
+        );
+        over_h1.header.height = 1;
         assert!(
-            !chain_state.check_block_value(&over)?,
-            "a coinbase paying one unit over the subsidy must be rejected (no minting)"
+            !chain_state.check_block_value(&over_h1)?,
+            "a coinbase paying one unit over the slow-start subsidy must be rejected"
+        );
+
+        let mut exact_full = Block::new_with_params(
+            1,
+            [0u8; 32],
+            vec![coinbase_paying(5_000_000_000)],
+            bits,
+        );
+        exact_full.header.height = 5_760;
+        assert!(
+            chain_state.check_block_value(&exact_full)?,
+            "a coinbase paying 50 SNV at height 5,760 must be accepted"
+        );
+
+        let mut over_full = Block::new_with_params(
+            1,
+            [0u8; 32],
+            vec![coinbase_paying(5_000_000_001)],
+            bits,
+        );
+        over_full.header.height = 5_760;
+        assert!(
+            !chain_state.check_block_value(&over_full)?,
+            "a coinbase paying one unit over 50 SNV at height 5,760 must be rejected"
         );
 
         // Genesis / coinbase-less block conserves value trivially.
@@ -3688,7 +3799,8 @@ mod tests {
             script,
             0xffff_ffff,
         );
-        let output = TransactionOutput::new(5_000_000_000, vec![]);
+        let reward = block_subsidy(height).max(1);
+        let output = TransactionOutput::new(reward, vec![]);
         let coinbase = Transaction::new(1, vec![input], vec![output], 0);
         Block::new_with_params(1, prev, vec![coinbase], bits)
     }
@@ -4029,7 +4141,7 @@ mod tests {
         let non_minimal_cb = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(vec![0x02, 0x02, 0x00])],
-            vec![TransactionOutput::new(5_000_000_000, vec![])],
+            vec![TransactionOutput::new(block_subsidy(2), vec![])],
             0,
         );
         let non_minimal = mine(Block::new_with_params(1, a1h, vec![non_minimal_cb], bits));
@@ -4044,7 +4156,7 @@ mod tests {
         let oversized_cb = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(long_script)],
-            vec![TransactionOutput::new(5_000_000_000, vec![])],
+            vec![TransactionOutput::new(block_subsidy(2), vec![])],
             0,
         );
         let oversized = mine(Block::new_with_params(1, a1h, vec![oversized_cb], bits));
@@ -4071,7 +4183,12 @@ mod tests {
         let bits = 0x207f_ffff;
         let (_g, a1h) = seed_base_chain(&db, bits, 310);
         let params = ChainParams {
-            retarget: RetargetParams { target_block_time: 30, interval: 4, pow_limit_bits: bits },
+            retarget: RetargetParams {
+                target_block_time: 30,
+                interval: 4,
+                pow_limit_bits: bits,
+                lwma_window: 0,
+            },
             ..ChainParams::regtest()
         };
         let mut cs = ChainState::with_params(db.clone(), params).unwrap();
@@ -4114,6 +4231,7 @@ mod tests {
                 target_block_time: 30,
                 interval: 4,
                 pow_limit_bits: bits,
+                lwma_window: 0,
             },
             ..ChainParams::regtest()
         };
@@ -4404,7 +4522,7 @@ mod tests {
                 vec![TransactionInput::new_coinbase(
                     supernova_core::types::coinbase::encode_height(height),
                 )],
-                vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
+                vec![TransactionOutput::new(block_subsidy(height), pub_script.clone())],
                 0,
             );
             let blk = mine(height, fork_base_hash, base_ts + height * 30, bits, vec![cb]);
@@ -4448,7 +4566,7 @@ mod tests {
         let cb1a = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(cb1a_script)],
-            vec![TransactionOutput::new(5_200_000_000, pub_script.clone())],
+            vec![TransactionOutput::new(block_subsidy(101) + 200_000_000, pub_script.clone())],
             0,
         );
         let blk1a = mine(101, fork_base_hash, base_ts + 101 * 30, bits_101, vec![cb1a, tx1, tx2]);
@@ -4463,7 +4581,7 @@ mod tests {
         let cb1b = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(cb1b_script)],
-            vec![TransactionOutput::new(5_000_000_000, pub_script.clone())],
+            vec![TransactionOutput::new(block_subsidy(101), pub_script.clone())],
             0,
         );
         let blk1b = mine(101, fork_base_hash, base_ts + 101 * 30 + 5, bits_101, vec![cb1b]);
@@ -4476,7 +4594,7 @@ mod tests {
         let cb2b = Transaction::new(
             2,
             vec![TransactionInput::new_coinbase(cb2b_script)],
-            vec![TransactionOutput::new(5_000_000_000, pub_script)],
+            vec![TransactionOutput::new(block_subsidy(102), pub_script)],
             0,
         );
         let blk2b = mine(102, blk1b_hash, base_ts + 102 * 30 + 5, bits_101, vec![cb2b]);
@@ -4554,5 +4672,111 @@ mod tests {
         db.store_metadata(&crate::storage::reorg::utxo_height_meta_key(&txid, 0), &[]).unwrap();
         assert!(db.get_coinbase_height(&txid).is_err());
         assert!(db.get_utxo_height(&txid, 0).is_err());
+    }
+
+    /// ADR-0012: Block 1 must be rejected if its timestamp precedes `mining_activation_timestamp`,
+    /// and accepted once `timestamp >= mining_activation_timestamp`.
+    #[tokio::test]
+    async fn validate_block_rejects_block1_before_mining_activation_timestamp() {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let bits = 0x207f_ffff;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let genesis_ts = now - 600;
+        let activation_ts = now - 100;
+
+        let mut g = unique_coinbase_block_at([0u8; 32], 0, bits, 701);
+        g.header.set_timestamp(genesis_ts);
+        let g = mine(g);
+
+        let params = ChainParams {
+            mining_activation_timestamp: activation_ts,
+            ..ChainParams::regtest()
+        };
+        let mut cs = ChainState::with_params(db.clone(), params).unwrap();
+        cs.initialize_with_genesis(g.clone()).unwrap();
+
+        assert!(
+            cs.next_block_min_time().unwrap() >= activation_ts,
+            "template min time must advertise the activation timestamp"
+        );
+
+        let mut early = unique_coinbase_block_at(g.hash(), 1, bits, 702);
+        early.header.set_timestamp(activation_ts - 1);
+        let early = mine(early);
+        assert!(
+            cs.process_block(early).await.is_err(),
+            "Block 1 before mining_activation_timestamp must be rejected"
+        );
+
+        let mut on_time = unique_coinbase_block_at(g.hash(), 1, bits, 703);
+        on_time.header.set_timestamp(activation_ts);
+        let on_time = mine(on_time);
+        assert!(
+            cs.process_block(on_time).await.unwrap(),
+            "Block 1 at mining_activation_timestamp must be accepted"
+        );
+    }
+
+    /// ADR-0012: On an LWMA-1 chain, difficulty tightens on Block 2 after a fast Block 1,
+    /// and a Block 2 claiming the stale genesis bits is rejected.
+    #[tokio::test]
+    async fn validate_block_enforces_lwma_per_block_difficulty() {
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let bits = 0x207f_ffff;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let genesis_ts = now - 600;
+
+        let mut g = unique_coinbase_block_at([0u8; 32], 0, bits, 710);
+        g.header.set_timestamp(genesis_ts);
+        let g = mine(g);
+
+        let params = ChainParams {
+            retarget: RetargetParams {
+                target_block_time: 150,
+                interval: 2016,
+                pow_limit_bits: bits,
+                lwma_window: 60,
+            },
+            ..ChainParams::regtest()
+        };
+        let mut cs = ChainState::with_params(db.clone(), params).unwrap();
+        cs.initialize_with_genesis(g.clone()).unwrap();
+
+        // Block 1 uses genesis bits; solve time = 5s (30x faster than 150s target).
+        let mut b1 = unique_coinbase_block_at(g.hash(), 1, bits, 711);
+        b1.header.set_timestamp(genesis_ts + 5);
+        let b1 = mine(b1);
+        assert!(cs.process_block(b1.clone()).await.unwrap());
+
+        // Block 2 MUST require tighter bits than genesis `bits`.
+        let required_b2 = cs.get_difficulty_target();
+        assert_ne!(
+            required_b2, bits,
+            "LWMA-1 must tighten difficulty immediately on Block 2 after a 5s Block 1"
+        );
+
+        let mut stale_b2 = unique_coinbase_block_at(b1.hash(), 2, bits, 712);
+        stale_b2.header.set_timestamp(genesis_ts + 10);
+        let stale_b2 = mine(stale_b2);
+        assert!(
+            cs.process_block(stale_b2).await.is_err(),
+            "Block 2 ignoring LWMA-1 required bits must be rejected"
+        );
+
+        let mut valid_b2 = unique_coinbase_block_at(b1.hash(), 2, required_b2, 713);
+        valid_b2.header.set_timestamp(genesis_ts + 10);
+        let valid_b2 = mine(valid_b2);
+        assert!(
+            cs.process_block(valid_b2).await.unwrap(),
+            "Block 2 matching LWMA-1 required bits must be accepted"
+        );
     }
 }

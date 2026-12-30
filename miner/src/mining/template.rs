@@ -440,8 +440,8 @@ mod tests {
             "Block should have 4 transactions (coinbase + 3 from mempool)"
         );
 
-        // Coinbase output 0 is the miner payout (reward minus treasury allocation)
-        let expected_reward = crate::mining::reward::calculate_base_reward(1);
+        // Coinbase output 0 is the miner payout (consensus slow-start/halving cap minus treasury)
+        let expected_reward = supernova_core::types::block_subsidy(1);
         let expected_treasury =
             expected_reward.saturating_mul(GOVERNANCE_TREASURY_PERCENT) / 100;
         let expected_miner_payout = expected_reward.saturating_sub(expected_treasury);

@@ -202,7 +202,7 @@ mod tests {
         let context = ValidationContext {
             previous_headers: vec![],
             get_utxo: Box::new(|_, _| None),
-            height: 1,
+            height: 5_760,
             current_time: None,
             is_coinbase_mature: None,
         };
@@ -217,23 +217,23 @@ mod tests {
         ));
     }
 
-    /// Test halving schedule validation
+    /// Test halving & slow-start schedule validation (ADR-0012)
     #[test]
     fn test_halving_schedule_validation() {
         let validator = UnifiedBlockValidator::new();
 
-        // Test heights around halving boundaries (canonical 8-decimal NOVAS_PER_NOVA = 10^8)
+        // Test heights across genesis and halving boundaries
         let test_cases = vec![
-            (0, 5_000_000_000),         // Genesis: 50 NOVA
-            (1, 5_000_000_000),         // Block 1: 50 NOVA
-            (419_999, 5_000_000_000),   // Just before first halving: 50 NOVA
-            (420_000, 2_500_000_000),   // First halving: 25 NOVA
-            (420_001, 2_500_000_000),   // Just after first halving: 25 NOVA
-            (839_999, 2_500_000_000),   // Just before second halving: 25 NOVA
-            (840_000, 1_250_000_000),   // Second halving: 12.5 NOVA
-            (1_260_000, 625_000_000),   // Third halving: 6.25 NOVA
-            (1_680_000, 312_500_000),   // Fourth halving: 3.125 NOVA
-            (26_880_000, 0),            // After 64 halvings (64 x 420,000): 0 NOVA
+            (0, 0),                     // Genesis: unspendable 0 SNV
+            (1, 5_000_000_000),         // Block 1: 50 SNV
+            (419_999, 5_000_000_000),   // Just before first halving: 50 SNV
+            (420_000, 2_500_000_000),   // First halving: 25 SNV
+            (420_001, 2_500_000_000),   // Just after first halving: 25 SNV
+            (839_999, 2_500_000_000),   // Just before second halving: 25 SNV
+            (840_000, 1_250_000_000),   // Second halving: 12.5 SNV
+            (1_260_000, 625_000_000),   // Third halving: 6.25 SNV
+            (1_680_000, 312_500_000),   // Fourth halving: 3.125 SNV
+            (26_880_000, 0),            // After 64 halvings (64 x 420,000): 0 SNV
         ];
 
         for (height, expected_subsidy) in test_cases {
@@ -259,11 +259,12 @@ mod tests {
             0,
         );
 
-        // Create coinbase that claims subsidy + fee (50 + 10 = 60 NOVA)
+        // Create coinbase that claims subsidy + fee (1 SNV slow-start + 10 SNV fee = 11 SNV)
+        let subsidy_h1 = crate::types::block_subsidy(1);
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(6_000_000_000, vec![1, 2, 3, 4])], // 60 NOVA
+            vec![TransactionOutput::new(subsidy_h1 + 1_000_000_000, vec![1, 2, 3, 4])],
             0,
         );
 
@@ -353,11 +354,11 @@ mod tests {
             0,
         );
 
-        // Create new coinbase
+        // Create new coinbase within slow-start subsidy at height 50/150
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(5_000_000_000, vec![1, 2, 3, 4])],
+            vec![TransactionOutput::new(crate::types::block_subsidy(50), vec![1, 2, 3, 4])],
             0,
         );
 
@@ -419,11 +420,11 @@ mod tests {
     fn test_full_secure_validation() {
         let mut validator = UnifiedBlockValidator::new();
 
-        // Create a valid block
+        // Create a valid block at height 12 within slow-start subsidy
         let coinbase = Transaction::new(
             1,
             vec![TransactionInput::new_coinbase(vec![1, 2, 3])],
-            vec![TransactionOutput::new(5_000_000_000, vec![1, 2, 3, 4])],
+            vec![TransactionOutput::new(crate::types::block_subsidy(12), vec![1, 2, 3, 4])],
             0,
         );
 

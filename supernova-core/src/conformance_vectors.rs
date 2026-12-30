@@ -76,7 +76,7 @@ pub struct ConformanceVectorSuite {
 impl ConformanceVectorSuite {
     /// Deterministically compute the full canonical conformance vector suite.
     pub fn generate() -> Self {
-        // 1. Monetary emission schedule across halving boundaries
+        // 1. Monetary emission schedule across genesis and halving boundaries
         let heights = [0u64, 1, 419_999, 420_000, 840_000, 1_260_000, 2_100_000];
         let emission_vectors: Vec<EmissionVector> = heights
             .iter()
@@ -213,7 +213,8 @@ mod tests {
         assert_eq!(v1, v2);
         assert_eq!(v1.treasury_allocation_percent, 0);
         assert_eq!(v1.novas_per_nova, 100_000_000);
-        assert_eq!(v1.emission_vectors[0].subsidy_satoshis, 5_000_000_000);
+        assert_eq!(v1.emission_vectors[0].subsidy_satoshis, 0);
+        assert_eq!(v1.emission_vectors[1].subsidy_satoshis, 5_000_000_000);
         assert_eq!(v1.emission_vectors[3].subsidy_satoshis, 2_500_000_000);
         // Anti-aliasing digests MUST differ
         assert_ne!(
