@@ -237,6 +237,113 @@ pub fn extract_htlc_preimages_from_raw_tx(raw_tx: &[u8]) -> Result<Vec<[u8; 32]>
     Ok(preimages)
 }
 
+/// Minimum asymmetric timelock safety margin: `T_btc >= T_snv + 6 hours`.
+pub const MIN_TIMELOCK_SAFETY_MARGIN_SECS: u64 = 6 * 3600;
+/// Default Supernova `v4` HTLC refund timeout (12 hours = 288 blocks at 150s/block).
+pub const DEFAULT_SNV_TIMEOUT_SECS: u64 = 12 * 3600;
+/// Default Bitcoin P2WSH HTLC CLTV refund timeout (24 hours).
+pub const DEFAULT_BTC_TIMEOUT_SECS: u64 = 24 * 3600;
+/// Base units per BTC or SNV (`10^8`).
+pub const SATS_PER_BTC: u64 = 100_000_000;
+
+/// Build the canonical Bitcoin P2WSH HTLC redeem script compatible with Bitcoin Core,
+/// Sparrow, Electrum, Ledger, and Trezor:
+/// `OP_IF OP_SIZE 0x20 OP_EQUALVERIFY OP_SHA256 <hashlock> OP_EQUALVERIFY <maker_pk> OP_CHECKSIG
+///  OP_ELSE <locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <user_pk> OP_CHECKSIG OP_ENDIF`
+pub fn build_bitcoin_p2wsh_htlc_script(
+    hash_lock: &[u8; 32],
+    maker_btc_pubkey: &[u8],
+    user_btc_refund_pubkey: &[u8],
+    btc_refund_timeout: u64,
+) -> Result<(Vec<u8>, [u8; 32]), TransactionError> {
+    use sha2::{Digest, Sha256};
+
+    if maker_btc_pubkey.len() != 33 || user_btc_refund_pubkey.len() != 33 {
+        return Err(TransactionError::ValidationError(
+            "Bitcoin HTLC requires 33-byte compressed secp256k1 public keys".to_string(),
+        ));
+    }
+
+    let mut locktime_bytes = Vec::with_capacity(8);
+    let mut v = btc_refund_timeout;
+    while v > 0 {
+        locktime_bytes.push((v & 0xff) as u8);
+        v >>= 8;
+    }
+    if locktime_bytes.last().is_some_and(|&b| (b & 0x80) != 0) {
+        locktime_bytes.push(0x00);
+    }
+
+    let mut script = Vec::with_capacity(124);
+    script.push(0x63); // OP_IF
+    script.push(0x82); // OP_SIZE
+    script.push(0x01); // PUSH 1 byte
+    script.push(0x20); // 32 bytes (matches Supernova [u8; 32] preimage)
+    script.push(0x88); // OP_EQUALVERIFY
+    script.push(0xa8); // OP_SHA256
+    script.push(0x20); // PUSH 32 bytes
+    script.extend_from_slice(hash_lock);
+    script.push(0x88); // OP_EQUALVERIFY
+    script.push(0x21); // PUSH 33 bytes
+    script.extend_from_slice(maker_btc_pubkey);
+    script.push(0xac); // OP_CHECKSIG
+    script.push(0x67); // OP_ELSE
+    script.push(locktime_bytes.len() as u8);
+    script.extend_from_slice(&locktime_bytes);
+    script.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
+    script.push(0x75); // OP_DROP
+    script.push(0x21); // PUSH 33 bytes
+    script.extend_from_slice(user_btc_refund_pubkey);
+    script.push(0xac); // OP_CHECKSIG
+    script.push(0x68); // OP_ENDIF
+
+    let digest = Sha256::digest(&script);
+    let mut witness_script_hash = [0u8; 32];
+    witness_script_hash.copy_from_slice(&digest);
+    Ok((script, witness_script_hash))
+}
+
+/// Encode a Bitcoin BIP-173 SegWit v0 P2WSH Bech32 address (`bc1q...`, `tb1q...`, or `bcrt1q...`).
+pub fn encode_bitcoin_p2wsh_address(
+    hrp: &str,
+    witness_script_hash: &[u8; 32],
+) -> Result<String, TransactionError> {
+    use bech32::{ToBase32, Variant};
+    let mut data = Vec::with_capacity(53);
+    data.push(
+        bech32::u5::try_from_u8(0)
+            .map_err(|e| TransactionError::ValidationError(e.to_string()))?,
+    );
+    data.extend_from_slice(&witness_script_hash.to_base32());
+    bech32::encode(hrp, data, Variant::Bech32)
+        .map_err(|e| TransactionError::ValidationError(format!("Bitcoin Bech32 encode error: {e}")))
+}
+
+/// Build a Bitcoin P2WSH HTLC deposit address, redeem script, script hash, and BIP-21 payment URI.
+pub fn build_bitcoin_p2wsh_funding_uri(
+    btc_hrp: &str,
+    hash_lock: &[u8; 32],
+    maker_btc_pubkey: &[u8],
+    user_btc_refund_pubkey: &[u8],
+    btc_refund_timeout: u64,
+    btc_amount_sats: u64,
+) -> Result<(String, Vec<u8>, [u8; 32], String), TransactionError> {
+    let (redeem_script, script_hash) = build_bitcoin_p2wsh_htlc_script(
+        hash_lock,
+        maker_btc_pubkey,
+        user_btc_refund_pubkey,
+        btc_refund_timeout,
+    )?;
+    let btc_address = encode_bitcoin_p2wsh_address(btc_hrp, &script_hash)?;
+    let btc_whole = btc_amount_sats / SATS_PER_BTC;
+    let btc_frac = btc_amount_sats % SATS_PER_BTC;
+    let uri = format!(
+        "bitcoin:{}?amount={}.{:08}&label=Supernova%20PQ%20Migration",
+        btc_address, btc_whole, btc_frac
+    );
+    Ok((btc_address, redeem_script, script_hash, uri))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

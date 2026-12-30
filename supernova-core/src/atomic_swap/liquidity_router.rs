@@ -314,8 +314,40 @@ pub struct BtcToNovaMigrationPlan {
     pub nova_refund_timeout: u64,
     /// Destination post-quantum output descriptor (`v0` ML-DSA-65, `v1` ML-DSA-87, or `v2` SLH-DSA Cold Vault).
     pub destination_descriptor: OutputDescriptor,
+    /// Consensus-enforced Supernova `v4` SHA-256 HTLC output descriptor locking the maker's SNV.
+    pub supernova_v4_htlc_descriptor: OutputDescriptor,
+    /// Bech32m-encoded Supernova `v4` SHA-256 HTLC address (`nova1...` / `tnova1...`).
+    pub supernova_v4_htlc_address: String,
+    /// Supernova `v4` HTLC refund delay in blocks (derived from `nova_timeout_secs / 150`, >= 1).
+    pub supernova_v4_refund_delay_blocks: u32,
     /// Pre-built Supernova-side HTLC contract ready for verification once maker funds it.
     pub supernova_htlc: SupernovaHTLC,
+}
+
+/// Format a standard BIP-21 Bitcoin payment URI (`bitcoin:<addr>?amount=<btc>&label=...`)
+/// for a P2WSH HTLC deposit, returning `(btc_address, redeem_script, p2wsh_hash, bip21_uri)`.
+pub fn build_bitcoin_p2wsh_funding_uri(
+    btc_hrp: &str,
+    hash_lock: &[u8; 32],
+    maker_btc_pubkey: &[u8],
+    user_btc_refund_pubkey: &[u8],
+    btc_refund_timeout: u64,
+    btc_amount_sats: u64,
+) -> Result<(String, Vec<u8>, [u8; 32], String), RouterError> {
+    let (redeem_script, script_hash) = build_bitcoin_p2wsh_htlc_script(
+        hash_lock,
+        maker_btc_pubkey,
+        user_btc_refund_pubkey,
+        btc_refund_timeout,
+    )?;
+    let btc_address = encode_bitcoin_p2wsh_address(btc_hrp, &script_hash)?;
+    let btc_whole = btc_amount_sats / SATS_PER_BTC;
+    let btc_frac = btc_amount_sats % SATS_PER_BTC;
+    let uri = format!(
+        "bitcoin:{}?amount={}.{:08}&label=Supernova%20PQ%20Migration",
+        btc_address, btc_whole, btc_frac
+    );
+    Ok((btc_address, redeem_script, script_hash, uri))
 }
 
 /// Build the exact standard Bitcoin P2WSH HTLC redeem script (compatible with every
@@ -447,8 +479,8 @@ impl LiquidityRouter {
     /// 1. Valid ML-DSA maker quote within `min_acceptable_nova` slippage limit.
     /// 2. Strict asymmetric timelock safety (`btc_timeout >= nova_timeout + 6h`).
     /// 3. Shared `SHA-256` hashlock binding Bitcoin `OP_SHA256` and Supernova HTLC.
-    /// 4. Post-quantum destination descriptor (`v0` ML-DSA-65, `v1` ML-DSA-87, or
-    ///    `v2` SLH-DSA-SHAKE-256s Cold Vault).
+    /// Build a complete, cryptographically verified 1-click BTC -> NOVA migration plan
+    /// targeting Supernova Mainnet (`nova1...`).
     #[allow(clippy::too_many_arguments)]
     pub fn build_btc_to_nova_plan(
         &self,
@@ -458,6 +490,41 @@ impl LiquidityRouter {
         user_nova_pubkey: MLDSAPublicKey,
         destination_descriptor: OutputDescriptor,
         btc_hrp: &str,
+        nova_timeout_secs: u64,
+        btc_timeout_secs: u64,
+    ) -> Result<BtcToNovaMigrationPlan, RouterError> {
+        self.build_btc_to_nova_plan_for_network(
+            btc_amount_sats,
+            min_acceptable_nova,
+            user_btc_refund_pubkey,
+            user_nova_pubkey,
+            destination_descriptor,
+            btc_hrp,
+            "nova",
+            nova_timeout_secs,
+            btc_timeout_secs,
+        )
+    }
+
+    /// Build a complete, cryptographically verified 1-click BTC -> SNV migration plan
+    /// for an explicit Supernova HRP (`"nova"`, `"tnova"`, or `"rnova"`).
+    ///
+    /// Enforces:
+    /// 1. Valid ML-DSA maker quote within `min_acceptable_nova` slippage limit.
+    /// 2. Strict asymmetric timelock safety (`btc_timeout >= nova_timeout + 6h`).
+    /// 3. Shared `SHA-256` hashlock binding Bitcoin `OP_SHA256` P2WSH and consensus `v4` HTLC.
+    /// 4. Post-quantum destination descriptor (`v0` ML-DSA-65, `v1` ML-DSA-87, or
+    ///    `v2` SLH-DSA-SHAKE-256s Cold Vault).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_btc_to_nova_plan_for_network(
+        &self,
+        btc_amount_sats: u64,
+        min_acceptable_nova: u64,
+        user_btc_refund_pubkey: &[u8],
+        user_nova_pubkey: MLDSAPublicKey,
+        destination_descriptor: OutputDescriptor,
+        btc_hrp: &str,
+        nova_hrp: &str,
         nova_timeout_secs: u64,
         btc_timeout_secs: u64,
     ) -> Result<BtcToNovaMigrationPlan, RouterError> {
@@ -492,23 +559,32 @@ impl LiquidityRouter {
             .checked_add(btc_timeout_secs)
             .ok_or(RouterError::ArithmeticOverflow)?;
 
-        let (btc_htlc_redeem_script, btc_p2wsh_script_hash) = build_bitcoin_p2wsh_htlc_script(
-            &hash_lock.hash_value,
-            &quote.maker_btc_pubkey,
-            user_btc_refund_pubkey,
-            btc_refund_timeout,
-        )?;
-        let btc_htlc_address = encode_bitcoin_p2wsh_address(btc_hrp, &btc_p2wsh_script_hash)?;
-        let btc_whole = btc_amount_sats / SATS_PER_BTC;
-        let btc_frac = btc_amount_sats % SATS_PER_BTC;
-        let bitcoin_payment_uri = format!(
-            "bitcoin:{}?amount={}.{:08}&label=Supernova%20PQ%20Migration",
-            btc_htlc_address, btc_whole, btc_frac
-        );
+        let (_btc_htlc_address, btc_htlc_redeem_script, btc_p2wsh_script_hash, bitcoin_payment_uri) =
+            build_bitcoin_p2wsh_funding_uri(
+                btc_hrp,
+                &hash_lock.hash_value,
+                &quote.maker_btc_pubkey,
+                user_btc_refund_pubkey,
+                btc_refund_timeout,
+                btc_amount_sats,
+            )?;
 
         let dest_addr = destination_descriptor
-            .to_bech32m("nova")
+            .to_bech32m(nova_hrp)
             .map_err(|e| RouterError::InvalidQuote(e.to_string()))?;
+
+        let refund_delay_blocks = u32::try_from((nova_timeout_secs / 150).max(1))
+            .map_err(|_| RouterError::ArithmeticOverflow)?;
+        let supernova_v4_htlc_descriptor = OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            refund_delay_blocks,
+            hash_lock.hash_value,
+            &user_nova_pubkey.bytes,
+            &quote.maker_nova_pubkey.bytes,
+        )
+        .map_err(|e| RouterError::HtlcError(e.to_string()))?;
+        let supernova_v4_htlc_address = supernova_v4_htlc_descriptor
+            .to_bech32m(nova_hrp)
+            .map_err(|e| RouterError::HtlcError(e.to_string()))?;
 
         // Build matching Supernova-side HTLC (Maker = initiator locking NOVA; User = participant claiming NOVA).
         let initiator = ParticipantInfo {
@@ -523,7 +599,7 @@ impl LiquidityRouter {
         };
         let time_lock = TimeLock {
             absolute_timeout: nova_refund_timeout,
-            relative_timeout: (nova_timeout_secs / 150) as u32,
+            relative_timeout: refund_delay_blocks,
             grace_period: 12,
         };
         // Strip plaintext preimage from the public Supernova HTLC shared with the maker
@@ -551,6 +627,9 @@ impl LiquidityRouter {
             btc_refund_timeout,
             nova_refund_timeout,
             destination_descriptor,
+            supernova_v4_htlc_descriptor,
+            supernova_v4_htlc_address,
+            supernova_v4_refund_delay_blocks: refund_delay_blocks,
             supernova_htlc,
         })
     }
@@ -633,6 +712,15 @@ mod tests {
         assert!(plan.bitcoin_payment_uri.starts_with("bitcoin:bc1q"));
         assert!(plan.bitcoin_payment_uri.contains("amount=0.10000000"));
         assert_eq!(plan.destination_descriptor, cold_vault_desc);
+        assert_eq!(
+            plan.supernova_v4_htlc_descriptor.version,
+            crate::types::witness_program::WitnessVersion::V4Htlc
+        );
+        assert_eq!(
+            plan.supernova_v4_htlc_descriptor.to_script_pubkey(),
+            plan.supernova_htlc.create_funding_output().script_pubkey()
+        );
+        assert!(plan.supernova_v4_htlc_address.starts_with("nova1"));
         assert!(plan.btc_refund_timeout >= plan.nova_refund_timeout + MIN_TIMELOCK_SAFETY_MARGIN_SECS);
 
         // Verify SHA-256 preimage satisfies the Supernova HTLC claim path

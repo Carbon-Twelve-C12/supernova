@@ -8170,6 +8170,7 @@ dependencies = [
  "sha3 0.10.9",
  "shellexpand",
  "sled",
+ "subtle",
  "supernova-core",
  "tempfile",
  "thiserror 1.0.69",

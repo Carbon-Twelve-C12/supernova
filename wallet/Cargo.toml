@@ -9,6 +9,10 @@ name = "supernova-wallet"
 path = "src/main.rs"
 
 [[bin]]
+name = "supernova-swap-maker"
+path = "src/bin/swap_maker.rs"
+
+[[bin]]
 name = "wallet"
 path = "src/bin/wallet.rs"
 
@@ -29,6 +33,7 @@ argon2 = "0.5"
 # Legacy cryptography (will be deprecated)
 secp256k1 = { version = "0.24", features = ["rand"] }
 sha2 = "0.10"
+subtle = { workspace = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
