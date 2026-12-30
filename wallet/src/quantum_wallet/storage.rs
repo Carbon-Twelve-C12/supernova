@@ -79,6 +79,24 @@ pub struct RecoveryVaultRecord {
     pub created_at: u64,
 }
 
+/// Persisted public metadata for a `v4` SHA-256 HTLC atomic swap contract.
+/// Note: secret preimages are NEVER stored in plaintext in this record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HtlcRecord {
+    pub htlc_address: String,
+    pub script_pubkey_hex: String,
+    pub hashlock_hex: String,
+    pub refund_delay_blocks: u32,
+    pub claim_pubkey_hash_hex: String,
+    pub refund_pubkey_hash_hex: String,
+    /// Optional local wallet address controlling the claim key, if owned by this wallet.
+    pub local_claim_address: Option<String>,
+    /// Optional local wallet address controlling the refund key, if owned by this wallet.
+    pub local_refund_address: Option<String>,
+    pub label: String,
+    pub created_at: u64,
+}
+
 const UNSETTLED_PAYMENT_KEY: &[u8] = b"unsettled_payment";
 
 /// A signed payment that a node was asked to broadcast, with unknown result.
@@ -540,6 +558,49 @@ impl WalletStorage {
             }
         }
         Ok(vaults)
+    }
+
+    /// Persist public metadata for a `v4` SHA-256 HTLC contract.
+    pub fn store_htlc_record(&self, record: &HtlcRecord) -> Result<(), StorageError> {
+        let key = format!("htlc_{}", record.htlc_address);
+        let serialized = bincode::serialize(record)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+        self.db
+            .insert(key.as_bytes(), serialized)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Load a persisted `v4` SHA-256 HTLC record by its Bech32m address.
+    pub fn load_htlc_record(&self, htlc_address: &str) -> Result<Option<HtlcRecord>, StorageError> {
+        let key = format!("htlc_{}", htlc_address);
+        match self
+            .db
+            .get(key.as_bytes())
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?
+        {
+            Some(bytes) => {
+                let rec = bincode::deserialize(&bytes)
+                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// List all persisted `v4` SHA-256 HTLC records in this wallet database.
+    pub fn list_htlc_records(&self) -> Result<Vec<HtlcRecord>, StorageError> {
+        let mut records = Vec::new();
+        for item in self.db.scan_prefix(b"htlc_") {
+            let (_, val) = item.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if let Ok(rec) = bincode::deserialize::<HtlcRecord>(&val) {
+                records.push(rec);
+            }
+        }
+        Ok(records)
     }
     
     // Helper methods for encryption

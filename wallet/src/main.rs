@@ -16,9 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use supernova_core::types::transaction::Transaction;
-use supernova_core::types::witness_program::OutputDescriptor;
+use supernova_core::types::witness_program::{
+    htlc_sha256_hashlock, OutputDescriptor, WitnessVersion,
+};
 use supernova_core::consensus::capabilities::NetworkProfile;
-use wallet::quantum_wallet::storage::{RecoveryVaultRecord, UnsettledPayment};
+use wallet::quantum_wallet::htlc_spend::{
+    build_htlc_spend, extract_htlc_preimages_from_raw_tx, HtlcCoin, HtlcSigner, HtlcSpendMode,
+};
+use wallet::quantum_wallet::storage::{HtlcRecord, RecoveryVaultRecord, UnsettledPayment};
 use wallet::quantum_wallet::utxo_index::COINBASE_MATURITY;
 use wallet::quantum_wallet::vault_spend::{
     build_vault_spends, verify_previous_output, VaultCoin, VaultSigner, VerifiedOutput,
@@ -298,6 +303,122 @@ enum Commands {
         fee_rate: u64,
     },
 
+    /// Create a consensus v4 SHA-256 HTLC output address for trustless BTC <-> SNV atomic swaps
+    HtlcCreate {
+        /// 32-byte SHA-256 hashlock (64 hex chars), matching Bitcoin OP_SHA256 P2WSH
+        #[arg(long)]
+        hashlock: Option<String>,
+
+        /// Optional 32-byte preimage (64 hex chars); derives SHA-256 hashlock automatically
+        #[arg(long)]
+        preimage: Option<String>,
+
+        /// Generate a fresh random 32-byte preimage via OS CSPRNG and derive its SHA-256 hashlock
+        #[arg(long)]
+        generate_preimage: bool,
+
+        /// Refund timelock delay in blocks from funding confirmation (e.g. 144 ~ 6h, must be >= 1)
+        #[arg(long, default_value_t = 144)]
+        refund_delay: u32,
+
+        /// Claimer Supernova address (v0/v1/v2); omit (and omit --claim-pubkey-hash) to derive a new local key
+        #[arg(long)]
+        claim_address: Option<String>,
+
+        /// Claimer 32-byte PQ pubkey hash (64 hex chars)
+        #[arg(long)]
+        claim_pubkey_hash: Option<String>,
+
+        /// Refunder Supernova address (v0/v1/v2); omit (and omit --refund-pubkey-hash) to derive a new local key
+        #[arg(long)]
+        refund_address: Option<String>,
+
+        /// Refunder 32-byte PQ pubkey hash (64 hex chars)
+        #[arg(long)]
+        refund_pubkey_hash: Option<String>,
+
+        /// Optional swap label
+        #[arg(long, default_value = "htlc-swap")]
+        label: String,
+    },
+
+    /// Claim a funded v4 SHA-256 HTLC output by revealing its 32-byte SHA-256 preimage
+    HtlcClaim {
+        /// Bech32m v4 SHA-256 HTLC address
+        #[arg(long)]
+        htlc: String,
+
+        /// 32-byte SHA-256 preimage (64 hex chars, or SUPERNOVA_HTLC_PREIMAGE env var)
+        #[arg(long, env = "SUPERNOVA_HTLC_PREIMAGE", hide_env_values = true)]
+        preimage: String,
+
+        /// Destination Supernova Bech32m address to receive the claimed SNV
+        #[arg(long)]
+        to: String,
+
+        /// Local wallet address owning the claim key (auto-detected from stored HTLC record if omitted)
+        #[arg(long)]
+        claim_address: Option<String>,
+
+        /// Counterparty refunder address (used to derive refund_pubkey_hash if no local record exists)
+        #[arg(long)]
+        refund_address: Option<String>,
+
+        /// Counterparty refunder 32-byte pubkey hash (64 hex chars; overrides stored record)
+        #[arg(long)]
+        refund_pubkey_hash: Option<String>,
+
+        /// Fee rate in base units per vbyte (default: 1000)
+        #[arg(long, default_value_t = 1000)]
+        fee_rate: u64,
+    },
+
+    /// Refund an expired v4 SHA-256 HTLC output after refund_delay blocks have elapsed
+    HtlcRefund {
+        /// Bech32m v4 SHA-256 HTLC address
+        #[arg(long)]
+        htlc: String,
+
+        /// Destination Supernova Bech32m address to receive the refunded SNV
+        #[arg(long)]
+        to: String,
+
+        /// 32-byte SHA-256 hashlock (64 hex chars; auto-loaded from stored HTLC record if omitted)
+        #[arg(long)]
+        hashlock: Option<String>,
+
+        /// Local wallet address owning the refund key (auto-detected from stored HTLC record if omitted)
+        #[arg(long)]
+        refund_address: Option<String>,
+
+        /// Counterparty claimer address (used to derive claim_pubkey_hash if no local record exists)
+        #[arg(long)]
+        claim_address: Option<String>,
+
+        /// Counterparty claimer 32-byte pubkey hash (64 hex chars; overrides stored record)
+        #[arg(long)]
+        claim_pubkey_hash: Option<String>,
+
+        /// Fee rate in base units per vbyte (default: 1000)
+        #[arg(long, default_value_t = 1000)]
+        fee_rate: u64,
+
+        /// Skip the local tip-height timelock check (the node still enforces consensus timelock)
+        #[arg(long)]
+        skip_timelock_check: bool,
+    },
+
+    /// Extract revealed 32-byte SHA-256 preimage(s) from a confirmed v4 HTLC claim transaction
+    HtlcExtractPreimage {
+        /// Transaction ID to fetch via node RPC `getrawtransaction`
+        #[arg(long)]
+        txid: Option<String>,
+
+        /// Offline hex-encoded serialized Supernova transaction
+        #[arg(long)]
+        raw_tx: Option<String>,
+    },
+
     /// Create an encrypted filesystem backup copy of the wallet directory (`0700`/`0600`)
     Backup {
         /// Destination backup directory path (must not already exist)
@@ -305,7 +426,7 @@ enum Commands {
         output: String,
     },
 
-    /// Decode any Supernova Bech32m address or hex script_pubkey (v0-v3 & reserved soft-forks)
+    /// Decode any Supernova Bech32m address or hex script_pubkey (v0-v4 & reserved soft-forks)
     Decode {
         /// Bech32m address (`nova1...` / `tnova1...`) or hex-encoded script_pubkey
         target: String,
@@ -1196,6 +1317,16 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            let htlcs = storage.list_htlc_records()?;
+            if !htlcs.is_empty() {
+                println!("\nv4 SHA-256 HTLC Atomic Swaps ({}):", htlcs.len());
+                for h in htlcs {
+                    println!(
+                        "  {}  delay={}blk  hashlock={}  label={}",
+                        h.htlc_address, h.refund_delay_blocks, h.hashlock_hex, h.label
+                    );
+                }
+            }
         }
         Commands::Balance { min_conf } => {
             let passphrase = require_passphrase(cli.passphrase)?;
@@ -1519,6 +1650,324 @@ fn main() -> Result<()> {
                 true,
             )?;
         }
+        Commands::HtlcCreate {
+            hashlock,
+            preimage,
+            generate_preimage,
+            refund_delay,
+            claim_address,
+            claim_pubkey_hash,
+            refund_address,
+            refund_pubkey_hash,
+            label,
+        } => {
+            if refund_delay == 0 {
+                return Err(anyhow!("--refund-delay must be >= 1"));
+            }
+            let passphrase = require_passphrase(cli.passphrase)?;
+            let (storage, keystore, network) = open_hd_wallet(&dir, &passphrase)?;
+
+            let (resolved_hashlock, revealed_preimage): ([u8; 32], Option<[u8; 32]>) =
+                match (hashlock, preimage, generate_preimage) {
+                    (Some(h), None, false) => (parse_32_hex("hashlock", &h)?, None),
+                    (None, Some(p), false) => {
+                        let pre = parse_32_hex("preimage", &p)?;
+                        (htlc_sha256_hashlock(&pre), Some(pre))
+                    }
+                    (None, None, true) => {
+                        let mut pre = [0u8; 32];
+                        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut pre);
+                        (htlc_sha256_hashlock(&pre), Some(pre))
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "Specify exactly one of --hashlock, --preimage, or --generate-preimage"
+                        ));
+                    }
+                };
+
+            let (claim_pk_hash, local_claim_address) = resolve_htlc_party(
+                &storage,
+                &keystore,
+                network,
+                claim_address,
+                claim_pubkey_hash,
+                &format!("{}-claim", label),
+            )?;
+            let (refund_pk_hash, local_refund_address) = resolve_htlc_party(
+                &storage,
+                &keystore,
+                network,
+                refund_address,
+                refund_pubkey_hash,
+                &format!("{}-refund", label),
+            )?;
+
+            let desc = OutputDescriptor::p2pq_htlc_sha256(
+                refund_delay,
+                resolved_hashlock,
+                claim_pk_hash,
+                refund_pk_hash,
+            )
+            .map_err(|e| anyhow!("Failed to construct v4 HTLC descriptor: {}", e))?;
+            let htlc_address = desc
+                .to_bech32m(network.hrp())
+                .map_err(|e| anyhow!("Failed to encode v4 HTLC address: {}", e))?;
+            let script_hex = hex::encode(desc.to_script_pubkey());
+
+            let record = HtlcRecord {
+                htlc_address: htlc_address.clone(),
+                script_pubkey_hex: script_hex.clone(),
+                hashlock_hex: hex::encode(resolved_hashlock),
+                refund_delay_blocks: refund_delay,
+                claim_pubkey_hash_hex: hex::encode(claim_pk_hash),
+                refund_pubkey_hash_hex: hex::encode(refund_pk_hash),
+                local_claim_address: local_claim_address.clone(),
+                local_refund_address: local_refund_address.clone(),
+                label,
+                created_at: unix_now(),
+            };
+            storage.store_htlc_record(&record)?;
+
+            println!("Created v4 Consensus SHA-256 HTLC");
+            println!("  HTLC Address       : {}", htlc_address);
+            println!("  ScriptPubKey       : {}", script_hex);
+            println!("  SHA-256 Hashlock   : {}", record.hashlock_hex);
+            if let Some(pre) = revealed_preimage {
+                println!("  Preimage (SECRET!) : {}", hex::encode(pre));
+            }
+            println!("  Refund Delay       : {} blocks", refund_delay);
+            println!("  Claim PubKey Hash  : {}", record.claim_pubkey_hash_hex);
+            if let Some(addr) = &local_claim_address {
+                println!("  Local Claim Addr   : {}", addr);
+            }
+            println!("  Refund PubKey Hash : {}", record.refund_pubkey_hash_hex);
+            if let Some(addr) = &local_refund_address {
+                println!("  Local Refund Addr  : {}", addr);
+            }
+        }
+        Commands::HtlcClaim {
+            htlc,
+            preimage,
+            to,
+            claim_address,
+            refund_address,
+            refund_pubkey_hash,
+            fee_rate,
+        } => {
+            let passphrase = require_passphrase(cli.passphrase)?;
+            let (storage, _keystore, network) = open_hd_wallet(&dir, &passphrase)?;
+            check_fee_rate(fee_rate)?;
+            let preimage_bytes = parse_32_hex("preimage", &preimage)?;
+            let (hrp, desc) = OutputDescriptor::from_bech32m(&htlc)
+                .map_err(|e| anyhow!("Invalid v4 HTLC address '{}': {}", htlc, e))?;
+            if hrp != network.hrp() || desc.version != WitnessVersion::V4Htlc {
+                return Err(anyhow!(
+                    "Address '{}' is not a v4 SHA-256 HTLC for network '{}'",
+                    htlc,
+                    network.name()
+                ));
+            }
+            let dest_script = payment_script(&to, network)?;
+            let stored = storage.load_htlc_record(&htlc)?;
+
+            let claim_addr = claim_address
+                .or_else(|| stored.as_ref().and_then(|r| r.local_claim_address.clone()))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Specify --claim-address (no local claim key recorded for HTLC '{}')",
+                        htlc
+                    )
+                })?;
+            let claim_kp = storage
+                .load_keypair(&claim_addr)
+                .with_context(|| format!("Missing local claim keypair for '{}'", claim_addr))?;
+
+            let refund_pk_hash = if let Some(h) = refund_pubkey_hash {
+                parse_32_hex("refund-pubkey-hash", &h)?
+            } else if let Some(addr) = refund_address {
+                pubkey_hash_from_address(&addr)?
+            } else if let Some(rec) = &stored {
+                parse_32_hex("stored refund_pubkey_hash", &rec.refund_pubkey_hash_hex)?
+            } else {
+                return Err(anyhow!(
+                    "Specify --refund-address or --refund-pubkey-hash (no stored HTLC record found)"
+                ));
+            };
+
+            let coins = fetch_verified_htlc_coins(
+                &cli.rpc_url,
+                cli.api_key.as_deref(),
+                &htlc,
+                &desc.to_script_pubkey(),
+            )?;
+            let signer = HtlcSigner {
+                network: network.profile(),
+                descriptor: &desc,
+                signer_key: &claim_kp,
+                mode: HtlcSpendMode::Claim {
+                    preimage: preimage_bytes,
+                    refund_pubkey_hash: refund_pk_hash,
+                },
+            };
+            let spend = build_htlc_spend(coins, &signer, &dest_script, fee_rate)?;
+            let txid = broadcast(&cli.rpc_url, cli.api_key.as_deref(), &spend.transaction)?;
+            let amount: u64 = spend.transaction.outputs().iter().map(|o| o.value()).sum();
+
+            println!("v4 SHA-256 HTLC Claim broadcast successfully!");
+            println!("  TxID             : {}", txid);
+            println!("  HTLC Address     : {}", htlc);
+            println!("  Recipient        : {}", to);
+            println!("  Revealed Preimage: {}", hex::encode(preimage_bytes));
+            println!(
+                "  SHA-256 Hashlock : {}",
+                hex::encode(htlc_sha256_hashlock(&preimage_bytes))
+            );
+            println!("  Amount           : {:.8} SNV", snv(amount));
+            println!("  Fee              : {:.8} SNV", snv(spend.fee));
+        }
+        Commands::HtlcRefund {
+            htlc,
+            to,
+            hashlock,
+            refund_address,
+            claim_address,
+            claim_pubkey_hash,
+            fee_rate,
+            skip_timelock_check,
+        } => {
+            let passphrase = require_passphrase(cli.passphrase)?;
+            let (storage, _keystore, network) = open_hd_wallet(&dir, &passphrase)?;
+            check_fee_rate(fee_rate)?;
+            let (hrp, desc) = OutputDescriptor::from_bech32m(&htlc)
+                .map_err(|e| anyhow!("Invalid v4 HTLC address '{}': {}", htlc, e))?;
+            if hrp != network.hrp() || desc.version != WitnessVersion::V4Htlc {
+                return Err(anyhow!(
+                    "Address '{}' is not a v4 SHA-256 HTLC for network '{}'",
+                    htlc,
+                    network.name()
+                ));
+            }
+            let delay_blocks = desc
+                .htlc_refund_delay_blocks()
+                .ok_or_else(|| anyhow!("Missing refund_delay_blocks on v4 HTLC descriptor"))?;
+            let dest_script = payment_script(&to, network)?;
+            let stored = storage.load_htlc_record(&htlc)?;
+
+            let hashlock_bytes = if let Some(h) = hashlock {
+                parse_32_hex("hashlock", &h)?
+            } else if let Some(rec) = &stored {
+                parse_32_hex("stored hashlock", &rec.hashlock_hex)?
+            } else {
+                return Err(anyhow!(
+                    "Specify --hashlock (no stored HTLC record found for '{}')",
+                    htlc
+                ));
+            };
+            let refund_addr = refund_address
+                .or_else(|| stored.as_ref().and_then(|r| r.local_refund_address.clone()))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Specify --refund-address (no local refund key recorded for HTLC '{}')",
+                        htlc
+                    )
+                })?;
+            let refund_kp = storage
+                .load_keypair(&refund_addr)
+                .with_context(|| format!("Missing local refund keypair for '{}'", refund_addr))?;
+
+            let claim_pk_hash = if let Some(h) = claim_pubkey_hash {
+                parse_32_hex("claim-pubkey-hash", &h)?
+            } else if let Some(addr) = claim_address {
+                pubkey_hash_from_address(&addr)?
+            } else if let Some(rec) = &stored {
+                parse_32_hex("stored claim_pubkey_hash", &rec.claim_pubkey_hash_hex)?
+            } else {
+                return Err(anyhow!(
+                    "Specify --claim-address or --claim-pubkey-hash (no stored HTLC record found)"
+                ));
+            };
+
+            let tip_height = rpc_call(&cli.rpc_url, cli.api_key.as_deref(), "getblockcount", json!([]))?
+                .as_u64()
+                .ok_or_else(|| anyhow!("Invalid getblockcount response"))?;
+            let coins = fetch_verified_htlc_coins(
+                &cli.rpc_url,
+                cli.api_key.as_deref(),
+                &htlc,
+                &desc.to_script_pubkey(),
+            )?;
+            if !skip_timelock_check {
+                for c in &coins {
+                    let unlock = c.confirm_height.saturating_add(u64::from(delay_blocks));
+                    if tip_height < unlock {
+                        return Err(anyhow!(
+                            "HTLC coin {}:{} is still timelocked until height {} (current tip {}, confirmed at {}, delay {} blocks)",
+                            hex::encode(c.txid),
+                            c.vout,
+                            unlock,
+                            tip_height,
+                            c.confirm_height,
+                            delay_blocks
+                        ));
+                    }
+                }
+            }
+
+            let signer = HtlcSigner {
+                network: network.profile(),
+                descriptor: &desc,
+                signer_key: &refund_kp,
+                mode: HtlcSpendMode::Refund {
+                    hashlock: hashlock_bytes,
+                    claim_pubkey_hash: claim_pk_hash,
+                },
+            };
+            let spend = build_htlc_spend(coins, &signer, &dest_script, fee_rate)?;
+            let txid = broadcast(&cli.rpc_url, cli.api_key.as_deref(), &spend.transaction)?;
+            let amount: u64 = spend.transaction.outputs().iter().map(|o| o.value()).sum();
+
+            println!("v4 SHA-256 HTLC Refund broadcast successfully!");
+            println!("  TxID             : {}", txid);
+            println!("  HTLC Address     : {}", htlc);
+            println!("  Recipient        : {}", to);
+            println!("  SHA-256 Hashlock : {}", hex::encode(hashlock_bytes));
+            println!("  Amount           : {:.8} SNV", snv(amount));
+            println!("  Fee              : {:.8} SNV", snv(spend.fee));
+        }
+        Commands::HtlcExtractPreimage { txid, raw_tx } => {
+            let raw_bytes = match (txid, raw_tx) {
+                (Some(id), None) => {
+                    let val = rpc_call(
+                        &cli.rpc_url,
+                        cli.api_key.as_deref(),
+                        "getrawtransaction",
+                        json!([id]),
+                    )?;
+                    let hex_str = val
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Invalid getrawtransaction response"))?;
+                    hex::decode(hex_str.trim_start_matches("0x"))
+                        .context("Node returned non-hex raw transaction")?
+                }
+                (None, Some(raw)) => hex::decode(raw.trim_start_matches("0x"))
+                    .context("Invalid hex passed to --raw-tx")?,
+                _ => return Err(anyhow!("Specify exactly one of --txid or --raw-tx")),
+            };
+            let preimages = extract_htlc_preimages_from_raw_tx(&raw_bytes)?;
+            if preimages.is_empty() {
+                println!("No v4 HTLC claim preimages found in transaction.");
+            } else {
+                for (idx, pre) in preimages.iter().enumerate() {
+                    println!("Preimage #{}:", idx + 1);
+                    println!("  Preimage         : {}", hex::encode(pre));
+                    println!(
+                        "  SHA-256 Hashlock : {}",
+                        hex::encode(htlc_sha256_hashlock(pre))
+                    );
+                }
+            }
+        }
         Commands::Backup { output } => {
             let passphrase = require_passphrase(cli.passphrase)?;
             let mut storage = WalletStorage::open(&dir)?;
@@ -1550,10 +1999,129 @@ fn main() -> Result<()> {
                     .map_err(|e| anyhow!("Failed to decode OutputDescriptor: {}", e))?
             };
             println!("Version : v{}", desc.version.to_byte());
+            if desc.version == WitnessVersion::V4Htlc {
+                if let Some(delay) = desc.htlc_refund_delay_blocks() {
+                    println!("Delay   : {} blocks (v4 SHA-256 HTLC)", delay);
+                }
+                if let Some(commit) = desc.htlc_commitment_bytes() {
+                    println!("Commit  : {}", hex::encode(commit));
+                }
+            }
             println!("Detail  : {:?}", desc);
             println!("Script  : {}", hex::encode(desc.to_script_pubkey()));
         }
     }
 
     Ok(())
+}
+
+fn parse_32_hex(label: &str, value: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(value.trim().trim_start_matches("0x"))
+        .with_context(|| format!("Invalid hex for --{}", label))?;
+    if bytes.len() != 32 {
+        return Err(anyhow!(
+            "--{} must be exactly 32 bytes (64 hex chars), got {} bytes",
+            label,
+            bytes.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn pubkey_hash_from_address(addr: &str) -> Result<[u8; 32]> {
+    let (_, desc) = OutputDescriptor::from_bech32m(addr)
+        .map_err(|e| anyhow!("Invalid Supernova address '{}': {}", addr, e))?;
+    match desc.version {
+        WitnessVersion::V0MlDsa65
+        | WitnessVersion::V1MlDsa87
+        | WitnessVersion::V2SlhDsa256sVault => {
+            if desc.program.len() != 32 {
+                return Err(anyhow!("Address '{}' has non-32-byte key hash", addr));
+            }
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&desc.program);
+            Ok(out)
+        }
+        other => Err(anyhow!(
+            "HTLC party address '{}' must be a standard v0/v1/v2 key address, got {:?}",
+            addr,
+            other
+        )),
+    }
+}
+
+fn resolve_htlc_party(
+    storage: &WalletStorage,
+    keystore: &Keystore,
+    network: NetworkArg,
+    address_opt: Option<String>,
+    hash_opt: Option<String>,
+    auto_label: &str,
+) -> Result<([u8; 32], Option<String>)> {
+    match (address_opt, hash_opt) {
+        (Some(_), Some(_)) => Err(anyhow!(
+            "Specify either an address or a pubkey-hash for {}, not both",
+            auto_label
+        )),
+        (None, Some(h)) => Ok((parse_32_hex("pubkey-hash", &h)?, None)),
+        (Some(addr), None) => {
+            let pk_hash = pubkey_hash_from_address(&addr)?;
+            let owned = storage.load_keypair(&addr).is_ok();
+            Ok((pk_hash, if owned { Some(addr) } else { None }))
+        }
+        (None, None) => {
+            let addr = keystore.derive_next_address_for_hrp(
+                KeyScheme::MlDsa87,
+                Some(auto_label.to_string()),
+                network.hrp(),
+            )?;
+            let kp = keystore.get_keypair(&addr.to_string())?;
+            let (mnemonic, _) = storage
+                .load_hd_mnemonic()?
+                .ok_or_else(|| anyhow!("Missing HD mnemonic"))?;
+            storage.store_keypair(&addr.to_string(), &kp)?;
+            storage.store_hd_mnemonic(&mnemonic, keystore.next_hd_index())?;
+            Ok((*addr.pubkey_hash(), Some(addr.to_string())))
+        }
+    }
+}
+
+fn fetch_verified_htlc_coins(
+    rpc_url: &str,
+    api_key: Option<&str>,
+    htlc_addr: &str,
+    expected_script: &[u8],
+) -> Result<Vec<HtlcCoin>> {
+    let utxos = fetch_live_utxos(rpc_url, api_key, &[htlc_addr.to_string()])?;
+    if utxos.is_empty() {
+        return Err(anyhow!(
+            "No live unspent UTXOs found for v4 HTLC {}",
+            htlc_addr
+        ));
+    }
+    let mut coins = Vec::with_capacity(utxos.len());
+    for u in &utxos {
+        let (txid, verified) = verify_coin(rpc_url, api_key, u)?;
+        if verified.output.script_pubkey() != expected_script {
+            return Err(anyhow!("{}:{} does not belong to this v4 HTLC", u.txid, u.vout));
+        }
+        if verified.is_coinbase && u.confirmations < COINBASE_MATURITY {
+            return Err(anyhow!(
+                "HTLC coin {}:{} is an immature coinbase output ({}/{} confirmations)",
+                u.txid,
+                u.vout,
+                u.confirmations,
+                COINBASE_MATURITY
+            ));
+        }
+        coins.push(HtlcCoin {
+            txid,
+            vout: u.vout,
+            value: verified.output.value(),
+            confirm_height: u.height,
+        });
+    }
+    Ok(coins)
 }

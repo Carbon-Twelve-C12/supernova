@@ -999,12 +999,13 @@ mod tests {
             payload.extend_from_slice(&[5u8; 32]);
             bech32::encode("nova", payload.to_base32(), Variant::Bech32m).unwrap()
         };
-        // A v3 vault needs a delay, which a 33-byte payload does not have.
+        // v3 vaults and v4 HTLCs need a 4-byte delay, which a 33-byte payload does not have.
         assert!(Address::from_str(&encode(3)).is_err());
-        // v4-v15 decode, but nobody can hold keys for them yet.
+        assert!(Address::from_str(&encode(4)).is_err());
+        // v5-v15 decode, but nobody can hold keys for them yet.
         let mut builder =
             TransactionBuilder::new(Arc::new(unlocked_keystore()), NetworkProfile::Regtest, BuilderConfig::default());
-        for version in 4..=15 {
+        for version in 5..=15 {
             let address = Address::from_str(&encode(version)).unwrap();
             assert!(builder.add_output(address, 1_000_000).is_err(), "v{version}");
         }
@@ -1012,5 +1013,17 @@ mod tests {
             let address = Address::from_str(&encode(version)).unwrap();
             assert!(builder.add_output(address, 1_000_000).is_ok(), "v{version}");
         }
+        // A canonical 37-byte v4 SHA-256 HTLC address is accepted as a payment destination.
+        let htlc_addr = supernova_core::types::witness_program::OutputDescriptor::p2pq_htlc_sha256(
+            144,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+        )
+        .unwrap()
+        .to_bech32m("nova")
+        .unwrap();
+        let parsed_htlc = Address::from_str(&htlc_addr).unwrap();
+        assert!(builder.add_output(parsed_htlc, 1_000_000).is_ok(), "v4 HTLC");
     }
 }

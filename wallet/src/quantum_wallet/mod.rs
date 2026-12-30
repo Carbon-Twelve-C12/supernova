@@ -9,6 +9,7 @@ pub mod address;
 pub mod hd_derivation;  // Quantum HD key derivation
 pub mod reservation_journal;
 pub mod vault_spend;
+pub mod htlc_spend;
 
 // Re-exports
 pub use keystore::{KeyScheme, Keystore, KeyPair, KeystoreError};

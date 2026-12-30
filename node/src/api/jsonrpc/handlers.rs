@@ -1309,7 +1309,7 @@ async fn get_block_template(
         "default_witness_commitment": hex::encode(&witness_commitment_script),
         "weightlimit": supernova_core::types::weight::MAX_BLOCK_WEIGHT,
         "sizelimit": 16_777_216u64,
-        "rules": ["segwit", "pq-descriptors-v0-v3"],
+        "rules": ["segwit", "pq-descriptors-v0-v4"],
         "capabilities": ["proposal"],
     }))
 }

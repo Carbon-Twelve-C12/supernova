@@ -4779,4 +4779,274 @@ mod tests {
             "Block 2 matching LWMA-1 required bits must be accepted"
         );
     }
+
+    /// Full-stack ChainState consensus test for `v4` SHA-256 HTLC atomic swaps:
+    /// - Valid claim with SHA-256 preimage confirms immediately and reveals the preimage on disk.
+    /// - Wrong preimage claim is rejected by `process_block`.
+    /// - Premature refund (before `confirm_height + refund_delay`) and forged-height refund
+    ///   are both rejected by `process_block`.
+    /// - Post-delay refund confirms cleanly at `confirm_height + refund_delay`.
+    #[tokio::test]
+    async fn validate_block_enforces_v4_htlc_claim_and_refund_timelock() {
+        use supernova_core::consensus::capabilities::NetworkProfile::Regtest;
+        use supernova_core::crypto::quantum::{MLDSAPrivateKey, MLDSASecurityLevel};
+        use supernova_core::types::transaction::{
+            SignatureSchemeType, Transaction, TransactionInput, TransactionOutput,
+        };
+        use supernova_core::types::witness_program::{
+            htlc_claim_sighash, htlc_refund_sighash, htlc_sha256_hashlock, pq_pubkey_commitment,
+            HtlcSpendPath, HtlcSpendWitness, OutputDescriptor,
+        };
+
+        let temp_dir = tempdir().unwrap();
+        let db = Arc::new(BlockchainDB::new(temp_dir.path()).unwrap());
+        let bits = 0x207f_ffff;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let genesis_ts = now - 600;
+
+        let claimer = MLDSAPrivateKey::from_seed(&[0x31u8; 32], MLDSASecurityLevel::Level5);
+        let refunder = MLDSAPrivateKey::from_seed(&[0x42u8; 32], MLDSASecurityLevel::Level3);
+        let preimage_a = [0x55u8; 32];
+        let hashlock_a = htlc_sha256_hashlock(&preimage_a);
+        let hashlock_b = htlc_sha256_hashlock(&[0x77u8; 32]);
+        let delay = 2u32;
+
+        let htlc_a_desc = OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            delay,
+            hashlock_a,
+            &claimer.public_key().bytes,
+            &refunder.public_key().bytes,
+        )
+        .unwrap();
+        let htlc_b_desc = OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            delay,
+            hashlock_b,
+            &claimer.public_key().bytes,
+            &refunder.public_key().bytes,
+        )
+        .unwrap();
+        let dest_script = OutputDescriptor::p2pq_mldsa87(&claimer.public_key().bytes)
+            .unwrap()
+            .to_script_pubkey();
+
+        let mut g = unique_coinbase_block_at([0u8; 32], 0, bits, 800);
+        g.header.set_timestamp(genesis_ts);
+        let g = mine(g);
+        let mut cs = regtest_chain_state(db.clone()).unwrap();
+        cs.initialize_with_genesis(g.clone()).unwrap();
+
+        // Seed Block 1 with a funded regular UTXO (direct v1 coinbase matured after 100 blocks,
+        // or seed both v4 HTLC outputs directly as non-coinbase outputs confirmed at height 1
+        // via a standard funding block!). Even simpler: mine 101 blocks paying `refunder` (v1),
+        // then fund both HTLC_A and HTLC_B in Block 102!
+        let refunder_script = OutputDescriptor::p2pq_mldsa65(&refunder.public_key().bytes)
+            .unwrap()
+            .to_script_pubkey();
+        let mut prev = g.hash();
+        let mut cb1_txid = [0u8; 32];
+        let mut cb1_out = TransactionOutput::new(0, vec![]);
+        for h in 1..=101u64 {
+            let mut cb_script = supernova_core::types::coinbase::encode_height(h);
+            cb_script.extend_from_slice(&h.to_le_bytes());
+            let cb_in = TransactionInput::new([0u8; 32], 0xffff_ffff, cb_script, 0xffff_ffff);
+            let out = TransactionOutput::new(block_subsidy(h), refunder_script.clone());
+            let cb_tx = Transaction::new(2, vec![cb_in], vec![out.clone()], 0);
+            if h == 1 {
+                cb1_txid = cb_tx.hash();
+                cb1_out = out;
+            }
+            let mut blk = Block::new_with_params(1, prev, vec![cb_tx], bits);
+            blk.header.set_timestamp(genesis_ts + h * 2);
+            let blk = mine(blk);
+            prev = blk.hash();
+            assert!(cs.process_block(blk).await.unwrap());
+        }
+
+        // Helper to build a block at height `h` carrying `txs` + valid BIP-34/BIP-141 coinbase
+        let make_block = |prev_hash: [u8; 32], h: u64, txs: Vec<Transaction>, fee: u64| -> Block {
+            let mut cb_script = supernova_core::types::coinbase::encode_height(h);
+            cb_script.extend_from_slice(&h.to_le_bytes());
+            let mut cb_in = TransactionInput::new([0u8; 32], 0xffff_ffff, cb_script, 0xffff_ffff);
+            let cb_out =
+                TransactionOutput::new(block_subsidy(h) + fee, refunder_script.clone());
+            let has_witness = txs
+                .iter()
+                .any(|tx| tx.signature_data().is_some() || tx.has_witness());
+            let mut all = vec![Transaction::new(2, vec![cb_in.clone()], vec![cb_out.clone()], 0)];
+            all.extend(txs);
+            let ts = genesis_ts + h * 2;
+            if has_witness {
+                let tmp = Block::new(
+                    supernova_core::types::BlockHeader::new(1, prev_hash, [0u8; 32], ts, bits, 0),
+                    all.clone(),
+                );
+                let commitment_script = tmp.witness_commitment_script(&[0u8; 32]);
+                cb_in.set_witness(vec![vec![0u8; 32]]);
+                all[0] = Transaction::new(
+                    2,
+                    vec![cb_in],
+                    vec![cb_out, TransactionOutput::new(0, commitment_script)],
+                    0,
+                );
+            }
+            let mut blk = Block::new_with_params(1, prev_hash, all, bits);
+            blk.header.set_timestamp(ts);
+            mine(blk)
+        };
+
+        // Block 102: Fund HTLC_A (vout 0 = 10 SNV) and HTLC_B (vout 1 = 5 SNV)
+        let htlc_a_out = TransactionOutput::new(1_000_000_000, htlc_a_desc.to_script_pubkey());
+        let htlc_b_out = TransactionOutput::new(500_000_000, htlc_b_desc.to_script_pubkey());
+        let mut fund_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(cb1_txid, 0, vec![], 0xffff_ffff)],
+            vec![
+                htlc_a_out.clone(),
+                htlc_b_out.clone(),
+                TransactionOutput::new(3_499_000_000, refunder_script.clone()),
+            ],
+            0,
+        );
+        let fund_sig = refunder
+            .sign(&fund_tx.signature_hash(Regtest, &[cb1_out]).unwrap())
+            .unwrap();
+        fund_tx.set_signature_data(supernova_core::types::transaction::TransactionSignatureData {
+            scheme: SignatureSchemeType::Dilithium,
+            security_level: 3,
+            public_key: refunder.public_key().bytes.clone(),
+            data: fund_sig.bytes,
+        });
+        let fund_txid = fund_tx.hash();
+        let b102 = make_block(prev, 102, vec![fund_tx], 1_000_000);
+        prev = b102.hash();
+        assert!(cs.process_block(b102).await.unwrap());
+
+        // 1. Block 103 with WRONG preimage claim for HTLC_A MUST BE REJECTED
+        let mut bad_claim_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(fund_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(999_000_000, dest_script.clone())],
+            0,
+        );
+        let bad_pre = [0x00u8; 32];
+        let bad_sig = claimer
+            .sign(&htlc_claim_sighash(
+                &bad_claim_tx
+                    .signature_hash(Regtest, std::slice::from_ref(&htlc_a_out))
+                    .unwrap(),
+                &bad_pre,
+            ))
+            .unwrap();
+        bad_claim_tx.inputs_mut()[0].set_witness(vec![HtlcSpendWitness {
+            path: HtlcSpendPath::Claim {
+                preimage: bad_pre,
+                refund_pubkey_hash: pq_pubkey_commitment(&refunder.public_key().bytes),
+            },
+            signer_pubkey: claimer.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: bad_sig.bytes,
+        }
+        .encode()
+        .unwrap()]);
+        assert!(
+            cs.process_block(make_block(prev, 103, vec![bad_claim_tx], 1_000_000))
+                .await
+                .is_err(),
+            "Wrong preimage v4 HTLC claim must be rejected by ChainState"
+        );
+
+        // 2. Block 103 with PREMATURE refund of HTLC_B (confirmed 102, delay 2 -> unlocks 104) MUST BE REJECTED
+        let build_refund_tx = |claimed_confirm_height: u64| -> Transaction {
+            let mut tx = Transaction::new(
+                2,
+                vec![TransactionInput::new(fund_txid, 1, vec![], 0xffff_ffff)],
+                vec![TransactionOutput::new(499_000_000, dest_script.clone())],
+                0,
+            );
+            let sig = refunder
+                .sign(&htlc_refund_sighash(
+                    &tx.signature_hash(Regtest, std::slice::from_ref(&htlc_b_out))
+                        .unwrap(),
+                    &hashlock_b,
+                ))
+                .unwrap();
+            tx.inputs_mut()[0].set_witness(vec![HtlcSpendWitness {
+                path: HtlcSpendPath::Refund {
+                    hashlock: hashlock_b,
+                    claim_pubkey_hash: pq_pubkey_commitment(&claimer.public_key().bytes),
+                    utxo_confirm_height: claimed_confirm_height,
+                },
+                signer_pubkey: refunder.public_key().bytes.clone(),
+                signer_scheme: SignatureSchemeType::Dilithium,
+                signer_security_level: 3,
+                signature: sig.bytes,
+            }
+            .encode()
+            .unwrap()]);
+            tx
+        };
+        assert!(
+            cs.process_block(make_block(prev, 103, vec![build_refund_tx(102)], 1_000_000))
+                .await
+                .is_err(),
+            "Premature v4 HTLC refund at height 103 (< 102 + 2) must be rejected"
+        );
+        assert!(
+            cs.process_block(make_block(prev, 103, vec![build_refund_tx(0)], 1_000_000))
+                .await
+                .is_err(),
+            "Forged utxo_confirm_height=0 v4 HTLC refund must be rejected"
+        );
+
+        // 3. Block 103 with VALID Claim of HTLC_A MUST SUCCEED immediately & reveal preimage on disk
+        let mut claim_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new(fund_txid, 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(999_000_000, dest_script.clone())],
+            0,
+        );
+        let claim_sig = claimer
+            .sign(&htlc_claim_sighash(
+                &claim_tx
+                    .signature_hash(Regtest, std::slice::from_ref(&htlc_a_out))
+                    .unwrap(),
+                &preimage_a,
+            ))
+            .unwrap();
+        claim_tx.inputs_mut()[0].set_witness(vec![HtlcSpendWitness {
+            path: HtlcSpendPath::Claim {
+                preimage: preimage_a,
+                refund_pubkey_hash: pq_pubkey_commitment(&refunder.public_key().bytes),
+            },
+            signer_pubkey: claimer.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: claim_sig.bytes,
+        }
+        .encode()
+        .unwrap()]);
+        let b103 = make_block(prev, 103, vec![claim_tx], 1_000_000);
+        let b103_hash = b103.hash();
+        prev = b103_hash;
+        assert!(cs.process_block(b103).await.unwrap());
+        // Extract revealed preimage straight from the persisted block in sled DB
+        let stored_b103 = cs.get_block(&b103_hash).unwrap();
+        let extracted = HtlcSpendWitness::extract_claimed_preimage(
+            &stored_b103.transactions()[1].inputs()[0].witness()[0],
+        );
+        assert_eq!(extracted, Some(preimage_a));
+        assert!(db.get_utxo(&fund_txid, 0).unwrap().is_none(), "HTLC_A UTXO spent");
+
+        // 4. Block 104 (height == 102 + 2): VALID Refund of HTLC_B MUST SUCCEED
+        let refund_tx = build_refund_tx(102);
+        let refund_txid = refund_tx.hash();
+        let b104 = make_block(prev, 104, vec![refund_tx], 1_000_000);
+        assert!(cs.process_block(b104).await.unwrap());
+        assert!(db.get_utxo(&fund_txid, 1).unwrap().is_none(), "HTLC_B UTXO refunded");
+        assert!(db.get_utxo(&refund_txid, 0).unwrap().is_some(), "Refund output created");
+    }
 }

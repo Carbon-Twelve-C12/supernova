@@ -162,7 +162,8 @@ impl Address {
             .map_err(|e| AddressError::Bech32Error(e.to_string()))?;
         
         // Canonical payload is 33 bytes for v0/v1/v2 ([version || 32-byte hash])
-        // or 37 bytes for v3 Timelocked Recovery Vault ([0x03 || delay_blocks_le (4B) || commitment (32B)]).
+        // or 37 bytes for v3 Timelocked Recovery Vault / v4 SHA-256 HTLC
+        // ([version || delay_blocks_le (4B) || commitment (32B)]).
         if decoded.is_empty() {
             return Err(AddressError::InvalidFormat("Empty address payload".to_string()));
         }
@@ -175,21 +176,22 @@ impl Address {
         }
 
         let mut pubkey_hash = [0u8; 32];
-        if witness_version == 3 && decoded.len() == 37 {
-            // Canonical v3 layout: [0x03 || delay_blocks_le (4B) || commitment (32B)]
+        if matches!(witness_version, 3 | 4) && decoded.len() == 37 {
+            // Canonical v3/v4 layout: [version || delay_blocks_le (4B) || commitment (32B)]
             let delay = u32::from_le_bytes([decoded[1], decoded[2], decoded[3], decoded[4]]);
             if delay == 0 {
-                return Err(AddressError::InvalidFormat(
-                    "v3 Recovery Vault delay_blocks must be >= 1".to_string(),
-                ));
+                return Err(AddressError::InvalidFormat(format!(
+                    "v{} delay_blocks must be >= 1",
+                    witness_version
+                )));
             }
             pubkey_hash.copy_from_slice(&decoded[5..37]);
-        } else if decoded.len() == 33 && witness_version != 3 {
-            // A 33-byte v3 payload has no delay, so no witness could ever spend it.
+        } else if decoded.len() == 33 && !matches!(witness_version, 3 | 4) {
+            // A 33-byte v3/v4 payload has no delay, so no witness could ever spend it.
             pubkey_hash.copy_from_slice(&decoded[1..33]);
         } else {
             return Err(AddressError::InvalidFormat(format!(
-                "Invalid address payload length: expected 33 bytes (or 37 for v3 vault), got {}",
+                "Invalid address payload length: expected 33 bytes (or 37 for v3 vault / v4 HTLC), got {}",
                 decoded.len()
             )));
         }
@@ -224,14 +226,14 @@ impl Address {
 
     /// Encode this address as a canonical versioned `OutputDescriptor` scriptPubKey:
     /// - `v0`/`v1`/`v2`: 34 bytes `[witness_version][0x20][32-byte hash]`
-    /// - `v3` Recovery Vault: 38 bytes `[0x03][0x24][4-byte delay_le][32-byte commitment]`
+    /// - `v3` Recovery Vault / `v4` SHA-256 HTLC: 38 bytes `[ver][0x24][4-byte delay_le][32-byte commitment]`
     pub fn to_script_pubkey(&self) -> Vec<u8> {
-        if self.witness_version == 3 {
+        if matches!(self.witness_version, 3 | 4) {
             if let Ok((_, data, Variant::Bech32m)) = bech32::decode(&self.address) {
                 if let Ok(decoded) = Vec::<u8>::from_base32(&data) {
-                    if decoded.len() == 37 && decoded[0] == 3 {
+                    if decoded.len() == 37 && decoded[0] == self.witness_version {
                         let mut script = Vec::with_capacity(38);
-                        script.push(3);
+                        script.push(self.witness_version);
                         script.push(36);
                         script.extend_from_slice(&decoded[1..37]);
                         return script;
@@ -248,10 +250,10 @@ impl Address {
     
     /// The script to pay this address with, refusing versions nobody can own yet.
     ///
-    /// v4-v15 are reserved for soft forks: they decode, but no wallet holds keys for them,
+    /// v5-v15 are reserved for soft forks: they decode, but no wallet holds keys for them,
     /// so coins sent there are lost.
     pub fn payment_script(&self) -> Result<Vec<u8>, AddressError> {
-        if self.witness_version > 3 {
+        if self.witness_version > 4 {
             return Err(AddressError::UnsupportedType(format!(
                 "witness version {} is reserved for a future upgrade",
                 self.witness_version
@@ -371,6 +373,29 @@ mod tests {
         let parsed_v0 = Address::from_str(&v0_addr.to_string()).unwrap();
         assert_eq!(parsed_v0.witness_version(), 0);
         assert_eq!(parsed_v0.to_script_pubkey(), v0_addr.to_script_pubkey());
+
+        // v4 SHA-256 HTLC round-trips cleanly and produces a 38-byte payment_script
+        let v4_desc = supernova_core::types::witness_program::OutputDescriptor::p2pq_htlc_sha256(
+            144,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+        )
+        .unwrap();
+        let v4_bech = v4_desc.to_bech32m("tnova").unwrap();
+        let parsed_v4 = Address::from_str(&v4_bech).unwrap();
+        assert_eq!(parsed_v4.witness_version(), 4);
+        assert_eq!(parsed_v4.payment_script().unwrap(), v4_desc.to_script_pubkey());
+
+        // v5 remains reserved and refused by payment_script()
+        let v5_desc = supernova_core::types::witness_program::OutputDescriptor::reserved_soft_fork(
+            5,
+            vec![0x55; 32],
+        )
+        .unwrap();
+        let v5_bech = v5_desc.to_bech32m("tnova").unwrap();
+        let parsed_v5 = Address::from_str(&v5_bech).unwrap();
+        assert!(parsed_v5.payment_script().is_err());
     }
 }
 
