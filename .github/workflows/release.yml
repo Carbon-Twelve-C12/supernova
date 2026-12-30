@@ -139,7 +139,7 @@ jobs:
           # Required production v1.0 binaries — fail the release build hard if any
           # required binary failed to compile. Note: legacy `supernova-cli` and
           # dev-only `supernova-oracle` are deliberately excluded from v1.0 releases.
-          REQUIRED_BINS=(supernova-node supernova-miner supernova-wallet mine_genesis)
+          REQUIRED_BINS=(supernova-node supernova-miner supernova-wallet supernova-swap-maker mine_genesis)
           for bin in "${REQUIRED_BINS[@]}"; do
             src="target/${TARGET}/release/${bin}"
             if [ ! -f "$src" ]; then

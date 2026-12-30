@@ -9,7 +9,7 @@
   <a href="https://discord.gg/4pyVBSGuk"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2" alt="Discord" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" /></a>
   <br/>
-  <strong>Live 3-Node EU Public Testnet · Fair-Launch Mainnet: Q1 2027 (72h Pre-Published Binary Window)</strong>
+  <strong>Live 4-Node Global Public Testnet v2 (EU + US) · Fair-Launch Mainnet: Q1 2027 (72h Pre-Published Binary Window)</strong>
 </div>
 
 ---
@@ -43,7 +43,8 @@ Supernova enforces explicit versioned witness programs encoded in **Bech32m** (`
 | **`v1`** *(default)* | **ML-DSA-87** | NIST FIPS 204 (CNSA 2.0 Level 5) | Default high-security receive & spend tier |
 | **`v2`** | **SLH-DSA-SHAKE-256s** | NIST FIPS 205 (Level 5) | Hash-only Cold Vault with **zero lattice assumptions** |
 | **`v3`** | **Timelocked Recovery Vault** | ML-DSA-87 + SLH-DSA-256s | Delayed hot-key spend + **0-delay emergency SLH-DSA recovery sweep** with atomic mempool RBF displacement |
-| **`v4..=v15`** | Reserved soft-fork tiers | Future upgrades | Reserved for future consensus upgrades |
+| **`v4`** | **SHA-256 HTLC** | ML-DSA / SLH-DSA + SHA-256 | Consensus-enforced **trustless `BTC ↔ SNV` atomic swaps** (`OP_SHA256` P2WSH compatible, authoritative confirmation-height refund timelock) |
+| **`v5..=v15`** | Reserved soft-fork tiers | Future upgrades | Reserved for future consensus upgrades |
 
 Key Layer-1 features:
 - **SegWit v2 Witness Separation:** Non-malleable `txid` vs `wtxid`, mandatory coinbase witness commitments, per-input post-quantum witnesses for multi-address UTXO consolidation, and archival witness pruning.
@@ -64,7 +65,7 @@ Supernova `v1.0` delivers the complete Layer-1 post-quantum Proof-of-Work protoc
 | Component | Release | Scope |
 |---|---|---|
 | **L1 Consensus & SHA3-512 PoW** | `v1.0` | Per-block 512-bit integer LWMA-1 difficulty, 72h genesis activation window, 256-bit `Work`, atomic multi-tree sled reorgs |
-| **Post-Quantum Signatures & `v0`–`v3` Vaults** | `v1.0` | Finalized NIST FIPS 204 (ML-DSA-65/87) & FIPS 205 (SLH-DSA-256s), SegWit v2 witnesses, fail-closed `v3` Recovery Vaults with atomic 0-delay RBF sweep |
+| **Post-Quantum Signatures, `v0`–`v3` Vaults & `v4` HTLC Swaps** | `v1.0` | Finalized NIST FIPS 204 (ML-DSA-65/87) & FIPS 205 (SLH-DSA-256s), SegWit v2 witnesses, fail-closed `v3` Recovery Vaults with atomic 0-delay RBF sweep, and consensus `v4` SHA-256 HTLC atomic swaps (`supernova-swap-maker` + `/swap`) |
 | **P2P Networking & Header-First IBD** | `v1.0` | libp2p Noise XX transport with PQ-authenticated peer handshake, multi-batch header/block sync, and per-peer DoS rate limiting |
 | **Wallet, CLI & Solo Mining** | `v1.0` | Deterministic 24-word BIP39 PQ HD `wallet` (Argon2id + AES-256-GCM), multi-address consolidation, Bearer-authenticated `supernova-cli`, native SHA3-512 `supernova-miner` |
 | **Indexer, Explorer & MCP Server** | `v1.0` | Live EU testnet cluster, PostgreSQL indexer (`indexer.supernovanetwork.xyz`), block explorer, and `@supernova/mcp-server` |
@@ -86,7 +87,7 @@ cargo build --release --locked \
   -p supernova-node --bin supernova-node \
   -p supernova-cli --bin supernova-cli \
   -p miner --bin supernova-miner \
-  -p wallet --bin supernova-wallet \
+  -p wallet --bin supernova-wallet --bin supernova-swap-maker \
   -p quantum_validation --bin quantum_validation
 
 # Run live NIST FIPS 203/204/205 cryptographic self-check
