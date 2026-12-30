@@ -136,24 +136,28 @@
     {
       "id": "SM-CORE-07",
       "crate": "supernova-core",
-      "symbol": "SupernovaHTLC / HTLCState",
-      "file": "supernova-core/src/atomic_swap/htlc.rs",
+      "symbol": "OutputDescriptor::verify_v4_htlc_spend_authoritative & SupernovaHTLC / HTLCState",
+      "file": "supernova-core/src/types/witness_program.rs, supernova-core/src/atomic_swap/htlc.rs",
       "lines": "36, 89-100, 213-295",
       "category": "unenforced-enum",
       "severity": "P0",
       "status": "verified-and-hardened",
-      "used_by_nodes": false,
+      "used_by_nodes": true,
       "spec": "specs/AtomicSwapHTLC.tla",
       "verified_cfg": "specs/AtomicSwapHTLC.cfg",
       "broken_cfgs": [
-        "specs/AtomicSwapHTLCBroken.cfg"
+        "specs/AtomicSwapHTLCBroken.cfg",
+        "specs/AtomicSwapHTLCForgedHeight.cfg",
+        "specs/AtomicSwapHTLCBadPreimage.cfg"
       ],
       "invariants": [
         "MutualExclusionOutcome",
         "HtlcSyncedWithSwap",
-        "ExpiredIsRefundable"
+        "ExpiredIsRefundable",
+        "RefundNeverBeforeDelay",
+        "ClaimRequiresValidPreimage"
       ],
-      "defect": "HTLCState::Expired -> Refunded was rejected by update_state() and verify_refund() (dead-end trapping funds)."
+      "defect": "HTLCState::Expired -> Refunded was rejected by update_state() and verify_refund() (dead-end trapping funds); v4 consensus HTLC enforces constant-time SHA-256 preimage verification and authoritative UTXO confirmation height timelock."
     },
     {
       "id": "SM-CORE-08",

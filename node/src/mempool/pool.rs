@@ -231,7 +231,12 @@ impl TransactionPool {
                     .inputs()
                     .get(idx)
                     .and_then(|inp| inp.witness().first())
-                    .filter(|raw| !(raw.len() >= 4 && raw[..4] == *b"SNIG"))
+                    .filter(|raw| {
+                        !(raw.len() >= 4
+                            && (raw[..4] == *b"SNIG"
+                                || raw[..4]
+                                    == supernova_core::types::witness_program::HTLC_WITNESS_MAGIC))
+                    })
                     .and_then(|raw| {
                         supernova_core::types::witness_program::VaultSpendWitness::decode(raw).ok()
                     })

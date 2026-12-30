@@ -88,11 +88,12 @@ pub struct ConsensusCapabilityManifest {
 }
 
 impl ConsensusCapabilityManifest {
-    /// Canonical capability manifest for Supernova Mainnet (Jan 3, 2027 genesis).
+    /// Canonical capability manifest for Supernova Mainnet.
     ///
     /// - `v0` (ML-DSA-65), `v1` (ML-DSA-87 default), `v2` (SLH-DSA-256s Cold Vault),
-    ///   and `v3` (Timelocked Recovery Vault) are active from genesis Block `#0`.
-    /// - `v4` (Opt-In PQ Shielded Pool + Proof of Disclosure) is **fail-closed (`enabled = false`)**
+    ///   `v3` (Timelocked Recovery Vault), and `v4` (Consensus SHA-256 HTLC for trustless
+    ///   BTC-to-SNV atomic swaps) are active from genesis Block `#0`.
+    /// - `v5` (Opt-In PQ Shielded Pool + Proof of Disclosure) is **fail-closed (`enabled = false`)**
     ///   until its independent ZK audit and soft-fork activation height are locked.
     pub fn mainnet(genesis_hash: [u8; 32]) -> Self {
         Self {
@@ -153,10 +154,17 @@ impl ConsensusCapabilityManifest {
                 enabled: true,
                 max_witness_bytes: 65_536,
             },
-            // Phase 1 opt-in shielded privacy tier — explicitly fail-closed until audited soft-fork
             WitnessCapability {
                 witness_version: 4,
-                name: "v4_pq_shielded_pool_reserved".to_string(),
+                name: "v4_sha256_htlc".to_string(),
+                activation_height: 0,
+                enabled: true,
+                max_witness_bytes: 65_536,
+            },
+            // Phase 1 opt-in shielded privacy tier — explicitly fail-closed until audited soft-fork
+            WitnessCapability {
+                witness_version: 5,
+                name: "v5_pq_shielded_pool_reserved".to_string(),
                 activation_height: u64::MAX,
                 enabled: false,
                 max_witness_bytes: 0,
@@ -232,14 +240,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mainnet_enables_v0_to_v3_and_fails_closed_on_v4() {
+    fn mainnet_enables_v0_to_v4_and_fails_closed_on_v5() {
         let manifest = ConsensusCapabilityManifest::mainnet([0x11; 32]);
-        for v in 0..=3u8 {
+        for v in 0..=4u8 {
             assert!(manifest.check_witness_version(v, 0).is_ok());
         }
         assert!(matches!(
-            manifest.check_witness_version(4, 1_000_000),
-            Err(CapabilityError::VersionDisabled { version: 4, .. })
+            manifest.check_witness_version(5, 1_000_000),
+            Err(CapabilityError::VersionDisabled { version: 5, .. })
         ));
         assert!(matches!(
             manifest.check_witness_version(9, 0),
@@ -252,7 +260,7 @@ mod tests {
         let m1 = ConsensusCapabilityManifest::mainnet([0x11; 32]);
         let m2 = ConsensusCapabilityManifest::testnet([0x11; 32]);
         let mut m3 = m1.clone();
-        m3.capabilities[4].enabled = true;
+        m3.capabilities[5].enabled = true;
 
         assert_ne!(m1.manifest_digest(), m2.manifest_digest());
         assert_ne!(m1.manifest_digest(), m3.manifest_digest());

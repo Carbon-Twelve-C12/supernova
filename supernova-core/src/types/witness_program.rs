@@ -8,9 +8,13 @@
 //!   (zero lattice assumptions — relies solely on SHAKE-256/Keccak security)
 //! - `v3` (`0x03`): Opt-in **Timelocked Recovery Vault** (`OP_VAULT`-style:
 //!   4-byte LE delay_blocks + 32-byte commitment to `hot_pk_hash || recovery_pk_hash`)
-//! - `v4..=v15` (`0x04..=0x0F`): Reserved soft-fork upgrade slots for future
+//! - `v4` (`0x04`): Consensus-enforced **SHA-256 HTLC** (cross-chain Bitcoin-compatible
+//!   atomic swaps: 4-byte LE refund_delay_blocks + 32-byte commitment to
+//!   `(sha256_hashlock, claim_pk_hash, refund_pk_hash)`)
+//! - `v5..=v15` (`0x05..=0x0F`): Reserved soft-fork upgrade slots for future
 //!   schemes (e.g., FIPS 206 FN-DSA, STARK-aggregated witnesses).
 
+use crate::crypto::domain_hash::{DomainHasher, DomainTag};
 use crate::crypto::quantum::{
     verify_quantum_signature, QuantumParameters, QuantumScheme, SlhDsaVaultKeyPair,
     ML_DSA_65_PK_LEN, ML_DSA_87_PK_LEN, SLH_DSA_256S_PK_LEN,
@@ -18,7 +22,9 @@ use crate::crypto::quantum::{
 use crate::types::transaction::SignatureSchemeType;
 use bech32::{self, FromBase32, ToBase32, Variant};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use sha3::{Digest, Sha3_256, Sha3_512};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 /// Errors returned when parsing, encoding, or verifying versioned output descriptors.
@@ -70,6 +76,18 @@ pub enum WitnessProgramError {
 
     #[error("Vault signature verification failed")]
     VaultSignatureInvalid,
+
+    #[error("HTLC refund timelock not elapsed: current height {current_height} < unlock height {unlock_height}")]
+    HtlcTimelockNotElapsed {
+        current_height: u64,
+        unlock_height: u64,
+    },
+
+    #[error("Invalid HTLC witness: {0}")]
+    InvalidHtlcWitness(String),
+
+    #[error("HTLC signature verification failed")]
+    HtlcSignatureInvalid,
 }
 
 /// Explicit 1-byte Witness Version prefix (`0x00..=0x0F`).
@@ -83,7 +101,9 @@ pub enum WitnessVersion {
     V2SlhDsa256sVault,
     /// `v3`: Opt-in Timelocked Recovery Vault (`delay_blocks` + hot/recovery commitment)
     V3RecoveryVault,
-    /// `v4..=v15`: Forward-compatible soft-fork upgrade slots
+    /// `v4`: Consensus-enforced SHA-256 HTLC for trustless cross-chain atomic swaps
+    V4Htlc,
+    /// `v5..=v15`: Forward-compatible soft-fork upgrade slots
     ReservedSoftFork(u8),
 }
 
@@ -95,7 +115,8 @@ impl WitnessVersion {
             1 => Ok(Self::V1MlDsa87),
             2 => Ok(Self::V2SlhDsa256sVault),
             3 => Ok(Self::V3RecoveryVault),
-            4..=15 => Ok(Self::ReservedSoftFork(byte)),
+            4 => Ok(Self::V4Htlc),
+            5..=15 => Ok(Self::ReservedSoftFork(byte)),
             other => Err(WitnessProgramError::InvalidVersion(other)),
         }
     }
@@ -107,11 +128,12 @@ impl WitnessVersion {
             Self::V1MlDsa87 => 1,
             Self::V2SlhDsa256sVault => 2,
             Self::V3RecoveryVault => 3,
+            Self::V4Htlc => 4,
             Self::ReservedSoftFork(v) => v,
         }
     }
 
-    /// Returns `true` if this version is a reserved future soft-fork slot (`v4..=v15`).
+    /// Returns `true` if this version is a reserved future soft-fork slot (`v5..=v15`).
     pub const fn is_reserved_soft_fork(self) -> bool {
         matches!(self, Self::ReservedSoftFork(_))
     }
@@ -142,12 +164,37 @@ pub fn recovery_vault_commitment(hot_pubkey: &[u8], recovery_pubkey: &[u8]) -> [
     out
 }
 
+/// Compute the canonical 32-byte `v4` SHA-256 HTLC commitment binding a Bitcoin-compatible
+/// SHA-256 hashlock, the claimer's post-quantum public-key commitment, and the refunder's
+/// post-quantum public-key commitment using length-prefixed [`DomainHasher`].
+pub fn htlc_v4_commitment(
+    sha256_hashlock: &[u8; 32],
+    claim_pubkey_hash: &[u8; 32],
+    refund_pubkey_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = DomainHasher::new(DomainTag::HtlcV4Commitment);
+    hasher
+        .update_part(sha256_hashlock)
+        .update_part(claim_pubkey_hash)
+        .update_part(refund_pubkey_hash);
+    hasher.finalize_32()
+}
+
+/// Compute the Bitcoin-compatible SHA-256 hashlock (`SHA-256(preimage)`) for a `v4` HTLC.
+pub fn htlc_sha256_hashlock(preimage: &[u8; 32]) -> [u8; 32] {
+    let digest = Sha256::digest(preimage);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// Versioned post-quantum output descriptor committed in `TransactionOutput::pub_key_script`.
 ///
 /// Canonical wire encoding: `[version: u8][program_len: u8][program: program_len bytes]`.
 /// - `v0`/`v1`/`v2`: 34 bytes (`[ver, 0x20, <32-byte SHA3-512(pk)[..32]>]`)
 /// - `v3`: 38 bytes (`[0x03, 0x24, <4-byte LE delay_blocks>, <32-byte vault_commitment>]`)
-/// - `v4..=v15`: `2 + program.len()` bytes (`2 <= program.len() <= 40`, matching BIP-141)
+/// - `v4`: 38 bytes (`[0x04, 0x24, <4-byte LE refund_delay_blocks>, <32-byte htlc_commitment>]`)
+/// - `v5..=v15`: `2 + program.len()` bytes (`2 <= program.len() <= 40`, matching BIP-141)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OutputDescriptor {
     pub version: WitnessVersion,
@@ -259,9 +306,58 @@ impl OutputDescriptor {
         })
     }
 
-    /// Build a reserved future soft-fork descriptor (`v4..=v15`).
+    /// Build a `v4` consensus-enforced SHA-256 HTLC output descriptor from key commitments.
+    ///
+    /// - Claim path: reveal 32-byte `preimage` (`SHA-256(preimage) == sha256_hashlock`) +
+    ///   valid post-quantum signature from `claim_pubkey` (0 delay).
+    /// - Refund path: after `utxo_confirm_height + refund_delay_blocks`, valid post-quantum
+    ///   signature from `refund_pubkey` (no preimage required).
+    pub fn p2pq_htlc_sha256(
+        refund_delay_blocks: u32,
+        sha256_hashlock: [u8; 32],
+        claim_pubkey_hash: [u8; 32],
+        refund_pubkey_hash: [u8; 32],
+    ) -> Result<Self, WitnessProgramError> {
+        if refund_delay_blocks == 0 {
+            return Err(WitnessProgramError::MalformedScript(
+                "HTLC refund_delay_blocks must be > 0".to_string(),
+            ));
+        }
+        let commitment = htlc_v4_commitment(
+            &sha256_hashlock,
+            &claim_pubkey_hash,
+            &refund_pubkey_hash,
+        );
+        let mut program = Vec::with_capacity(36);
+        program.extend_from_slice(&refund_delay_blocks.to_le_bytes());
+        program.extend_from_slice(&commitment);
+        Ok(Self {
+            version: WitnessVersion::V4Htlc,
+            program,
+        })
+    }
+
+    /// Build a `v4` consensus-enforced SHA-256 HTLC output descriptor from raw PQ public keys
+    /// (ML-DSA-65, ML-DSA-87, or SLH-DSA-256s), validating key lengths and non-degeneracy.
+    pub fn p2pq_htlc_sha256_from_pubkeys(
+        refund_delay_blocks: u32,
+        sha256_hashlock: [u8; 32],
+        claim_pubkey: &[u8],
+        refund_pubkey: &[u8],
+    ) -> Result<Self, WitnessProgramError> {
+        validate_htlc_pubkey(claim_pubkey)?;
+        validate_htlc_pubkey(refund_pubkey)?;
+        Self::p2pq_htlc_sha256(
+            refund_delay_blocks,
+            sha256_hashlock,
+            pq_pubkey_commitment(claim_pubkey),
+            pq_pubkey_commitment(refund_pubkey),
+        )
+    }
+
+    /// Build a reserved future soft-fork descriptor (`v5..=v15`).
     pub fn reserved_soft_fork(version: u8, program: Vec<u8>) -> Result<Self, WitnessProgramError> {
-        if !(4..=15).contains(&version) {
+        if !(5..=15).contains(&version) {
             return Err(WitnessProgramError::InvalidVersion(version));
         }
         if !(2..=40).contains(&program.len()) {
@@ -334,6 +430,21 @@ impl OutputDescriptor {
                     ));
                 }
             }
+            WitnessVersion::V4Htlc => {
+                if program.len() != 36 {
+                    return Err(WitnessProgramError::InvalidProgramLength {
+                        version: version_byte,
+                        expected: 36,
+                        actual: program.len(),
+                    });
+                }
+                let delay = u32::from_le_bytes([program[0], program[1], program[2], program[3]]);
+                if delay == 0 {
+                    return Err(WitnessProgramError::MalformedScript(
+                        "HTLC refund_delay_blocks cannot be zero".to_string(),
+                    ));
+                }
+            }
             WitnessVersion::ReservedSoftFork(_) => {
                 if !(2..=40).contains(&program.len()) {
                     return Err(WitnessProgramError::InvalidProgramLength {
@@ -384,6 +495,31 @@ impl OutputDescriptor {
         script.extend_from_slice(&payload[1..]);
         let desc = Self::from_script_pubkey(&script)?;
         Ok((hrp, desc))
+    }
+
+    /// Extract the configured `refund_delay_blocks` if this is a `V4Htlc`.
+    pub fn htlc_refund_delay_blocks(&self) -> Option<u32> {
+        if self.version == WitnessVersion::V4Htlc && self.program.len() == 36 {
+            Some(u32::from_le_bytes([
+                self.program[0],
+                self.program[1],
+                self.program[2],
+                self.program[3],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    /// Extract the 32-byte HTLC commitment from a `V4Htlc` descriptor.
+    pub fn htlc_commitment_bytes(&self) -> Option<[u8; 32]> {
+        if self.version == WitnessVersion::V4Htlc && self.program.len() == 36 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&self.program[4..36]);
+            Some(out)
+        } else {
+            None
+        }
     }
 
     /// Extract the configured delay_blocks if this is a `V3RecoveryVault`.
@@ -482,9 +618,19 @@ impl OutputDescriptor {
                     security_level,
                 })
             }
+            WitnessVersion::V4Htlc => {
+                // Spending a V4 HTLC requires an `HtlcSpendWitness` (either a valid
+                // SHA-256 preimage + claim key signature, or an elapsed refund timelock +
+                // refund key signature).
+                Err(WitnessProgramError::SchemeMismatch {
+                    version: 4,
+                    scheme,
+                    security_level,
+                })
+            }
             WitnessVersion::ReservedSoftFork(_) => {
                 // BIP-141 forward-compatible soft-fork rule: unknown witness versions
-                // v4..v15 are treated as valid by older consensus rules so future
+                // v5..v15 are treated as valid by older consensus rules so future
                 // schemes (FN-DSA / STARK witnesses) deploy as clean soft forks.
                 Ok(())
             }
@@ -600,6 +746,329 @@ impl OutputDescriptor {
                 verify_vault_witness_signature_only(sighash, witness)
             }
         }
+    }
+
+    /// Verify a full `v4` SHA-256 HTLC spend against `sighash` at `current_height`.
+    ///
+    /// Standalone helper for off-chain / unit-test callers where no UTXO DB is attached.
+    /// Consensus code MUST call [`OutputDescriptor::verify_v4_htlc_spend_authoritative`]
+    /// with the authoritative UTXO DB confirmation height (which fails closed on `None`
+    /// for refund spends).
+    pub fn verify_v4_htlc_spend(
+        &self,
+        sighash: &[u8; 32],
+        witness: &HtlcSpendWitness,
+        current_height: u64,
+    ) -> Result<(), WitnessProgramError> {
+        let inferred_height = match witness.path {
+            HtlcSpendPath::Claim { .. } => None,
+            HtlcSpendPath::Refund {
+                utxo_confirm_height,
+                ..
+            } => Some(utxo_confirm_height),
+        };
+        self.verify_v4_htlc_spend_authoritative(sighash, witness, current_height, inferred_height)
+    }
+
+    /// Authoritative consensus verification of a `v4` SHA-256 HTLC spend.
+    ///
+    /// - **Claim path**: hashes the revealed 32-byte `preimage` with SHA-256 (1:1 compatible
+    ///   with Bitcoin `OP_SHA256` P2WSH), checks the `(hashlock, claim_pk_hash, refund_pk_hash)`
+    ///   commitment in constant time, and verifies the claimer's PQ signature over
+    ///   `htlc_claim_sighash(sighash, &preimage)`. Succeeds with 0 delay once funded.
+    /// - **Refund path**: requires `authoritative_utxo_confirm_height = Some(db_height)`
+    ///   (fail-closed on `None`), enforces `utxo_confirm_height == db_height` and
+    ///   `current_height >= db_height + refund_delay_blocks`, checks the commitment in
+    ///   constant time, and verifies the refunder's PQ signature over
+    ///   `htlc_refund_sighash(sighash, &hashlock)`.
+    pub fn verify_v4_htlc_spend_authoritative(
+        &self,
+        sighash: &[u8; 32],
+        witness: &HtlcSpendWitness,
+        current_height: u64,
+        authoritative_utxo_confirm_height: Option<u64>,
+    ) -> Result<(), WitnessProgramError> {
+        if self.version != WitnessVersion::V4Htlc {
+            return Err(WitnessProgramError::InvalidHtlcWitness(format!(
+                "expected V4Htlc descriptor, got {:?}",
+                self.version
+            )));
+        }
+        let refund_delay_blocks = self.htlc_refund_delay_blocks().ok_or_else(|| {
+            WitnessProgramError::MalformedScript("missing v4 refund_delay_blocks".to_string())
+        })?;
+        let expected_commitment = self.htlc_commitment_bytes().ok_or_else(|| {
+            WitnessProgramError::MalformedScript("missing v4 HTLC commitment".to_string())
+        })?;
+
+        validate_htlc_pubkey(&witness.signer_pubkey)?;
+        let signer_pk_hash = pq_pubkey_commitment(&witness.signer_pubkey);
+
+        match &witness.path {
+            HtlcSpendPath::Claim {
+                preimage,
+                refund_pubkey_hash,
+            } => {
+                let hashlock = htlc_sha256_hashlock(preimage);
+                let actual_commitment =
+                    htlc_v4_commitment(&hashlock, &signer_pk_hash, refund_pubkey_hash);
+                if !bool::from(actual_commitment.ct_eq(&expected_commitment)) {
+                    return Err(WitnessProgramError::CommitmentMismatch);
+                }
+                verify_htlc_witness_signature_only(sighash, witness)
+            }
+            HtlcSpendPath::Refund {
+                hashlock,
+                claim_pubkey_hash,
+                utxo_confirm_height,
+            } => {
+                let effective_confirm_height = match authoritative_utxo_confirm_height {
+                    Some(db_height) => {
+                        if *utxo_confirm_height != db_height {
+                            return Err(WitnessProgramError::InvalidHtlcWitness(format!(
+                                "witness utxo_confirm_height ({}) does not match authoritative UTXO height ({})",
+                                utxo_confirm_height, db_height
+                            )));
+                        }
+                        db_height
+                    }
+                    None => {
+                        return Err(WitnessProgramError::InvalidHtlcWitness(
+                            "authoritative UTXO confirmation height is required for v4 HTLC refund"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let unlock_height = effective_confirm_height
+                    .checked_add(refund_delay_blocks as u64)
+                    .ok_or_else(|| {
+                        WitnessProgramError::InvalidHtlcWitness(
+                            "HTLC refund unlock height overflow".to_string(),
+                        )
+                    })?;
+                if current_height < unlock_height {
+                    return Err(WitnessProgramError::HtlcTimelockNotElapsed {
+                        current_height,
+                        unlock_height,
+                    });
+                }
+
+                let actual_commitment =
+                    htlc_v4_commitment(hashlock, claim_pubkey_hash, &signer_pk_hash);
+                if !bool::from(actual_commitment.ct_eq(&expected_commitment)) {
+                    return Err(WitnessProgramError::CommitmentMismatch);
+                }
+                verify_htlc_witness_signature_only(sighash, witness)
+            }
+        }
+    }
+}
+
+/// Validate that a public key is an allowed non-degenerate post-quantum HTLC signer key
+/// (ML-DSA-65, ML-DSA-87, or SLH-DSA-SHAKE-256s).
+pub fn validate_htlc_pubkey(public_key: &[u8]) -> Result<(), WitnessProgramError> {
+    match public_key.len() {
+        ML_DSA_65_PK_LEN | ML_DSA_87_PK_LEN => {
+            if crate::crypto::quantum::is_degenerate_mldsa_pubkey(public_key) {
+                return Err(WitnessProgramError::MalformedScript(
+                    "degenerate ML-DSA HTLC public key (all-zero t1 vector)".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        SLH_DSA_256S_PK_LEN => Ok(()),
+        actual => Err(WitnessProgramError::InvalidPublicKeyLength {
+            expected: ML_DSA_87_PK_LEN,
+            actual,
+        }),
+    }
+}
+
+/// Domain-separated sighash for `v4` SHA-256 HTLC claim spends.
+/// Commits to both the transaction sighash and the revealed 32-byte preimage.
+pub fn htlc_claim_sighash(tx_sighash: &[u8; 32], preimage: &[u8; 32]) -> [u8; 32] {
+    let mut h = DomainHasher::new(DomainTag::HtlcClaimSighash);
+    h.update_part(tx_sighash).update_part(preimage);
+    h.finalize_32()
+}
+
+/// Domain-separated sighash for `v4` SHA-256 HTLC refund spends.
+/// Commits to both the transaction sighash and the committed 32-byte hashlock.
+pub fn htlc_refund_sighash(tx_sighash: &[u8; 32], hashlock: &[u8; 32]) -> [u8; 32] {
+    let mut h = DomainHasher::new(DomainTag::HtlcRefundSighash);
+    h.update_part(tx_sighash).update_part(hashlock);
+    h.finalize_32()
+}
+
+/// Check that an `HtlcSpendWitness` carries a canonical `(scheme, security_level, pubkey_len, sig_len)`
+/// tuple, preventing third-party `wtxid` malleability in both relay and consensus.
+pub fn htlc_witness_has_standard_form(witness: &HtlcSpendWitness) -> bool {
+    match (witness.signer_scheme, witness.signer_security_level) {
+        (SignatureSchemeType::Dilithium, 3) => {
+            witness.signer_pubkey.len() == ML_DSA_65_PK_LEN
+                && !crate::crypto::quantum::is_degenerate_mldsa_pubkey(&witness.signer_pubkey)
+                && QuantumParameters {
+                    scheme: QuantumScheme::Dilithium,
+                    security_level: 3,
+                }
+                .expected_signature_length()
+                .map(|len| witness.signature.len() == len)
+                .unwrap_or(false)
+        }
+        (SignatureSchemeType::Dilithium, 5) => {
+            witness.signer_pubkey.len() == ML_DSA_87_PK_LEN
+                && !crate::crypto::quantum::is_degenerate_mldsa_pubkey(&witness.signer_pubkey)
+                && QuantumParameters {
+                    scheme: QuantumScheme::Dilithium,
+                    security_level: 5,
+                }
+                .expected_signature_length()
+                .map(|len| witness.signature.len() == len)
+                .unwrap_or(false)
+        }
+        (SignatureSchemeType::SlhDsaVault, 5) => {
+            witness.signer_pubkey.len() == SLH_DSA_256S_PK_LEN
+                && witness.signature.len() == crate::crypto::quantum::SLH_DSA_256S_SIG_LEN
+        }
+        _ => false,
+    }
+}
+
+/// Standalone cryptographic verification of an `HtlcSpendWitness` signature (without UTXO lookup).
+pub fn verify_htlc_witness_signature_only(
+    sighash: &[u8; 32],
+    witness: &HtlcSpendWitness,
+) -> Result<(), WitnessProgramError> {
+    if !htlc_witness_has_standard_form(witness) {
+        return Err(WitnessProgramError::SchemeMismatch {
+            version: 4,
+            scheme: witness.signer_scheme,
+            security_level: witness.signer_security_level,
+        });
+    }
+    let digest = match &witness.path {
+        HtlcSpendPath::Claim { preimage, .. } => htlc_claim_sighash(sighash, preimage),
+        HtlcSpendPath::Refund { hashlock, .. } => htlc_refund_sighash(sighash, hashlock),
+    };
+    let ok = match (witness.signer_scheme, witness.signer_security_level) {
+        (SignatureSchemeType::Dilithium, level @ (3 | 5)) => verify_quantum_signature(
+            &witness.signer_pubkey,
+            &digest,
+            &witness.signature,
+            QuantumParameters {
+                scheme: QuantumScheme::Dilithium,
+                security_level: level,
+            },
+        )
+        .map_err(|_| WitnessProgramError::HtlcSignatureInvalid)?,
+        (SignatureSchemeType::SlhDsaVault, 5) => {
+            SlhDsaVaultKeyPair::verify(&witness.signer_pubkey, &digest, &witness.signature)
+                .map_err(|_| WitnessProgramError::HtlcSignatureInvalid)?
+        }
+        (other, level) => {
+            return Err(WitnessProgramError::SchemeMismatch {
+                version: 4,
+                scheme: other,
+                security_level: level,
+            });
+        }
+    };
+    if !ok {
+        return Err(WitnessProgramError::HtlcSignatureInvalid);
+    }
+    Ok(())
+}
+
+/// 4-byte magic prefix tagging a `v4` SHA-256 HTLC spend witness (`HTLC || bincode(HtlcSpendWitness)`).
+pub const HTLC_WITNESS_MAGIC: [u8; 4] = *b"HTLC";
+
+/// Maximum serialized byte size of an `HtlcSpendWitness` (covers SLH-DSA-256s sig + overhead).
+pub const MAX_HTLC_WITNESS_BYTES: u64 = 64 * 1024;
+
+/// Which authorization branch is exercised to spend a `v4` SHA-256 HTLC output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HtlcSpendPath {
+    /// Immediate claim by revealing the 32-byte `preimage` (`SHA-256(preimage) == hashlock`)
+    /// along with the committed claim key signature and the counterparty's `refund_pubkey_hash`.
+    Claim {
+        preimage: [u8; 32],
+        refund_pubkey_hash: [u8; 32],
+    },
+    /// Post-timeout refund by the committed refund key once
+    /// `current_height >= utxo_confirm_height + refund_delay_blocks`.
+    Refund {
+        hashlock: [u8; 32],
+        claim_pubkey_hash: [u8; 32],
+        utxo_confirm_height: u64,
+    },
+}
+
+/// Wire witness payload carried in `TransactionInput::witness[0]` (prefixed with [`HTLC_WITNESS_MAGIC`])
+/// for spending a `v4` SHA-256 HTLC UTXO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtlcSpendWitness {
+    pub path: HtlcSpendPath,
+    pub signer_pubkey: Vec<u8>,
+    pub signer_scheme: SignatureSchemeType,
+    pub signer_security_level: u8,
+    pub signature: Vec<u8>,
+}
+
+impl HtlcSpendWitness {
+    /// Serialize this HTLC witness with the canonical [`HTLC_WITNESS_MAGIC`] prefix.
+    pub fn encode(&self) -> Result<Vec<u8>, WitnessProgramError> {
+        let payload = bincode::serialize(self)
+            .map_err(|e| WitnessProgramError::InvalidHtlcWitness(e.to_string()))?;
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&HTLC_WITNESS_MAGIC);
+        out.extend_from_slice(&payload);
+        if out.len() as u64 > MAX_HTLC_WITNESS_BYTES {
+            return Err(WitnessProgramError::InvalidHtlcWitness(format!(
+                "HtlcSpendWitness exceeds max size ({} > {})",
+                out.len(),
+                MAX_HTLC_WITNESS_BYTES
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Decode a tagged `HtlcSpendWitness` from `TransactionInput::witness[0]` with strict
+    /// allocation bounds (`MAX_HTLC_WITNESS_BYTES`) and trailing-byte rejection.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WitnessProgramError> {
+        use bincode::Options;
+        if bytes.len() < 4 || bytes[..4] != HTLC_WITNESS_MAGIC {
+            return Err(WitnessProgramError::InvalidHtlcWitness(
+                "missing HTLC witness magic prefix".to_string(),
+            ));
+        }
+        if bytes.len() as u64 > MAX_HTLC_WITNESS_BYTES {
+            return Err(WitnessProgramError::InvalidHtlcWitness(format!(
+                "HtlcSpendWitness exceeds max size ({} > {})",
+                bytes.len(),
+                MAX_HTLC_WITNESS_BYTES
+            )));
+        }
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_HTLC_WITNESS_BYTES)
+            .reject_trailing_bytes()
+            .deserialize(&bytes[4..])
+            .map_err(|e| WitnessProgramError::InvalidHtlcWitness(e.to_string()))
+    }
+
+    /// Return the revealed 32-byte preimage if this witness exercises the `Claim` path.
+    pub const fn claimed_preimage(&self) -> Option<[u8; 32]> {
+        match self.path {
+            HtlcSpendPath::Claim { preimage, .. } => Some(preimage),
+            HtlcSpendPath::Refund { .. } => None,
+        }
+    }
+
+    /// Extract the revealed 32-byte preimage from a raw witness item, if it is a valid
+    /// `v4` HTLC `Claim` witness. Used by cross-chain swap watchers and wallets to learn
+    /// the Bitcoin preimage from a confirmed Supernova claim transaction.
+    pub fn extract_claimed_preimage(raw_witness: &[u8]) -> Option<[u8; 32]> {
+        Self::decode(raw_witness).ok()?.claimed_preimage()
     }
 }
 
@@ -1180,6 +1649,343 @@ mod tests {
         add("RecoverySweep", state("Recovered", 2, 1, false, sweep(&thief, 2, 1)));
 
         let recorded = include_str!("../../../specs/traces/RecoveryVault.withdraw_and_sweep.jsonl");
+        assert_eq!(trace.join("\n"), recorded.trim_end());
+    }
+
+    #[test]
+    fn test_v4_sha256_htlc_claim_refund_and_anti_malleability() {
+        use crate::consensus::capabilities::NetworkProfile::Regtest;
+        use crate::types::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+        let claimer = MLDSAPrivateKey::from_seed(&[0xD1u8; 32], MLDSASecurityLevel::Level5);
+        let refunder = MLDSAPrivateKey::from_seed(&[0xE2u8; 32], MLDSASecurityLevel::Level3);
+        let attacker = MLDSAPrivateKey::from_seed(&[0xF3u8; 32], MLDSASecurityLevel::Level5);
+
+        let preimage = [0x42u8; 32];
+        let wrong_preimage = [0x99u8; 32];
+        let hashlock = htlc_sha256_hashlock(&preimage);
+        let refund_delay = 144u32;
+        let confirm_height = 500u64;
+
+        let htlc_desc = OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            refund_delay,
+            hashlock,
+            &claimer.public_key().bytes,
+            &refunder.public_key().bytes,
+        )
+        .unwrap();
+
+        // Wire + Bech32m round-trip
+        let script = htlc_desc.to_script_pubkey();
+        assert_eq!(script.len(), 38);
+        assert_eq!(script[0], 0x04);
+        assert_eq!(script[1], 0x24);
+        assert_eq!(OutputDescriptor::from_script_pubkey(&script).unwrap(), htlc_desc);
+        let addr = htlc_desc.to_bech32m("nova").unwrap();
+        let (hrp, decoded) = OutputDescriptor::from_bech32m(&addr).unwrap();
+        assert_eq!(hrp, "nova");
+        assert_eq!(decoded, htlc_desc);
+        assert_eq!(htlc_desc.htlc_refund_delay_blocks(), Some(refund_delay));
+
+        // Zero delay must be rejected
+        assert!(OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            0,
+            hashlock,
+            &claimer.public_key().bytes,
+            &refunder.public_key().bytes,
+        )
+        .is_err());
+
+        let htlc_prevout = TransactionOutput::new(100_000_000, script);
+        let spent = [htlc_prevout.clone()];
+        let dest = OutputDescriptor::p2pq_mldsa87(&claimer.public_key().bytes)
+            .unwrap()
+            .to_script_pubkey();
+
+        let lookup = |txid: &[u8; 32], vout: u32| {
+            if *txid == [0x22u8; 32] && vout == 0 {
+                Some(htlc_prevout.clone())
+            } else {
+                None
+            }
+        };
+        let lookup_with_height = |txid: &[u8; 32], vout: u32| {
+            lookup(txid, vout).map(|o| (o, Some(confirm_height)))
+        };
+
+        // 1. Valid Claim with correct SHA-256 preimage succeeds immediately at height 500
+        let mut claim_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0x22u8; 32], 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(99_900_000, dest.clone())],
+            0,
+        );
+        let claim_digest =
+            htlc_claim_sighash(&claim_tx.signature_hash(Regtest, &spent).unwrap(), &preimage);
+        let claim_sig = claimer.sign(&claim_digest).unwrap();
+        let claim_witness = HtlcSpendWitness {
+            path: HtlcSpendPath::Claim {
+                preimage,
+                refund_pubkey_hash: pq_pubkey_commitment(&refunder.public_key().bytes),
+            },
+            signer_pubkey: claimer.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: claim_sig.bytes,
+        };
+        let raw_claim = claim_witness.encode().unwrap();
+        assert_eq!(HtlcSpendWitness::extract_claimed_preimage(&raw_claim), Some(preimage));
+        claim_tx.inputs_mut()[0].set_witness(vec![raw_claim]);
+        assert!(claim_tx.check_authorization_format().is_ok());
+        assert!(!claim_tx.spends_reserved_soft_fork(lookup));
+        assert!(claim_tx
+            .verify_authorization_with_heights(Regtest, confirm_height, lookup_with_height)
+            .is_ok());
+
+        // 2. Wrong preimage MUST fail CommitmentMismatch
+        let bad_digest = htlc_claim_sighash(
+            &claim_tx.signature_hash(Regtest, &spent).unwrap(),
+            &wrong_preimage,
+        );
+        let bad_witness = HtlcSpendWitness {
+            path: HtlcSpendPath::Claim {
+                preimage: wrong_preimage,
+                refund_pubkey_hash: pq_pubkey_commitment(&refunder.public_key().bytes),
+            },
+            signer_pubkey: claimer.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: claimer.sign(&bad_digest).unwrap().bytes,
+        };
+        assert!(matches!(
+            htlc_desc.verify_v4_htlc_spend_authoritative(
+                &claim_tx.signature_hash(Regtest, &spent).unwrap(),
+                &bad_witness,
+                confirm_height,
+                Some(confirm_height),
+            ),
+            Err(WitnessProgramError::CommitmentMismatch)
+        ));
+
+        // 3. Attacker who knows preimage but NOT claimer's key MUST fail CommitmentMismatch
+        let thief_witness = HtlcSpendWitness {
+            path: HtlcSpendPath::Claim {
+                preimage,
+                refund_pubkey_hash: pq_pubkey_commitment(&refunder.public_key().bytes),
+            },
+            signer_pubkey: attacker.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 5,
+            signature: attacker.sign(&claim_digest).unwrap().bytes,
+        };
+        assert!(matches!(
+            htlc_desc.verify_v4_htlc_spend_authoritative(
+                &claim_tx.signature_hash(Regtest, &spent).unwrap(),
+                &thief_witness,
+                confirm_height,
+                Some(confirm_height),
+            ),
+            Err(WitnessProgramError::CommitmentMismatch)
+        ));
+
+        // 4. Refund path: fail-closed before delay, fail-closed without authoritative height,
+        //    fail-closed on forged utxo_confirm_height, succeed at confirm_height + refund_delay
+        let mut refund_tx = Transaction::new(
+            2,
+            vec![TransactionInput::new([0x22u8; 32], 0, vec![], 0xffff_ffff)],
+            vec![TransactionOutput::new(99_900_000, dest)],
+            0,
+        );
+        let refund_digest =
+            htlc_refund_sighash(&refund_tx.signature_hash(Regtest, &spent).unwrap(), &hashlock);
+        let refund_witness = HtlcSpendWitness {
+            path: HtlcSpendPath::Refund {
+                hashlock,
+                claim_pubkey_hash: pq_pubkey_commitment(&claimer.public_key().bytes),
+                utxo_confirm_height: confirm_height,
+            },
+            signer_pubkey: refunder.public_key().bytes.clone(),
+            signer_scheme: SignatureSchemeType::Dilithium,
+            signer_security_level: 3,
+            signature: refunder.sign(&refund_digest).unwrap().bytes,
+        };
+        assert_eq!(refund_witness.claimed_preimage(), None);
+        refund_tx.inputs_mut()[0].set_witness(vec![refund_witness.encode().unwrap()]);
+        assert!(refund_tx.check_authorization_format().is_ok());
+
+        // Missing authoritative height -> fail closed
+        assert!(refund_tx
+            .verify_authorization_at_height(Regtest, confirm_height + refund_delay as u64, lookup)
+            .is_err());
+        // Premature refund at confirm_height + refund_delay - 1 -> fail closed
+        assert!(refund_tx
+            .verify_authorization_with_heights(
+                Regtest,
+                confirm_height + refund_delay as u64 - 1,
+                lookup_with_height,
+            )
+            .is_err());
+        // Valid refund at confirm_height + refund_delay -> OK!
+        assert!(refund_tx
+            .verify_authorization_with_heights(
+                Regtest,
+                confirm_height + refund_delay as u64,
+                lookup_with_height,
+            )
+            .is_ok());
+
+        // Forged witness utxo_confirm_height = 0 MUST fail even before timeout
+        let mut forged_refund = refund_witness.clone();
+        forged_refund.path = HtlcSpendPath::Refund {
+            hashlock,
+            claim_pubkey_hash: pq_pubkey_commitment(&claimer.public_key().bytes),
+            utxo_confirm_height: 0,
+        };
+        assert!(htlc_desc
+            .verify_v4_htlc_spend_authoritative(
+                &refund_tx.signature_hash(Regtest, &spent).unwrap(),
+                &forged_refund,
+                confirm_height + 10,
+                Some(confirm_height),
+            )
+            .is_err());
+
+        // Relabelled security_level MUST fail relay & consensus (anti-malleability)
+        let mut relabelled = claim_tx.clone();
+        let mut bad_level = claim_witness;
+        bad_level.signer_security_level = 3; // pubkey is ML-DSA-87!
+        relabelled.inputs_mut()[0].set_witness(vec![bad_level.encode().unwrap()]);
+        assert!(relabelled.check_authorization_format().is_err());
+        assert!(relabelled
+            .verify_authorization_with_heights(Regtest, confirm_height, lookup_with_height)
+            .is_err());
+    }
+
+    /// Checks the `v4` SHA-256 HTLC consensus rule against the trace that conforms to
+    /// `specs/AtomicSwapHTLC.tla`.
+    #[test]
+    fn htlc_v4_spends_take_the_steps_of_the_formal_model() {
+        let claimer = MLDSAPrivateKey::from_seed(&[0xD1u8; 32], MLDSASecurityLevel::Level3);
+        let refunder = MLDSAPrivateKey::from_seed(&[0xE2u8; 32], MLDSASecurityLevel::Level3);
+        let preimage = [0x42u8; 32];
+        let bad_preimage = [0x00u8; 32];
+        let hashlock = htlc_sha256_hashlock(&preimage);
+        let claim_pk_hash = pq_pubkey_commitment(&claimer.public_key().bytes);
+        let refund_pk_hash = pq_pubkey_commitment(&refunder.public_key().bytes);
+
+        let htlc = OutputDescriptor::p2pq_htlc_sha256(2, hashlock, claim_pk_hash, refund_pk_hash)
+            .unwrap();
+        let sighash = [9u8; 32];
+
+        let try_claim = |secret: [u8; 32], height: u64, confirmed: u64| {
+            let digest = htlc_claim_sighash(&sighash, &secret);
+            let witness = HtlcSpendWitness {
+                path: HtlcSpendPath::Claim {
+                    preimage: secret,
+                    refund_pubkey_hash: refund_pk_hash,
+                },
+                signer_pubkey: claimer.public_key().bytes.clone(),
+                signer_scheme: SignatureSchemeType::Dilithium,
+                signer_security_level: 3,
+                signature: claimer.sign(&digest).unwrap().bytes,
+            };
+            htlc.verify_v4_htlc_spend_authoritative(&sighash, &witness, height, Some(confirmed))
+                .is_ok()
+        };
+        let try_refund = |claimed_confirm: u64, height: u64, confirmed: u64| {
+            let digest = htlc_refund_sighash(&sighash, &hashlock);
+            let witness = HtlcSpendWitness {
+                path: HtlcSpendPath::Refund {
+                    hashlock,
+                    claim_pubkey_hash: claim_pk_hash,
+                    utxo_confirm_height: claimed_confirm,
+                },
+                signer_pubkey: refunder.public_key().bytes.clone(),
+                signer_scheme: SignatureSchemeType::Dilithium,
+                signer_security_level: 3,
+                signature: refunder.sign(&digest).unwrap().bytes,
+            };
+            htlc.verify_v4_htlc_spend_authoritative(&sighash, &witness, height, Some(confirmed))
+                .is_ok()
+        };
+
+        let state = |swap: &str,
+                     htlc_st: &str,
+                     height: u64,
+                     confirmed: u64,
+                     claimed: bool,
+                     refunded: bool,
+                     premature: bool,
+                     bad_pre: bool| {
+            format!(
+                "\"state\":{{\"swapState\":\"{swap}\",\"htlcState\":\"{htlc_st}\",\
+                 \"height\":{height},\"confirmHeight\":{confirmed},\"claimed\":{claimed},\
+                 \"refunded\":{refunded},\"prematureRefund\":{premature},\
+                 \"badPreimageAccepted\":{bad_pre}}}}}"
+            )
+        };
+
+        let mut trace = vec![format!(
+            "{{{}",
+            state("Initializing", "Created", 1, 0, false, false, false, false)
+        )];
+        let mut add = |action: &str, st: String| {
+            trace.push(format!("{{\"action\":\"{action}\",{st}"));
+        };
+
+        // Branch 1: Fund at height 1 (next block height = 2), reject bad preimage, claim with real preimage.
+        let mut height = 2u64;
+        add(
+            "FundHtlc",
+            state("Funded", "Funded", height, 1, false, false, false, false),
+        );
+        let bad_accepted = try_claim(bad_preimage, height, 1);
+        assert!(!bad_accepted);
+        assert!(try_claim(preimage, height, 1));
+        add(
+            "ClaimSwap",
+            state("Claimed", "Claimed", height, 1, true, false, false, bad_accepted),
+        );
+
+        // Branch 2: Reorg back, re-fund at height 1, verify forged/premature refund rejected,
+        // advance blocks until delay elapses, mark expired, and refund cleanly.
+        add(
+            "Reorg",
+            state("Initializing", "Created", 1, 0, false, false, false, false),
+        );
+        height = 2;
+        add(
+            "FundHtlc",
+            state("Funded", "Funded", height, 1, false, false, false, false),
+        );
+        let forged = (0..=6).any(|claimed| claimed != 1 && try_refund(claimed, height, 1));
+        assert!(!forged);
+        while !try_refund(1, height, 1) {
+            height += 1;
+            add(
+                "AdvanceBlock",
+                state("Funded", "Funded", height, 1, false, false, false, false),
+            );
+        }
+        add(
+            "ExpireHtlc",
+            state("Funded", "Expired", height, 1, false, false, false, false),
+        );
+        add(
+            "RefundSwap",
+            state(
+                "Refunded",
+                "Refunded",
+                height,
+                1,
+                false,
+                true,
+                height < 3 || forged,
+                false,
+            ),
+        );
+
+        let recorded = include_str!("../../../specs/traces/AtomicSwapHTLC.v4_consensus.jsonl");
         assert_eq!(trace.join("\n"), recorded.trim_end());
     }
 }

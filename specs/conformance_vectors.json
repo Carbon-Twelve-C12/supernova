@@ -57,6 +57,15 @@
         "recovery-key-hash"
       ],
       "digest_32_hex": "81629b9ef423d695f9909a895873f013c54881902d5477dc4bcc6b6a72209740"
+    },
+    {
+      "tag": "HtlcV4Commitment",
+      "parts_utf8": [
+        "sha256-hashlock",
+        "claim-key-hash",
+        "refund-key-hash"
+      ],
+      "digest_32_hex": "b6e2d269daaa31444c9f9db7fe655d74650e80f95ed0bd3253370539f533ac24"
     }
   ],
   "descriptor_vectors": [
@@ -83,6 +92,12 @@
       "label": "v3_recovery_vault",
       "delay_blocks": 576,
       "script_pubkey_hex": "032440020000abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "version": 4,
+      "label": "v4_sha256_htlc",
+      "delay_blocks": 144,
+      "script_pubkey_hex": "042490000000abababababababababababababababababababababababababababababababab"
     }
   ],
   "header_mmr_vector": {
@@ -104,29 +119,31 @@
     {
       "network": "supernova-mainnet",
       "genesis_hash_hex": "0101010101010101010101010101010101010101010101010101010101010101",
-      "manifest_digest_hex": "aafe2b62a22e9e532554e019b98284cab4479034a7ea2e5ee05312bfe8a9e6f7",
+      "manifest_digest_hex": "6fcb5357d59cf8d2cac9e2272f110dd5516f67eaee543310bc5678d3685e6225",
       "active_versions": [
         0,
         1,
         2,
-        3
+        3,
+        4
       ],
       "disabled_versions": [
-        4
+        5
       ]
     },
     {
       "network": "supernova-testnet",
       "genesis_hash_hex": "0202020202020202020202020202020202020202020202020202020202020202",
-      "manifest_digest_hex": "a56d1993a437e23bf0a4591224061e511a91d5e1b0d2314e436fa13decb45eb7",
+      "manifest_digest_hex": "43671c3282296fcebe7bf5c4726ee304c3a0d3ebb0d8f5936a58e7874ea1eb05",
       "active_versions": [
         0,
         1,
         2,
-        3
+        3,
+        4
       ],
       "disabled_versions": [
-        4
+        5
       ]
     }
   ]

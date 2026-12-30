@@ -402,11 +402,13 @@ fn verify_sig_data_crypto(
 enum InputAuthorization {
     /// `VaultSpendWitness` for a `v3` recovery vault.
     Vault(crate::types::witness_program::VaultSpendWitness),
+    /// `HtlcSpendWitness` (`HTLC`-tagged) for a `v4` SHA-256 HTLC.
+    Htlc(crate::types::witness_program::HtlcSpendWitness),
     /// Its own `SNIG` signature.
     PerInput(TransactionSignatureData),
     /// The signature that covers the whole transaction.
     TransactionLevel,
-    /// Reserved future soft-fork witness version (`v4..=v15`): consensus leaves the
+    /// Reserved future soft-fork witness version (`v5..=v15`): consensus leaves the
     /// witness stack unconstrained (no legacy `signature_data` required) so future
     /// schemes (STARK proofs, multi-item witnesses, FN-DSA, covenants) deploy as true
     /// soft forks; mempool/wallet relay policy still rejects them.
@@ -673,6 +675,7 @@ impl Transaction {
         let mut spent_outputs = Vec::with_capacity(self.inputs.len());
         let mut own_signatures = Vec::new();
         let mut vault_spends = Vec::new();
+        let mut htlc_spends = Vec::new();
         let mut transaction_signature = None;
         for (i, input) in self.inputs.iter().enumerate() {
             let (prevout, confirm_height) =
@@ -690,6 +693,7 @@ impl Transaction {
                     ))
                 })?;
             let is_vault = descriptor.version == WitnessVersion::V3RecoveryVault;
+            let is_htlc = descriptor.version == WitnessVersion::V4Htlc;
             let key_matches = |sig: &TransactionSignatureData| {
                 descriptor
                     .verify_spend_binding(sig.scheme, sig.security_level, &sig.public_key)
@@ -705,11 +709,14 @@ impl Transaction {
                 InputAuthorization::Vault(witness) if is_vault => {
                     vault_spends.push((i, descriptor, witness, confirm_height));
                 }
-                InputAuthorization::PerInput(sig) if !is_vault => {
+                InputAuthorization::Htlc(witness) if is_htlc => {
+                    htlc_spends.push((i, descriptor, witness, confirm_height));
+                }
+                InputAuthorization::PerInput(sig) if !is_vault && !is_htlc => {
                     key_matches(&sig)?;
                     own_signatures.push(sig);
                 }
-                InputAuthorization::TransactionLevel if !is_vault => {
+                InputAuthorization::TransactionLevel if !is_vault && !is_htlc => {
                     let sig = self.signature_data.as_ref().ok_or_else(|| {
                         TransactionError::InvalidSignature(
                             "transaction carries no signature".to_string(),
@@ -755,11 +762,26 @@ impl Transaction {
                     ))
                 })?;
         }
+        for (i, descriptor, witness, confirm_height) in &htlc_spends {
+            descriptor
+                .verify_v4_htlc_spend_authoritative(
+                    &message,
+                    witness,
+                    current_height,
+                    *confirm_height,
+                )
+                .map_err(|e| {
+                    TransactionError::InvalidSignature(format!(
+                        "input {} failed v4 SHA-256 HTLC authorization: {}",
+                        i, e
+                    ))
+                })?;
+        }
         Ok(())
     }
 
     /// Read how `input` is authorized. `spent_version` is the version of the output it spends,
-    /// if known. For a reserved version (`v4..=v15`), consensus leaves the witness stack
+    /// if known. For a reserved version (`v5..=v15`), consensus leaves the witness stack
     /// unconstrained (arbitrary item count, arbitrary bytes, no legacy `signature_data` required)
     /// so future schemes (multi-item Tapscript/P2MR, STARK aggregate proofs, FN-DSA) can deploy
     /// as true soft forks without hitting legacy `SNIG` or 1-item witness caps.
@@ -775,6 +797,16 @@ impl Transaction {
             [] => Ok(InputAuthorization::TransactionLevel),
             [raw] if raw.starts_with(&INPUT_SIG_WITNESS_MAGIC) => {
                 decode_input_sig_witness(raw).map(InputAuthorization::PerInput)
+            }
+            [raw] if raw.starts_with(&crate::types::witness_program::HTLC_WITNESS_MAGIC) => {
+                crate::types::witness_program::HtlcSpendWitness::decode(raw)
+                    .map(InputAuthorization::Htlc)
+                    .map_err(|e| {
+                        TransactionError::InvalidSignature(format!(
+                            "input {} has a malformed v4 HTLC witness: {}",
+                            index, e
+                        ))
+                    })
             }
             [raw] => crate::types::witness_program::VaultSpendWitness::decode(raw)
                 .map(InputAuthorization::Vault)
@@ -828,6 +860,10 @@ impl Transaction {
                     standard &= witness.signer_scheme != SignatureSchemeType::SlhDsaVault
                         || witness.signer_security_level == SLH_DSA_VAULT_LEVEL;
                 }
+                InputAuthorization::Htlc(witness) => {
+                    standard &=
+                        crate::types::witness_program::htlc_witness_has_standard_form(&witness);
+                }
                 InputAuthorization::ReservedSoftFork => {
                     return Err(TransactionError::InvalidSignature(
                         "reserved soft-fork witness version is non-standard in relay policy"
@@ -859,7 +895,11 @@ impl Transaction {
         self.inputs.iter().any(|inp| {
             inp.witness
                 .first()
-                .filter(|raw| !(raw.len() >= 4 && raw[..4] == INPUT_SIG_WITNESS_MAGIC))
+                .filter(|raw| {
+                    !(raw.len() >= 4
+                        && (raw[..4] == INPUT_SIG_WITNESS_MAGIC
+                            || raw[..4] == crate::types::witness_program::HTLC_WITNESS_MAGIC))
+                })
                 .and_then(|raw| crate::types::witness_program::VaultSpendWitness::decode(raw).ok())
                 .map(|w| {
                     matches!(
@@ -2129,16 +2169,16 @@ mod tests {
     fn reserved_soft_fork_accepts_arbitrary_witness_without_legacy_signature() {
         use crate::types::witness_program::OutputDescriptor;
 
-        let v4_desc = OutputDescriptor::reserved_soft_fork(4, vec![0x42; 32]).unwrap();
-        let v4_prev = TransactionOutput::new(10_000, v4_desc.to_script_pubkey());
-        let v4_txid = [0x44u8; 32];
-        let dest = OutputDescriptor::reserved_soft_fork(5, vec![0x55; 32])
+        let v5_desc = OutputDescriptor::reserved_soft_fork(5, vec![0x42; 32]).unwrap();
+        let v5_prev = TransactionOutput::new(10_000, v5_desc.to_script_pubkey());
+        let v5_txid = [0x44u8; 32];
+        let dest = OutputDescriptor::reserved_soft_fork(6, vec![0x55; 32])
             .unwrap()
             .to_script_pubkey();
 
         let lookup = |h: &[u8; 32], v: u32| -> Option<(TransactionOutput, Option<u64>)> {
-            if *h == v4_txid && v == 0 {
-                Some((v4_prev.clone(), Some(10)))
+            if *h == v5_txid && v == 0 {
+                Some((v5_prev.clone(), Some(10)))
             } else {
                 None
             }
@@ -2149,7 +2189,7 @@ mod tests {
         let mut tx = Transaction::new(
             2,
             vec![TransactionInput::new_with_witness(
-                v4_txid,
+                v5_txid,
                 0,
                 vec![],
                 0xffff_ffff,
@@ -2165,7 +2205,7 @@ mod tests {
         assert!(
             tx.verify_authorization_with_heights(NET, 50, lookup)
                 .is_ok(),
-            "v4 soft-fork spend with multi-item/SNIG-prefixed/large witness and no signature_data must pass consensus"
+            "v5 soft-fork spend with multi-item/SNIG-prefixed/large witness and no signature_data must pass consensus"
         );
         // Relay policy still rejects it (`DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`).
         assert!(tx.spends_reserved_soft_fork(|h, v| lookup(h, v).map(|(o, _)| o)));

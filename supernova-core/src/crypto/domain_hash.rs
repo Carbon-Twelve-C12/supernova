@@ -25,10 +25,16 @@ pub enum DomainTag {
     HeaderMmrNode,
     /// Weighted Header MMR peak-bagging root commitment.
     HeaderMmrRoot,
-    /// Transaction signature hash (SegWit v0–v3).
+    /// Transaction signature hash (SegWit v0–v4).
     TxSighash,
     /// Witness v3 Timelocked Recovery Vault commitment.
     VaultV3Commitment,
+    /// Witness v4 SHA-256 HTLC output commitment `(sha256_hashlock, claim_pk_hash, refund_pk_hash)`.
+    HtlcV4Commitment,
+    /// Witness v4 SHA-256 HTLC claim path domain-separated sighash.
+    HtlcClaimSighash,
+    /// Witness v4 SHA-256 HTLC refund path domain-separated sighash.
+    HtlcRefundSighash,
     /// Cross-chain or Lightning HTLC secret commitment.
     HtlcSecret,
     /// Hybrid X25519 + ML-KEM-1024 P2P handshake transcript binding.
@@ -53,6 +59,9 @@ impl DomainTag {
             Self::HeaderMmrRoot => b"supernova.domain.header_mmr_root.v1\0",
             Self::TxSighash => b"supernova.domain.tx_sighash.v1\0",
             Self::VaultV3Commitment => b"supernova.domain.vault_v3_commitment.v1\0",
+            Self::HtlcV4Commitment => b"supernova.domain.htlc_v4_commitment.v1\0",
+            Self::HtlcClaimSighash => b"supernova.domain.htlc_v4_claim_sighash.v1\0",
+            Self::HtlcRefundSighash => b"supernova.domain.htlc_v4_refund_sighash.v1\0",
             Self::HtlcSecret => b"supernova.domain.htlc_secret.v1\0",
             Self::PqHandshakeTranscript => b"supernova.domain.pq_handshake.v2\0",
             Self::PqSessionRekey => b"supernova.domain.pq_session_rekey.v1\0",
@@ -182,6 +191,9 @@ mod tests {
             DomainTag::HeaderMmrRoot,
             DomainTag::TxSighash,
             DomainTag::VaultV3Commitment,
+            DomainTag::HtlcV4Commitment,
+            DomainTag::HtlcClaimSighash,
+            DomainTag::HtlcRefundSighash,
             DomainTag::HtlcSecret,
             DomainTag::PqHandshakeTranscript,
             DomainTag::PqSessionRekey,

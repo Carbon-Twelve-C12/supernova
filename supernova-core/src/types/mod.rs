@@ -43,6 +43,7 @@ pub use units::{
 };
 pub use utxo::{UtxoEntry, UtxoSet};
 pub use witness_program::{
-    OutputDescriptor, RecoveryVaultController, RecoveryVaultState, VaultSpendPath,
-    VaultSpendWitness, WitnessProgramError, WitnessVersion,
+    htlc_claim_sighash, htlc_refund_sighash, htlc_sha256_hashlock, htlc_v4_commitment,
+    HtlcSpendPath, HtlcSpendWitness, OutputDescriptor, RecoveryVaultController, RecoveryVaultState,
+    VaultSpendPath, VaultSpendWitness, WitnessProgramError, WitnessVersion, HTLC_WITNESS_MAGIC,
 };

@@ -328,9 +328,39 @@ impl SupernovaHTLC {
                 .saturating_add(self.time_lock.grace_period as u64)
     }
 
-    /// Create a funding transaction output for this HTLC
+    /// Build the consensus-enforced `v4` SHA-256 HTLC [`OutputDescriptor`] for this swap leg.
+    ///
+    /// Maps `participant.pubkey` to the immediate SHA-256 preimage claim path and
+    /// `initiator.pubkey` to the post-timeout refund path (`relative_timeout` blocks).
+    pub fn to_v4_output_descriptor(&self) -> Result<crate::types::OutputDescriptor, HTLCError> {
+        if self.hash_lock.hash_type != crate::atomic_swap::crypto::HashFunction::SHA256 {
+            return Err(HTLCError::InvalidHashLock(
+                "v4 consensus HTLC requires SHA-256 hashlock for Bitcoin compatibility".to_string(),
+            ));
+        }
+        if self.time_lock.relative_timeout == 0 {
+            return Err(HTLCError::InvalidTimeout);
+        }
+        crate::types::OutputDescriptor::p2pq_htlc_sha256_from_pubkeys(
+            self.time_lock.relative_timeout,
+            self.hash_lock.hash_value,
+            &self.participant.pubkey.bytes,
+            &self.initiator.pubkey.bytes,
+        )
+        .map_err(|e| HTLCError::InvalidHashLock(e.to_string()))
+    }
+
+    /// Create a funding transaction output for this HTLC.
+    ///
+    /// Uses the consensus-enforced `v4` SHA-256 HTLC descriptor when the HTLC uses SHA-256
+    /// with a non-zero `relative_timeout` and valid ML-DSA/SLH-DSA keys, falling back to the
+    /// legacy identifier script otherwise.
     pub fn create_funding_output(&self) -> crate::types::TransactionOutput {
-        crate::types::TransactionOutput::new(self.amount, self.create_script_pubkey())
+        let script = self
+            .to_v4_output_descriptor()
+            .map(|d| d.to_script_pubkey())
+            .unwrap_or_else(|_| self.create_script_pubkey());
+        crate::types::TransactionOutput::new(self.amount, script)
     }
 
     /// Create the script pubkey for this HTLC

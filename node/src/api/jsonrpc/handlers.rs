@@ -1680,6 +1680,7 @@ fn format_transaction(tx: &supernova_core::types::transaction::Transaction, hrp:
                     WitnessVersion::V1MlDsa87 => "p2pq_mldsa87",
                     WitnessVersion::V2SlhDsa256sVault => "p2pq_slhdsa_cold_vault",
                     WitnessVersion::V3RecoveryVault => "p2pq_recovery_vault",
+                    WitnessVersion::V4Htlc => "p2pq_sha256_htlc",
                     _ => "p2pq_reserved",
                 };
                 (ty, desc.to_bech32m(hrp).ok())
@@ -2878,6 +2879,15 @@ async fn decode_output_descriptor(
                 "tier": "v3_timelocked_recovery_vault",
                 "delay_blocks": delay_blocks,
                 "vault_commitment": vault_commitment,
+            })
+        }
+        WitnessVersion::V4Htlc => {
+            let refund_delay_blocks = desc.htlc_refund_delay_blocks();
+            let htlc_commitment = desc.htlc_commitment_bytes().map(hex::encode);
+            json!({
+                "tier": "v4_sha256_htlc",
+                "refund_delay_blocks": refund_delay_blocks,
+                "htlc_commitment": htlc_commitment,
             })
         }
         WitnessVersion::ReservedSoftFork(version) => json!({

@@ -1,4 +1,5 @@
-{"state":{"swapState":"Initializing","htlcState":"Created","claimed":false,"refunded":false}}
-{"action":"FundHtlc","state":{"swapState":"Funded","htlcState":"Funded","claimed":false,"refunded":false}}
-{"action":"ExpireHtlc","state":{"swapState":"Funded","htlcState":"Expired","claimed":false,"refunded":false}}
-{"action":"RefundSwap","state":{"swapState":"Refunded","htlcState":"Refunded","claimed":false,"refunded":true}}
+{"state":{"swapState":"Initializing","htlcState":"Created","height":1,"confirmHeight":0,"claimed":false,"refunded":false,"prematureRefund":false,"badPreimageAccepted":false}}
+{"action":"FundHtlc","state":{"swapState":"Funded","htlcState":"Funded","height":2,"confirmHeight":1,"claimed":false,"refunded":false,"prematureRefund":false,"badPreimageAccepted":false}}
+{"action":"AdvanceBlock","state":{"swapState":"Funded","htlcState":"Funded","height":3,"confirmHeight":1,"claimed":false,"refunded":false,"prematureRefund":false,"badPreimageAccepted":false}}
+{"action":"ExpireHtlc","state":{"swapState":"Funded","htlcState":"Expired","height":3,"confirmHeight":1,"claimed":false,"refunded":false,"prematureRefund":false,"badPreimageAccepted":false}}
+{"action":"RefundSwap","state":{"swapState":"Refunded","htlcState":"Refunded","height":3,"confirmHeight":1,"claimed":false,"refunded":true,"prematureRefund":false,"badPreimageAccepted":false}}

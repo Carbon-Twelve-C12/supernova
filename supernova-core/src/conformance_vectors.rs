@@ -93,6 +93,11 @@ impl ConformanceVectorSuite {
         h_a_bc.update_part(b"a").update_part(b"bc");
         let mut h_vault = DomainHasher::new(DomainTag::VaultV3Commitment);
         h_vault.update_part(b"hot-key-hash").update_part(b"recovery-key-hash");
+        let mut h_htlc = DomainHasher::new(DomainTag::HtlcV4Commitment);
+        h_htlc
+            .update_part(b"sha256-hashlock")
+            .update_part(b"claim-key-hash")
+            .update_part(b"refund-key-hash");
 
         let domain_hash_vectors = vec![
             DomainHashVector {
@@ -110,12 +115,23 @@ impl ConformanceVectorSuite {
                 parts_utf8: vec!["hot-key-hash".to_string(), "recovery-key-hash".to_string()],
                 digest_32_hex: hex::encode(h_vault.finalize_32()),
             },
+            DomainHashVector {
+                tag: "HtlcV4Commitment".to_string(),
+                parts_utf8: vec![
+                    "sha256-hashlock".to_string(),
+                    "claim-key-hash".to_string(),
+                    "refund-key-hash".to_string(),
+                ],
+                digest_32_hex: hex::encode(h_htlc.finalize_32()),
+            },
         ];
 
-        // 3. Versioned Output Descriptor wire format vectors (v0–v3)
+        // 3. Versioned Output Descriptor wire format vectors (v0–v4)
         let hash_fill = "11".repeat(32);
         let delay: u32 = 576; // ~24h at 150s blocks
         let delay_hex = hex::encode(delay.to_le_bytes());
+        let htlc_delay: u32 = 144; // ~6h at 150s blocks
+        let htlc_delay_hex = hex::encode(htlc_delay.to_le_bytes());
         let commit_fill = "ab".repeat(32);
         let descriptor_vectors = vec![
             DescriptorVector {
@@ -141,6 +157,12 @@ impl ConformanceVectorSuite {
                 label: "v3_recovery_vault".to_string(),
                 delay_blocks: Some(delay),
                 script_pubkey_hex: format!("0324{delay_hex}{commit_fill}"),
+            },
+            DescriptorVector {
+                version: 4,
+                label: "v4_sha256_htlc".to_string(),
+                delay_blocks: Some(htlc_delay),
+                script_pubkey_hex: format!("0424{htlc_delay_hex}{commit_fill}"),
             },
         ];
 
@@ -221,10 +243,10 @@ mod tests {
             v1.domain_hash_vectors[0].digest_32_hex,
             v1.domain_hash_vectors[1].digest_32_hex
         );
-        // v4 must be disabled in both mainnet and testnet manifests
+        // v0–v4 active, v5 reserved disabled in both mainnet and testnet manifests
         for cap in &v1.capability_vectors {
-            assert_eq!(cap.active_versions, vec![0, 1, 2, 3]);
-            assert_eq!(cap.disabled_versions, vec![4]);
+            assert_eq!(cap.active_versions, vec![0, 1, 2, 3, 4]);
+            assert_eq!(cap.disabled_versions, vec![5]);
         }
         // To renew the file, write what this prints with `--nocapture`.
         let json = serde_json::to_string_pretty(&v1).expect("serialize vectors");

@@ -52,6 +52,8 @@ MUTATIONS=(
   "KeyRotation:KeyRotationBroken.cfg:12"
   "LightningChannel:LightningChannelBroken.cfg:12"
   "AtomicSwapHTLC:AtomicSwapHTLCBroken.cfg:12"
+  "AtomicSwapHTLC:AtomicSwapHTLCForgedHeight.cfg:12"
+  "AtomicSwapHTLC:AtomicSwapHTLCBadPreimage.cfg:12"
   "WalletKeystoreUtxo:WalletKeystoreUtxoBroken.cfg:12"
   "MinerLifecycle:MinerLifecycleBroken.cfg:12"
   "MinerLifecycle:MinerLifecyclePauseDeadlock.cfg:13"

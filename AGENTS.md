@@ -26,8 +26,9 @@ Supernova maintains a machine-readable registry of **all 87 implicit and partial
    everystate conform -json -trace specs/traces/<SpecName>.<scenario>.jsonl specs/<SpecName>.tla
    ```
    A trace says something about the code only if a Rust test compares it with what the code does.
-   That is so for `MostWorkReorg` (2 traces), `RecoveryVault` and `WalletReservationJournal`. The
-   other traces were written by hand and only show that the model allows the usual order of steps.
+   That is so for `MostWorkReorg` (2 traces), `RecoveryVault`, `AtomicSwapHTLC` (`v4` SHA-256 HTLC),
+   and `WalletReservationJournal`. The other traces were written by hand and only show that the
+   model allows the usual order of steps.
 5. **Follow the formal-verification skill** in [`specs/FORMAL_VERIFICATION_SKILL.md`](specs/FORMAL_VERIFICATION_SKILL.md) (mirror into `.claude/skills/formal-verification/SKILL.md` for local Claude/agent sessions) whenever hardening another cataloged state machine from `specs/registry.json`:
    - Pick the user-harming promise first.
    - Model indivisible steps and failure modes in `specs/<Name>.tla`, commenting exact Rust files & functions on every action.
@@ -41,7 +42,7 @@ Supernova maintains a machine-readable registry of **all 87 implicit and partial
 
 Not every spec is about code that a running node uses. The header of each spec says so, and so does
 `used_by_nodes` in [`specs/registry.json`](specs/registry.json). Library code only: `OracleSlashing`,
-`KeyRotation`, `AtomicSwapHTLC`, `MinerLifecycle`, `ConsensusForkChoice`, and parts of
+`KeyRotation`, `MinerLifecycle`, `ConsensusForkChoice`, and parts of
 `GreenOracleRegistry`, `NodeShutdownAndMEV`, `NodeLifecyclePeerIdentity` and `NodeStorageIntegrity`.
 
 | Spec | Rust Modules Covered | Key Promises Checked |
@@ -49,7 +50,7 @@ Not every spec is about code that a running node uses. The header of each spec s
 | [`specs/OracleSlashing.tla`](specs/OracleSlashing.tla) | `supernova-core/src/environmental/oracle_registry.rs` | `SlashedAtMostOnce`, `NeverSlashedBeforeGrace`, `OverturnedNeverSlashes`, `StakeAccountingConsistent` |
 | [`specs/KeyRotation.tla`](specs/KeyRotation.tla) | `supernova-core/src/crypto/key_rotation.rs` | `OldKeyEntersGraceOnRotate`, `RevokedNeverVerifies`, `NoActiveInHistory`, `ActiveHasNoGraceWindow` |
 | [`specs/LightningChannel.tla`](specs/LightningChannel.tla) | `supernova-core/src/lightning/{channel,atomic_operations,payment,invoice}.rs` | `FundsConserved`, `NoSplitBrain`, `HtlcOpsOnlyWhenActive`, `ClosingNegotiationHasNoPendingHtlcs` |
-| [`specs/AtomicSwapHTLC.tla`](specs/AtomicSwapHTLC.tla) | `supernova-core/src/atomic_swap/{htlc,monitor}.rs` | `MutualExclusionOutcome`, `HtlcSyncedWithSwap`, `ExpiredIsRefundable` |
+| [`specs/AtomicSwapHTLC.tla`](specs/AtomicSwapHTLC.tla) | `supernova-core/src/types/witness_program.rs` (`v4` SHA-256 HTLC consensus), `supernova-core/src/atomic_swap/{htlc,monitor}.rs` | `MutualExclusionOutcome`, `HtlcSyncedWithSwap`, `ExpiredIsRefundable`, `RefundNeverBeforeDelay`, `ClaimRequiresValidPreimage` |
 | [`specs/WalletKeystoreUtxo.tla`](specs/WalletKeystoreUtxo.tla) | `wallet/src/quantum_wallet/{keystore,utxo_index}.rs` | `NoAuthBypassReinit`, `UnlockedImpliesInit`, `NoDuplicateBalance`, `DisjointUtxoStates`, `SpentIsTerminal` |
 | [`specs/MinerLifecycle.tla`](specs/MinerLifecycle.tla) | `miner/src/mining/{worker,coordinator}.rs` | `SingleActiveSession`, `NoStaleStopOnMining`, `StoppingEventuallyExits` (liveness) |
 | [`specs/GreenOracleRegistry.tla`](specs/GreenOracleRegistry.tla) | `green-verification/src/{oracle,attestation}.rs` | `SlashHistoryMonotonic`, `UnbondingImmutable`, `EpochBoundAttestation` |
