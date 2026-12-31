@@ -1,4 +1,4 @@
-# Supernova Testnet v2 — Community Miner & Soak Guide (`v1.0.0-RC13`)
+# Supernova Testnet v2 — Community Miner & Soak Guide (`v1.0.0-RC14`)
 
 Welcome to the **Supernova Public Testnet v2** soak ahead of the **100% Fair-Launch Mainnet** (Q1 2027, 0% premine, 0% VC/team allocation, 72-hour pre-published binary window).
 
@@ -10,12 +10,12 @@ Testnet v2 runs the full `v1.0` mainnet consensus rule set:
 
 ---
 
-## 1. Download & Verify Signed `v1.0.0-RC13` Binaries
+## 1. Download & Verify Signed `v1.0.0-RC14` Binaries
 
-Grab the archive for your platform from [GitHub Releases](https://github.com/Carbon-Twelve-C12/supernova/releases/tag/v1.0.0-RC13) and verify both its SHA-256 checksum and keyless Sigstore Cosign attestation:
+Grab the archive for your platform from [GitHub Releases](https://github.com/Carbon-Twelve-C12/supernova/releases/tag/v1.0.0-RC14) and verify both its SHA-256 checksum and keyless Sigstore Cosign attestation:
 
 ```bash
-VERSION="v1.0.0-RC13"
+VERSION="v1.0.0-RC14"
 TARGET="x86_64-unknown-linux-gnu"   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin
 BASE="https://github.com/Carbon-Twelve-C12/supernova/releases/download/${VERSION}"
 
