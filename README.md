@@ -124,7 +124,7 @@ export SUPERNOVA_WALLET_PASSPHRASE="<strong-passphrase>"
 ### 4. Reproducible Release Builds
 ```bash
 # Build deterministic, stripped release archive + SHA256SUMS + release-manifest.json
-./scripts/build-reproducible-release.sh --version v1.0.0-RC12 --out dist/release
+./scripts/build-reproducible-release.sh --version v1.0.0-RC14 --out dist/release
 ```
 
 ---
