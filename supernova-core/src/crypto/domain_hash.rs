@@ -39,8 +39,12 @@ pub enum DomainTag {
     HtlcSecret,
     /// Hybrid X25519 + ML-KEM-1024 P2P handshake transcript binding.
     PqHandshakeTranscript,
+    /// Persistent post-quantum ML-DSA-87 P2P node identity fingerprint.
+    PqPeerIdentity,
     /// Forward-secret P2P session ratchet rekeying.
     PqSessionRekey,
+    /// Detached NIST FIPS 204 ML-DSA-87 release artifact signature digest.
+    ReleaseArtifact,
     /// Consensus capability & soft-fork activation manifest digest.
     CapabilityManifest,
     /// Voluntary clean-energy / REC / GO attestation commitment.
@@ -64,7 +68,9 @@ impl DomainTag {
             Self::HtlcRefundSighash => b"supernova.domain.htlc_v4_refund_sighash.v1\0",
             Self::HtlcSecret => b"supernova.domain.htlc_secret.v1\0",
             Self::PqHandshakeTranscript => b"supernova.domain.pq_handshake.v2\0",
+            Self::PqPeerIdentity => b"supernova.domain.pq_peer_identity.v1\0",
             Self::PqSessionRekey => b"supernova.domain.pq_session_rekey.v1\0",
+            Self::ReleaseArtifact => b"supernova.domain.release_artifact.v1\0",
             Self::CapabilityManifest => b"supernova.domain.capability_manifest.v1\0",
             Self::GreenAttestation => b"supernova.domain.green_attestation.v1\0",
             Self::WalletReservation => b"supernova.domain.wallet_reservation.v1\0",
@@ -196,7 +202,9 @@ mod tests {
             DomainTag::HtlcRefundSighash,
             DomainTag::HtlcSecret,
             DomainTag::PqHandshakeTranscript,
+            DomainTag::PqPeerIdentity,
             DomainTag::PqSessionRekey,
+            DomainTag::ReleaseArtifact,
             DomainTag::CapabilityManifest,
             DomainTag::GreenAttestation,
             DomainTag::WalletReservation,

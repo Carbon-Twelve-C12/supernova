@@ -1,10 +1,23 @@
 // Persistent Peer Identity Management
-// Ensures nodes maintain stable peer IDs across restarts
+// Ensures nodes maintain stable transport (`peer_id.key`) and post-quantum
+// (`pq_peer_id.key` — NIST FIPS 204 ML-DSA-87 + FIPS 203 ML-KEM-1024) peer
+// identities across restarts.
+//
+// Security note (Dec 2026 USG/NSA/CISA/NIST PQC guidance):
+// `libp2p 0.57` requires a classical Ed25519 transport `PeerId` for wire framing.
+// To eliminate long-term reliance on Ed25519 for peer authentication, every node
+// also persists a 32-byte CSPRNG seed in `pq_peer_id.key` (mode 0600) that derives
+// its stable NIST FIPS 204 ML-DSA-87 signing key and FIPS 203 ML-KEM-1024 KEM key
+// bound into every hybrid P2P handshake.
 
 use libp2p::identity::Keypair;
 use std::path::Path;
+use supernova_core::network::quantum_p2p::QuantumP2PConfig;
 use thiserror::Error;
 use tracing::{info, warn};
+
+/// Filename of the persistent 32-byte post-quantum P2P identity seed (`0600`).
+pub const PQ_PEER_KEY_FILE: &str = "pq_peer_id.key";
 
 #[derive(Error, Debug)]
 pub enum IdentityError {
@@ -66,6 +79,83 @@ pub fn load_or_generate_keypair(data_dir: &Path) -> Result<Keypair, IdentityErro
     }
     
     Ok(keypair)
+}
+
+/// Load or generate a persistent Post-Quantum (`ML-DSA-87 + ML-KEM-1024`) P2P node identity.
+///
+/// Persists a 32-byte CSPRNG seed at `<data_dir>/pq_peer_id.key` with `0600` permissions
+/// on Unix. Both the seed and derived ML-DSA-87/ML-KEM-1024 identity remain stable across
+/// restarts so peers and operators can pin post-quantum peer fingerprints independently of
+/// libp2p's classical Ed25519 `PeerId`.
+pub fn load_or_generate_pq_identity(data_dir: &Path) -> Result<QuantumP2PConfig, IdentityError> {
+    let pq_path = data_dir.join(PQ_PEER_KEY_FILE);
+
+    if pq_path.exists() {
+        match std::fs::read(&pq_path) {
+            Ok(bytes) => match QuantumP2PConfig::from_seed_slice(&bytes) {
+                Ok(config) => {
+                    let fp = hex::encode(config.pq_peer_fingerprint());
+                    info!("✓ Loaded persistent PQ peer identity from {:?}", pq_path);
+                    info!("  PQ Peer Fingerprint (ML-DSA-87 / SHA3-512): pq1:{}", fp);
+                    return Ok(config);
+                }
+                Err(e) => {
+                    warn!(
+                        "Invalid PQ peer identity in {:?} ({}); regenerating...",
+                        pq_path, e
+                    );
+                }
+            },
+            Err(e) => {
+                warn!("Failed to read PQ peer identity {:?}: {}; regenerating...", pq_path, e);
+            }
+        }
+    }
+
+    let seed = QuantumP2PConfig::generate_identity_seed();
+    let config = QuantumP2PConfig::from_seed(*seed);
+    let fp = hex::encode(config.pq_peer_fingerprint());
+
+    if let Err(e) = save_bytes_private(&*seed, &pq_path) {
+        warn!("Failed to save PQ peer identity to {:?}: {}", pq_path, e);
+        warn!("PQ peer identity will not persist across restarts!");
+    } else {
+        info!("✓ Generated persistent PQ peer identity, saved to {:?}", pq_path);
+        info!("  PQ Peer Fingerprint (ML-DSA-87 / SHA3-512): pq1:{}", fp);
+    }
+
+    Ok(config)
+}
+
+/// Write private key bytes to disk with `0600` Unix permissions.
+fn save_bytes_private(bytes: &[u8], path: &Path) -> Result<(), IdentityError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(path, perms)?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+    }
+
+    Ok(())
 }
 
 /// Load keypair from file
@@ -151,6 +241,55 @@ mod tests {
         
         // Should be 0600 (owner read/write only)
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn test_generate_and_load_pq_identity_persists_fingerprint() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+
+        let pq1 = load_or_generate_pq_identity(data_dir).unwrap();
+        let pq2 = load_or_generate_pq_identity(data_dir).unwrap();
+
+        assert_eq!(pq1.pq_peer_fingerprint(), pq2.pq_peer_fingerprint());
+        assert_eq!(pq1.quantum_identity.public_key, pq2.quantum_identity.public_key);
+        assert!(!pq1.quantum_identity.secret_key.is_empty());
+
+        // Verify the persisted ML-DSA-87 + ML-KEM-1024 identity completes a real bound handshake.
+        let other = QuantumP2PConfig::from_seed([0x42u8; 32]);
+        let (init, pending) = pq2.initiate_hybrid_handshake_bound(b"peer-a|peer-b").unwrap();
+        let (resp, _s_resp) = other.respond_hybrid_handshake_bound(&init, b"peer-a|peer-b").unwrap();
+        let _s_init = pq2
+            .complete_hybrid_handshake_bound(pending, &resp, b"peer-a|peer-b")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pq_identity_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+
+        load_or_generate_pq_identity(data_dir).unwrap();
+
+        let pq_path = data_dir.join(PQ_PEER_KEY_FILE);
+        assert!(pq_path.exists());
+        assert_eq!(std::fs::read(&pq_path).unwrap().len(), 32);
+        let perms = std::fs::metadata(&pq_path).unwrap().permissions();
+        assert_eq!(perms.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn test_corrupted_pq_identity_recovers_cleanly() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        std::fs::write(data_dir.join(PQ_PEER_KEY_FILE), b"too-short").unwrap();
+
+        let pq = load_or_generate_pq_identity(data_dir).unwrap();
+        assert!(!pq.quantum_identity.secret_key.is_empty());
+        assert_eq!(std::fs::read(data_dir.join(PQ_PEER_KEY_FILE)).unwrap().len(), 32);
     }
 }
 

@@ -3384,11 +3384,21 @@ mod submit_block_security_tests {
             found
         };
         std::fs::write(facade.storage().path().join("peer_id.key"), b"secret").expect("key");
+        std::fs::write(facade.storage().path().join("pq_peer_id.key"), [0x55u8; 32]).expect("pq key");
         let chain_only = facade.create_backup(None, false, false).await.expect("backup");
         let chain_only = files(chain_only.file_path);
-        assert!(!chain_only.iter().any(|f| f == "wallet" || f == "peer_id.key"), "{chain_only:?}");
+        assert!(
+            !chain_only
+                .iter()
+                .any(|f| f == "wallet" || f == "peer_id.key" || f == "pq_peer_id.key"),
+            "{chain_only:?}"
+        );
         let full = files(facade.create_backup(None, true, false).await.expect("backup").file_path);
-        assert!(full.iter().any(|f| f == "wallet") && full.iter().any(|f| f == "peer_id.key"));
+        assert!(
+            full.iter().any(|f| f == "wallet")
+                && full.iter().any(|f| f == "peer_id.key")
+                && full.iter().any(|f| f == "pq_peer_id.key")
+        );
     }
 
     /// Settings that decide which chain, which files and which keys the node uses can only

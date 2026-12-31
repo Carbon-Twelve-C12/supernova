@@ -334,7 +334,7 @@ impl SupernovaHTLC {
     /// `initiator.pubkey` to the post-timeout refund path (`relative_timeout` blocks).
     pub fn to_v4_output_descriptor(&self) -> Result<crate::types::OutputDescriptor, HTLCError> {
         if self.hash_lock.hash_type != crate::atomic_swap::crypto::HashFunction::SHA256 {
-            return Err(HTLCError::InvalidHashLock(
+            return Err(HTLCError::Other(
                 "v4 consensus HTLC requires SHA-256 hashlock for Bitcoin compatibility".to_string(),
             ));
         }
@@ -347,7 +347,7 @@ impl SupernovaHTLC {
             &self.participant.pubkey.bytes,
             &self.initiator.pubkey.bytes,
         )
-        .map_err(|e| HTLCError::InvalidHashLock(e.to_string()))
+        .map_err(|e| HTLCError::Other(e.to_string()))
     }
 
     /// Create a funding transaction output for this HTLC.

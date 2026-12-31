@@ -9,7 +9,12 @@ autotests = false
 [features]
 default = []
 lightning = []  # Re-enabled - core blockchain is production-ready
-atomic-swap = ["bitcoin", "bitcoincore-rpc", "bulletproofs", "curve25519-dalek-ng", "bellman", "bls12_381", "ff"]
+atomic-swap = ["bitcoin", "bitcoincore-rpc"]
+# Legacy classical-ECC / pairing-based experimental ZK swap modules (BLS12-381 Groth16 &
+# Curve25519 Bulletproofs). Isolated behind an explicit opt-in feature and excluded from
+# both default mainnet builds and standard `atomic-swap` builds per the Dec 2026 USG/NSA
+# accelerated deprecation of elliptic-curve pairings and non-P-384/P-521 prime-field curves.
+legacy-classical-zk = ["atomic-swap", "bulletproofs", "curve25519-dalek-ng", "bellman", "bls12_381", "ff"]
 # Enable real AWS S3 backup provider for Lightning channel backups.
 # When disabled, S3Provider construction returns a descriptive error so builds
 # that don't need S3 don't pull the AWS SDK dep tree.

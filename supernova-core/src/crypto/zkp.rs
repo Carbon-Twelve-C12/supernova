@@ -1,5 +1,12 @@
-// Zero-Knowledge Proof System for Confidential Transactions
-// This module provides ZKP primitives to enable privacy features in the blockchain
+// Zero-Knowledge Proof System for Confidential Transactions (Experimental / Non-Consensus)
+//
+// SECURITY NOTICE (Post-Quantum Migration):
+// This experimental module uses Curve25519 / Ristretto255 Pedersen commitments and classical
+// Bulletproofs-style range proofs. Because 256-bit prime-field elliptic curves (including
+// Curve25519/Ed25519) are slated for accelerated PQC deprecation (Dec 2026 USG/NSA/CISA/NIST
+// guidance), this module is DISABLED in Supernova mainnet v1.0 consensus and must NOT be wired
+// into consensus validation. Post-v1.0 confidential proofs will use hash-based or lattice-based
+// post-quantum constructions via reserved soft-fork witness slots (`v5..=v15`).
 
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar, traits::MultiscalarMul};
 use merlin::Transcript;

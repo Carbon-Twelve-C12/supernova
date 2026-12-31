@@ -15,10 +15,13 @@ pub mod metrics;
 pub mod monitor;
 pub mod websocket;
 
-// Privacy features - Phase 4
-#[cfg(feature = "atomic-swap")]
+// Legacy experimental privacy modules (Curve25519 Bulletproofs & BLS12-381 Groth16 pairings).
+// Isolated behind `legacy-classical-zk` (disabled in default and `atomic-swap` builds) because
+// elliptic-curve pairings and non-P-384/P-521 prime-field curves are slated for accelerated PQC
+// deprecation. Mainnet v1.0 uses pure-PQ v4 SHA-256 HTLCs exclusively.
+#[cfg(feature = "legacy-classical-zk")]
 pub mod confidential;
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 pub mod zk_swap;
 
 // Test modules

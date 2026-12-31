@@ -132,23 +132,23 @@ pub trait AtomicSwapRPC: Send + Sync {
     /// Estimate fees for a swap
     async fn estimate_swap_fees(&self, params: InitiateSwapParams) -> RpcResult<FeeEstimate>;
 
-    // Phase 4: Privacy features
-    #[cfg(feature = "atomic-swap")]
+    // Legacy classical-ECC / pairing-based experimental privacy RPCs (excluded from default & atomic-swap builds)
+    #[cfg(feature = "legacy-classical-zk")]
     /// Create a confidential atomic swap
     async fn initiate_confidential_swap(
         &self,
         params: ConfidentialSwapParams,
     ) -> RpcResult<ConfidentialSwapInfo>;
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     /// Create a zero-knowledge swap
     async fn initiate_zk_swap(&self, params: ZKSwapParams) -> RpcResult<ZKSwapInfo>;
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     /// Verify a confidential swap proof
     async fn verify_confidential_swap(&self, swap_id: [u8; 32]) -> RpcResult<bool>;
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     /// Get privacy metrics for swaps
     async fn get_privacy_metrics(&self) -> RpcResult<PrivacyMetrics>;
 }
@@ -164,7 +164,7 @@ pub struct FeeEstimate {
 }
 
 /// Parameters for confidential swaps
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfidentialSwapParams {
     /// Base swap parameters
@@ -184,7 +184,7 @@ pub struct ConfidentialSwapParams {
 }
 
 /// Confidential swap information
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfidentialSwapInfo {
     /// Swap ID
@@ -201,7 +201,7 @@ pub struct ConfidentialSwapInfo {
 }
 
 /// Parameters for zero-knowledge swaps
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZKSwapParams {
     /// Base swap parameters
@@ -218,7 +218,7 @@ pub struct ZKSwapParams {
 }
 
 /// Zero-knowledge swap information
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZKSwapInfo {
     /// Swap ID
@@ -238,7 +238,7 @@ pub struct ZKSwapInfo {
 }
 
 /// Privacy metrics
-#[cfg(feature = "atomic-swap")]
+#[cfg(feature = "legacy-classical-zk")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivacyMetrics {
     /// Total confidential swaps
@@ -1061,7 +1061,7 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
         })
     }
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     async fn initiate_confidential_swap(
         &self,
         params: ConfidentialSwapParams,
@@ -1120,7 +1120,7 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
         })
     }
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     async fn initiate_zk_swap(&self, params: ZKSwapParams) -> RpcResult<ZKSwapInfo> {
         use crate::atomic_swap::zk_swap::create_zk_swap_session;
 
@@ -1165,13 +1165,13 @@ impl AtomicSwapRPC for AtomicSwapRpcImpl {
         })
     }
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     async fn verify_confidential_swap(&self, swap_id: [u8; 32]) -> RpcResult<bool> {
         // Placeholder - would verify the confidential proofs
         Ok(true)
     }
 
-    #[cfg(feature = "atomic-swap")]
+    #[cfg(feature = "legacy-classical-zk")]
     async fn get_privacy_metrics(&self) -> RpcResult<PrivacyMetrics> {
         // Placeholder metrics
         Ok(PrivacyMetrics {

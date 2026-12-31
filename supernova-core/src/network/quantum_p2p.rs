@@ -157,6 +157,45 @@ impl QuantumP2PConfig {
         }
     }
 
+    /// Canonical 32-byte domain-separated SHA3-512 fingerprint of this node's
+    /// persistent NIST FIPS 204 ML-DSA-87 identity public key.
+    ///
+    /// Unlike libp2p's classical Ed25519 `PeerId`, this fingerprint binds directly
+    /// to the node's post-quantum signing key used in every hybrid P2P handshake.
+    pub fn pq_peer_fingerprint(&self) -> [u8; 32] {
+        use crate::crypto::domain_hash::{DomainHasher, DomainTag};
+
+        let mut h = DomainHasher::new(DomainTag::PqPeerIdentity);
+        h.update_u8(self.security_params.security_level);
+        h.update_part(&self.quantum_identity.public_key);
+        h.finalize_32()
+    }
+
+    /// Generate a fresh 32-byte CSPRNG seed wrapped in [`Zeroizing`] for
+    /// persisting a node's post-quantum ML-DSA-87 + ML-KEM-1024 identity.
+    pub fn generate_identity_seed() -> Zeroizing<[u8; 32]> {
+        use rand::RngCore;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *seed);
+        seed
+    }
+
+    /// Deterministically derive a persistent Level 5 (`ML-DSA-87 + ML-KEM-1024`)
+    /// configuration from a 32-byte seed slice, wiping the temporary seed buffer on drop.
+    pub fn from_seed_slice(bytes: &[u8]) -> Result<Self, P2PError> {
+        if bytes.len() != 32 {
+            return Err(P2PError::Quantum(
+                crate::crypto::quantum::QuantumError::InvalidKey(format!(
+                    "PQ identity seed must be 32 bytes, got {}",
+                    bytes.len()
+                )),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(bytes);
+        Ok(Self::from_seed(*seed))
+    }
+
     /// Create quantum-safe transport
     ///
     /// This creates a hybrid transport that provides:
@@ -1425,5 +1464,20 @@ mod tests {
         let post_rekey_frame = alice_session.encrypt_frame(b"epoch-1-frame").unwrap();
         assert_eq!(bob_session.decrypt_frame(&post_rekey_frame).unwrap(), b"epoch-1-frame");
         assert!(!alice_session.needs_rekey());
+    }
+
+    #[test]
+    fn test_pq_peer_fingerprint_deterministic_and_seed_validated() {
+        let seed = [0xA5u8; 32];
+        let a = QuantumP2PConfig::from_seed_slice(&seed).unwrap();
+        let b = QuantumP2PConfig::from_seed_slice(&seed).unwrap();
+        let c = QuantumP2PConfig::from_seed_slice(&[0x5Au8; 32]).unwrap();
+
+        assert_eq!(a.pq_peer_fingerprint(), b.pq_peer_fingerprint());
+        assert_ne!(a.pq_peer_fingerprint(), c.pq_peer_fingerprint());
+        assert!(matches!(
+            QuantumP2PConfig::from_seed_slice(&[0u8; 31]),
+            Err(P2PError::Quantum(crate::crypto::quantum::QuantumError::InvalidKey(_)))
+        ));
     }
 }

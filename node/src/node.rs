@@ -261,6 +261,11 @@ impl Node {
                 error!("CRITICAL: Failed to load peer identity: {}", e);
                 NodeError::General(format!("Failed to load peer identity: {}", e))
             })?;
+        let pq_identity = crate::network::peer_identity::load_or_generate_pq_identity(&data_dir)
+            .map_err(|e| {
+                error!("CRITICAL: Failed to load PQ peer identity: {}", e);
+                NodeError::General(format!("Failed to load PQ peer identity: {}", e))
+            })?;
         
         info!("Peer identity loaded successfully");
         let lightning_seed = keypair
@@ -279,6 +284,7 @@ impl Node {
                 Some(config.network.listen_addr.clone()), // Pass configured listen address
                 Some(config.network.pubsub_config.validation_mode.clone()), // Gossipsub validation mode
             ).await?;
+        network.set_quantum_p2p_config(pq_identity);
         
         // Wire configured mDNS preference and built-in Mainnet DNS seed fallback
         network.set_enable_mdns(config.network.enable_mdns);

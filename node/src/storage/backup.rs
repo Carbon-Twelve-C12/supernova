@@ -103,7 +103,7 @@ pub struct BackupManager {
 }
 
 /// Files and directories under the database directory that hold private keys.
-const KEY_ENTRIES: [&str; 2] = ["wallet", "peer_id.key"];
+const KEY_ENTRIES: [&str; 3] = ["wallet", "peer_id.key", "pq_peer_id.key"];
 /// Name prefix of backups that contain only `KEY_ENTRIES`.
 const KEY_BACKUP_PREFIX: &str = "supernova_keys_";
 /// The database is copied while the node writes to it, so a copy can turn out torn.
@@ -1323,6 +1323,7 @@ mod backup_safety_tests {
         std::fs::create_dir(dir.path().join("wallet")).unwrap();
         std::fs::write(dir.path().join("wallet/keystore"), b"sealed").unwrap();
         std::fs::write(dir.path().join("peer_id.key"), b"identity").unwrap();
+        std::fs::write(dir.path().join("pq_peer_id.key"), [0x7au8; 32]).unwrap();
         let backups = dir.path().join("backups");
         let manager = manager(&db, backups.clone());
         let mut last = PathBuf::new();
@@ -1332,7 +1333,8 @@ mod backup_safety_tests {
         }
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 2);
         assert_eq!(std::fs::read(last.join("wallet/keystore")).unwrap(), b"sealed");
-        assert_eq!(std::fs::read_dir(&last).unwrap().count(), 2);
+        assert_eq!(std::fs::read(last.join("pq_peer_id.key")).unwrap(), vec![0x7au8; 32]);
+        assert_eq!(std::fs::read_dir(&last).unwrap().count(), 3);
     }
 
     /// "Verified" must mean that the copy opens and holds the chain tip.

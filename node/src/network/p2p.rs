@@ -944,9 +944,23 @@ impl P2PNetwork {
         ))
     }
 
-    /// Access this node's Hybrid X25519 + NIST FIPS 203 ML-KEM-768 P2P configuration.
+    /// Access this node's Hybrid X25519 + NIST FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 P2P configuration.
     pub fn quantum_p2p_config(&self) -> &Arc<supernova_core::network::quantum_p2p::QuantumP2PConfig> {
         &self.quantum_p2p
+    }
+
+    /// Install a persistent post-quantum P2P identity loaded from `pq_peer_id.key`
+    /// (call before `start()`).
+    pub fn set_quantum_p2p_config(
+        &mut self,
+        config: supernova_core::network::quantum_p2p::QuantumP2PConfig,
+    ) {
+        self.quantum_p2p = Arc::new(config);
+    }
+
+    /// Return this node's 32-byte SHA3-512 post-quantum ML-DSA-87 peer fingerprint.
+    pub fn pq_peer_fingerprint(&self) -> [u8; 32] {
+        self.quantum_p2p.pq_peer_fingerprint()
     }
 
     /// Register an established forward-secret Hybrid PQ AEAD session for `peer_id`.

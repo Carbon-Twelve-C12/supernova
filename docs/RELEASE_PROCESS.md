@@ -44,7 +44,13 @@ git config user.email <address-in-the-key>
 gpg --armor --export <your-gpg-key-id>
 ```
 
-**SSH key** (needs Git 2.34 or later)
+**SSH key** (needs Git 2.34 or later — **use ECDSA P-384**, not Ed25519 or P-256)
+
+> **PQC Advisory Alignment (Dec 2026 USG / NSA / CISA / NIST Follow-Up Joint Statement):**
+> Prefer **ECDSA P-384** (`ssh-keygen -t ecdsa -b 384`) or **P-521** for GitHub SSH tag
+> signing rather than Ed25519 or P-256, and attach a detached **NIST FIPS 204 ML-DSA-87**
+> co-signature over `SHA256SUMS` using `supernova-wallet release-sign` before publishing
+> mainnet releases.
 
 - The public key is on the maintainer's GitHub account with the key type
   **Signing Key** (Settings → SSH and GPG keys → New SSH key). A key that is
@@ -54,15 +60,36 @@ gpg --armor --export <your-gpg-key-id>
   account.
 
 ```bash
+# Generate an ECDSA P-384 signing key (outside the Dec 2026 Ed25519/P-256 deprecation list)
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa_p384 -C "supernova-release-signing"
+
 git config gpg.format ssh
-git config user.signingkey ~/.ssh/id_ed25519.pub
+git config user.signingkey ~/.ssh/id_ecdsa_p384.pub
 git config user.email <verified-address>
 
 # Lets `git tag -v` check SSH signatures on this computer
 mkdir -p ~/.config/git
-echo "$(git config user.email) namespaces=\"git\" $(cat ~/.ssh/id_ed25519.pub)" \
+echo "$(git config user.email) namespaces=\"git\" $(cat ~/.ssh/id_ecdsa_p384.pub)" \
   >> ~/.config/git/allowed_signers
 git config gpg.ssh.allowedSignersFile ~/.config/git/allowed_signers
+```
+
+**Post-Quantum Detached Co-Signing (NIST FIPS 204 ML-DSA-87)**
+
+Because GitHub SSH tags and Sigstore Cosign Fulcio certificates currently rely on classical
+public-key cryptography, maintainers can co-sign `SHA256SUMS` offline with **NIST FIPS 204
+ML-DSA-87** (CNSA 2.0 Level 5, zero elliptic curves) and attach `SHA256SUMS.mldsa87.sig` +
+`release_mldsa87.pub` to the draft release before publishing:
+
+```bash
+# One-time offline keygen (store release_mldsa87.key offline with 0600 permissions)
+supernova-wallet release-keygen --out-dir ~/.config/supernova/release-keys
+
+# Sign the downloaded SHA256SUMS for the exact release tag
+supernova-wallet release-sign \
+  --key ~/.config/supernova/release-keys/release_mldsa87.key \
+  --file SHA256SUMS \
+  --tag v1.0.0
 ```
 
 GitHub accepts a verified key of **any** account. Limit who can create
@@ -250,6 +277,14 @@ cosign verify-blob \
 
 # 2. Verify that each archive you downloaded matches the signed sums.
 sha256sum -c --ignore-missing SHA256SUMS
+
+# 3. (Post-quantum verification — zero elliptic curves) If the release attaches
+#    `SHA256SUMS.mldsa87.sig` and the pinned maintainer `release_mldsa87.pub`:
+supernova-wallet release-verify \
+  --pubkey release_mldsa87.pub \
+  --file SHA256SUMS \
+  --sig SHA256SUMS.mldsa87.sig \
+  --tag <version>
 ```
 
 Both steps must print `OK` / `Verified OK`. If either fails, **do not
@@ -294,7 +329,7 @@ maintainer's public signing key into a file, and cross-check its
 fingerprint via an out-of-band channel first:
 
 ```bash
-echo 'ssh-ed25519 AAAA...' > maintainer.pub
+echo 'ecdsa-sha2-nistp384 AAAA...' > maintainer.pub
 ssh-keygen -lf maintainer.pub   # the fingerprint to compare
 
 # <tagger email> namespaces="git" <public key>

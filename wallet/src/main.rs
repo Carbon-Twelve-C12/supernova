@@ -431,6 +431,51 @@ enum Commands {
         /// Bech32m address (`nova1...` / `tnova1...`) or hex-encoded script_pubkey
         target: String,
     },
+
+    /// Generate an offline NIST FIPS 204 ML-DSA-87 keypair for post-quantum release signing
+    ReleaseKeygen {
+        /// Directory where `release_mldsa87.key` (0600) and `release_mldsa87.pub` will be written
+        #[arg(long)]
+        out_dir: String,
+    },
+
+    /// Sign a release file (e.g. `SHA256SUMS`) with an offline NIST FIPS 204 ML-DSA-87 key
+    ReleaseSign {
+        /// Path to `release_mldsa87.key` secret key file
+        #[arg(long)]
+        key: String,
+
+        /// Path to artifact file to sign (e.g. `SHA256SUMS`)
+        #[arg(long)]
+        file: String,
+
+        /// Release version tag bound into the signature (e.g. `v1.0.0`)
+        #[arg(long)]
+        tag: String,
+
+        /// Output path for the detached signature JSON (default: `<file>.mldsa87.sig`)
+        #[arg(long)]
+        out: Option<String>,
+    },
+
+    /// Verify a detached NIST FIPS 204 ML-DSA-87 release signature offline
+    ReleaseVerify {
+        /// Path to maintainer `release_mldsa87.pub` public key file
+        #[arg(long)]
+        pubkey: String,
+
+        /// Path to downloaded release file (e.g. `SHA256SUMS`)
+        #[arg(long)]
+        file: String,
+
+        /// Path to detached signature file (e.g. `SHA256SUMS.mldsa87.sig`)
+        #[arg(long)]
+        sig: String,
+
+        /// Expected release version tag (e.g. `v1.0.0`)
+        #[arg(long)]
+        tag: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -2009,6 +2054,69 @@ fn main() -> Result<()> {
             }
             println!("Detail  : {:?}", desc);
             println!("Script  : {}", hex::encode(desc.to_script_pubkey()));
+        }
+        Commands::ReleaseKeygen { out_dir } => {
+            let out_path = expand_dir(&out_dir);
+            let generated =
+                wallet::quantum_wallet::release_signing::generate_release_keypair(&out_path)?;
+            println!("Generated offline NIST FIPS 204 ML-DSA-87 release signing keypair");
+            println!(
+                "  Secret key (0600, KEEP OFFLINE): {}",
+                generated.secret_path.display()
+            );
+            println!(
+                "  Public key (publish/pin)       : {}",
+                generated.public_path.display()
+            );
+            println!("  SHA3-512 Key Fingerprint       : {}", generated.fingerprint);
+        }
+        Commands::ReleaseSign {
+            key,
+            file,
+            tag,
+            out,
+        } => {
+            let key_path = expand_dir(&key);
+            let file_path = expand_dir(&file);
+            let out_path = match out {
+                Some(p) => expand_dir(&p),
+                None => PathBuf::from(format!("{}.mldsa87.sig", file_path.display())),
+            };
+            let envelope = wallet::quantum_wallet::release_signing::sign_release_artifact(
+                &key_path,
+                &file_path,
+                &tag,
+            )?;
+            let serialized = serde_json::to_string_pretty(&envelope)?;
+            std::fs::write(&out_path, format!("{}\n", serialized))
+                .with_context(|| format!("Failed to write signature {}", out_path.display()))?;
+            println!("Signed release artifact with NIST FIPS 204 ML-DSA-87");
+            println!("  Tag              : {}", envelope.tag);
+            println!("  Artifact         : {}", file_path.display());
+            println!("  Artifact SHA-256 : {}", envelope.artifact_sha256);
+            println!("  Key Fingerprint  : {}", envelope.pubkey_fingerprint);
+            println!("  Signature File   : {}", out_path.display());
+        }
+        Commands::ReleaseVerify {
+            pubkey,
+            file,
+            sig,
+            tag,
+        } => {
+            let pubkey_path = expand_dir(&pubkey);
+            let file_path = expand_dir(&file);
+            let sig_path = expand_dir(&sig);
+            let verified = wallet::quantum_wallet::release_signing::verify_release_artifact(
+                &pubkey_path,
+                &file_path,
+                &sig_path,
+                &tag,
+            )?;
+            println!("Verified OK (NIST FIPS 204 ML-DSA-87)");
+            println!("  Tag              : {}", verified.tag);
+            println!("  Artifact         : {}", verified.artifact_name);
+            println!("  Artifact SHA-256 : {}", verified.artifact_sha256);
+            println!("  Key Fingerprint  : {}", verified.pubkey_fingerprint);
         }
     }
 
